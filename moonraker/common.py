@@ -237,7 +237,8 @@ class APIDefinition:
         transport: Optional[APITransport] = None,
         ip_addr: Optional[IPAddress] = None,
         user: Optional[UserInfo] = None,
-        http_headers: Optional[Mapping[str, str]] = None
+        http_headers: Optional[Mapping[str, str]] = None,
+        response_sent: Optional[Awaitable[Any]] = None,
     ) -> Coroutine:
         # MUON, SEC-2: the one place every transport converges.  The HTTP
         # handler, JsonRPC.execute_method and InternalTransport.call_method all
@@ -262,7 +263,7 @@ class APIDefinition:
             self.callback(
                 WebRequest(
                     self.endpoint, args, request_type, transport, ip_addr,
-                    user, http_headers
+                    user, http_headers, response_sent
                 )
             ),
         )
@@ -572,7 +573,8 @@ class WebRequest:
         transport: Optional[APITransport] = None,
         ip_addr: Optional[IPAddress] = None,
         user: Optional[UserInfo] = None,
-        http_headers: Optional[Mapping[str, str]] = None
+        http_headers: Optional[Mapping[str, str]] = None,
+        response_sent: Optional[Awaitable[Any]] = None,
     ) -> None:
         self.endpoint = endpoint
         self.args = args
@@ -581,6 +583,7 @@ class WebRequest:
         self.ip_addr: Optional[IPAddress] = ip_addr
         self.current_user = user
         self.http_headers = http_headers
+        self.response_sent = response_sent
 
     def get_endpoint(self) -> str:
         return self.endpoint
@@ -622,6 +625,14 @@ class WebRequest:
 
     def is_plain_http(self) -> bool:
         return self.http_headers is not None
+
+    async def wait_for_response_sent(self) -> None:
+        """Wait until a plain HTTP response has left its request handler.
+
+        Other transports have no HTTP response boundary and return at once.
+        """
+        if self.response_sent is not None:
+            await self.response_sent
 
     def _get_converted_arg(self,
                            key: str,

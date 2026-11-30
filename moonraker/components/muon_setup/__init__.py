@@ -1150,16 +1150,21 @@ class MuonSetup:
                     step["status"] = SKIPPED
             doc["state"] = "complete"
             doc["cursor"] = FINISH
-            self._spawn(self._on_complete())
+            self._spawn(self._on_complete(webreq))
             return None
         return await self.write(webreq, handler, after_complete=True)
 
-    async def _on_complete(self) -> None:
-        """02 §5.11: the marker, then `muon_setup:complete`, then the hotspot
-        auto-off, in that order. Runs once the change is saved and announced:
-        write() holds the lock until it has committed."""
+    async def _on_complete(self, webreq: WebRequest) -> None:
+        """After the response: marker, complete event, then hotspot auto-off.
+
+        The BLE gateway enrols the setup peer only after a successful finish
+        response. Waiting prevents the marker from making Moonraker treat the
+        still-unenrolled peer as an ordinary client first. ``write()`` still
+        supplies the lock barrier for the committed state.
+        """
         async with self._lock:
             pass
+        await webreq.wait_for_response_sent()
         if self.doc is None or self.doc["state"] != "complete":
             return
         # ADR 0032 D7: `nearby` is null once setup is complete. The state

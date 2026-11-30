@@ -448,6 +448,7 @@ def request(
     websocket: bool = False,
     method: str = "POST",
     ble_code: Optional[str] = None,
+    response_sent: Optional[Any] = None,
 ) -> WebRequest:
     """A WebRequest as Moonraker would build it for this kind of caller.
 
@@ -476,7 +477,7 @@ def request(
     if kind == "panel" and headers is GOOD_HEADERS:
         http_headers = {"Host": "localhost", "Content-Type": "application/json"}
     return WebRequest(endpoint, dict(args or {}), rtype, transport, ip, usr,
-                      http_headers)
+                      http_headers, response_sent)
 
 
 # --------------------------------------------------------------------------

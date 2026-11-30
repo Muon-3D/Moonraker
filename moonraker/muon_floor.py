@@ -366,7 +366,6 @@ def check_floor(
 #     identity SEC-8 names. Neither half is enough alone: the address without
 #     the token is any request muon-link forwards, and the token is bound to
 #     the sentinel by ``_check_oneshot_token``, so it cannot arrive from
-<<<<<<< HEAD
 #     anywhere else. A Bluetooth connection arrives with ``192.0.2.2``
 #     instead (KAN-436) and is treated the same way. Before setup is complete
 #     muon-link admits an unknown phone over Bluetooth (ADR 0032 D4 rule 2),
@@ -376,17 +375,11 @@ def check_floor(
 #     pairing in that window. In that window ``check_bluetooth`` below holds
 #     every request from that address to the setup routes, so the identity
 #     opens nothing else.
-#   * NOT a LAN or hotspot browser. ``trusted_clients`` authenticates it as
-#     ``_TRUSTED_USER_`` purely because of where it is, which is exactly what
-#     Level 1 exists to stop counting.
-=======
-#     anywhere else.
 #   * a browser signed in with the panel's login (PANEL_LOGIN_USER below). It
 #     holds a JWT for the password the owner set at the panel.
 #   * NOT a LAN or hotspot browser that only arrived. ``trusted_clients``
 #     authenticates it as ``_TRUSTED_USER_`` purely because of where it is,
 #     which is exactly what Level 1 exists to stop counting.
->>>>>>> origin/master
 #
 # The level creates no Moonraker user. The connection password does: one user,
 # PANEL_LOGIN_USER, which the panel creates, re-keys and removes through
