@@ -62,12 +62,13 @@ class FakeMachine:
 class FakeSetup:
     def __init__(self, state: Optional[Dict[str, Any]]) -> None:
         # muon_setup's `doc` is None until it has decided what the printer is.
-        self.doc = None if state is None else {"state": state["state"]}
+        self.doc = (
+            None if state is None or state["state"] == "pending"
+            else {"state": state["state"]})
         self.state = state
 
     def public_state(self) -> Dict[str, Any]:
-        assert self.state is not None
-        return self.state
+        return {"state": "complete"} if self.state is None else self.state
 
     async def wait_resolved(self, timeout=None):
         return self.doc is not None
@@ -160,12 +161,20 @@ def test_the_octoprint_record_carries_name_and_setup() -> None:
     assert "setup" not in txt(reg.service_info)
 
 
-def test_no_keys_before_muon_setup_has_decided() -> None:
-    # public_state() says "complete" while undecided; that must not leak out
+def test_no_keys_before_muon_setup_has_loaded() -> None:
+    # public_state() says "complete" before loading; that must not leak out
     # as "Ready" for a printer that may be new.
     reg, _, _ = build(M1, FakeSetup(None))
     octo = txt(reg.octo_service_info)
     assert "setup" not in octo and "name" not in octo
+
+
+def test_registration_advertises_pending_until_the_decision() -> None:
+    reg, _, server = build(M1, FakeSetup({"state": "pending"}))
+    assert txt(reg.octo_service_info)["setup"] == "pending"
+    handler = server.handlers["muon_setup:muon_setup_changed"]
+    asyncio.run(handler(state("complete")))
+    assert txt(reg.octo_service_info)["setup"] == "complete"
 
 
 def test_registration_waits_for_the_stored_setup_document() -> None:
