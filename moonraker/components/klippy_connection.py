@@ -245,13 +245,17 @@ class KlippyConnection:
         except (TypeError, ValueError):
             if not self.limit_pending_requests:
                 raise
-            self._fail_request(request, ServerError("Invalid Klippy request arguments", 400))
+            self._fail_request(
+                request, ServerError("Invalid Klippy request arguments", 400)
+            )
             return
         try:
             writer.write(data)
             await writer.drain()
         except asyncio.CancelledError:
-            self._fail_request(request, ServerError("Klippy Write Request Cancelled", 503))
+            self._fail_request(
+                request, ServerError("Klippy Write Request Cancelled", 503)
+            )
             raise
         except Exception:
             self._fail_request(request, ServerError("Klippy Write Request Error", 503))

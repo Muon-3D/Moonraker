@@ -78,13 +78,20 @@ async def test_ten_thousand_calls_stay_bounded_and_recover(monkeypatch):
     monkeypatch.setattr(kc, "KlippyRequest", TrackedRequest)
     monkeypatch.setattr(kc, "READ_REQUEST_TIMEOUT", .15)
     async with connect(limits=True) as (connection, klippy, _):
+        async def expect_error(method, args):
+            try:
+                await connection.request(WebRequest(method, args))
+            except ServerError as error:
+                return error.status_code, str(error)
+            pytest.fail("The stalled socket unexpectedly returned a result")
+
         for wave in range(20):
             calls = []
             for i in range(250):
-                calls.append(call(connection, "info"))
-                calls.append(call(connection, "objects/query", {
+                calls.append(asyncio.create_task(expect_error("info", {})))
+                calls.append(asyncio.create_task(expect_error("objects/query", {
                     "objects": {f"object_{wave}_{i}": None}
-                }))
+                })))
             await asyncio.sleep(0)
             assert len(connection.pending_requests) == kc.MAX_PENDING_READS
             assert connection.read_waiters == kc.MAX_READ_WAITERS
@@ -92,19 +99,13 @@ async def test_ten_thousand_calls_stay_bounded_and_recover(monkeypatch):
             sent = await klippy.receive(kc.MAX_PENDING_READS)
             old_info, = [request for request in sent if request["method"] == "info"]
 
-            results = await asyncio.gather(*calls, return_exceptions=True)
-            assert all(isinstance(result, ServerError) for result in results)
-            assert sum(result.status_code == 504 for result in results) == kc.MAX_READ_WAITERS
-            assert all(
-                result.status_code == 503 or "timed out" in str(result)
-                for result in results
-            )
-            assert all(result.status_code == 504 or result.status_code == 503
-                       for result in results)
+            results = await asyncio.gather(*calls)
+            assert sum(status == 504 for status, _ in results) == kc.MAX_READ_WAITERS
+            assert all(status == 503 or (status == 504 and "timed out" in message)
+                       for status, message in results)
             assert not connection.pending_requests
             assert not connection.pending_reads
             assert connection.read_waiters == 0
-            del calls, results
             gc.collect()
             assert not live_requests
 
