@@ -19,14 +19,14 @@ dependencies = [
     "jinja2==3.1.6",
     "dbus-fast>=2.21.3, <=2.44.1",
     "apprise==1.9.2",
-    "urllib3>=2.6.3",
+    "urllib3>=2.8.0",
     "markdown>=3.8.1",
     "ldap3==2.9.1",
     "python-periphery==2.4.1",
     "importlib_metadata==6.7.0 ; python_version=='3.7'",
     "importlib_metadata==8.2.0 ; python_version>='3.8'"
 ]
-requires-python = ">=3.7"
+requires-python = ">=3.11"
 readme = "README.md"
 license = {text = "GPL-3.0-only"}
 keywords = ["klipper", "3D printing", "server", "moonraker"]
@@ -34,10 +34,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.7",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
