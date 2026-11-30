@@ -85,6 +85,16 @@ klippy_uds_address: /tmp/klippy_uds
 #     klippy_uds_address: {data_path}/comms/klippy.sock
 #
 #   Default is /tmp/klippy_uds.
+klippy_request_limits: False
+#   Opt in to bounded Klippy requests on this printer. Identical pending reads
+#   (info without client identification, objects/query, objects/list,
+#   list_endpoints, and gcode/help) share one request and time out 10 seconds
+#   after it was first queued. A read timeout returns HTTP 504.
+#   There are at most 128 pending requests, including one slot reserved for
+#   emergency stop, at most 64 distinct pending reads, and at most 256 callers
+#   waiting for reads. At capacity, new work is rejected with HTTP 503 before
+#   sending it to Klippy. Accepted G-code scripts retain their existing wait.
+#   The default is False. Enable only on a printer selected for validation.
 route_prefix:
 #   A prefix prepended to the path for each HTTP endpoint.  For example
 #   if the route_prefix is set to moonraker/printer1, then the server info
