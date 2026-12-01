@@ -43,7 +43,7 @@ ZC_REBIND_CLOSE_TIMEOUT = 5.
 # MUON (KAN-475, MR-8): the TXT keys OrcaSlicer's Bonjour dialog reads from a
 # Muon printer's OctoPrint record (OrcaSlicer#4, OR-2).
 MUON_TXT_KEYS = ("name", "setup")
-MUON_SETUP_STATES = ("new", "in_progress", "complete")
+MUON_SETUP_STATES = ("new", "in_progress", "pending", "complete")
 
 def _muon_txt(state: Dict[str, Any]) -> Dict[str, str]:
     """`name` and `setup` from a muon_setup public state.
@@ -308,12 +308,13 @@ class ZeroconfRegistrar:
         setup = (self.server.lookup_component("muon_setup", None)
                  if self.octoprint_discovery else None)
         if setup is not None:
-            # Wait for normal stored-state loading, but still advertise an
-            # unresolved migration. Its later state event fills these keys.
+            # Don't advertise the "complete" fallback before stored state
+            # loads. An unresolved migration can already advertise "pending".
             await setup.wait_resolved(timeout=10.0)
-        if setup is not None and getattr(setup, "doc", None) is not None:
-            # Already decided; otherwise its first change event fills these.
-            self.muon_txt = _muon_txt(setup.public_state())
+            state = setup.public_state()
+            if (getattr(setup, "doc", None) is not None
+                    or state.get("state") == "pending"):
+                self.muon_txt = _muon_txt(state)
         self.service_info = AsyncServiceInfo(
             ZC_SERVICE_TYPE,
             zc_service_name,

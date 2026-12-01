@@ -147,6 +147,7 @@ class TestFreshStartAndMigration:
         """The review's trap: on an image without /wifi/saved, /wifi/current
         is null until NetworkManager associates, and that must not be saved
         as `new`. Once the real answer arrives, the unit is migrated."""
+        monkeypatch.setattr(pkg, "STARTUP_WAIT", 0.01)
         monkeypatch.setattr(pkg, "MIGRATION_RETRY", 0.01)
         aux = fresh_aux()
         del aux.routes[("GET", "/wifi/saved")]
@@ -181,11 +182,17 @@ class TestFreshStartAndMigration:
                 return h
             assert h.setup.doc is None
             assert "state" not in h.db.namespaces["muon_setup"]
+            assert (await h.get())["state"] == "pending"
             if unsure == "link_not_answering":
                 link_state["answering"] = True
             else:
                 aux.routes[("GET", "/wifi/current")] = {"ssid": "HomeWiFi"}
             await asyncio.wait_for(start, 2)
+            assert (await h.get())["state"] == "complete"
+            assert [change["state"] for change in h.server.changes()] == ["complete"]
+            assert h.setup._marker_task is not None
+            await asyncio.wait_for(h.setup._marker_task, 2)
+            assert aux.posted("/setup/complete") == [{"by": "migrated"}]
             return h
         assert run(go()).doc["state"] == "complete"
 
@@ -202,8 +209,6 @@ class TestFreshStartAndMigration:
         assert run(go()).doc["state"] == "new"
 
     def test_while_aux_is_down_nothing_is_decided_or_stored(self, monkeypatch):
-        """A printer in the field must never read `new`, even briefly: the
-        panel's guard would send it into setup at boot."""
         monkeypatch.setattr(pkg, "STARTUP_WAIT", 0.05)
         monkeypatch.setattr(pkg, "MIGRATION_RETRY", 0.05)
         aux = fresh_aux()
@@ -213,7 +218,9 @@ class TestFreshStartAndMigration:
             h = Harness(aux=aux)
             start = asyncio.ensure_future(h.setup._startup(poll=False))
             state = await h.get()
-            assert state["state"] == "complete"
+            assert state["state"] == "pending"
+            assert h.setup.public_state() == state
+            assert state["nearby"] is None
             assert "state" not in h.db.namespaces["muon_setup"]
             # Writes are refused with the Aux code until it is decided.
             result = await h.post("/goto", {"rev": 1, "step": "language"})
@@ -222,7 +229,47 @@ class TestFreshStartAndMigration:
             aux.down = False
             await asyncio.wait_for(start, 2)
             assert h.doc["state"] == "new"
+            assert h.stored()["state"] == "new"
             assert h.server.changes()[-1]["state"] == "new"
+        run(go())
+
+    def test_aux_silence_only_holds_the_decision_until_the_limit(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(pkg, "STARTUP_WAIT", 0.01)
+        monkeypatch.setattr(pkg, "MIGRATION_RETRY", 0.01)
+        monkeypatch.setattr(pkg, "MIGRATION_UNSURE_LIMIT", 0.1)
+        aux = fresh_aux()
+        aux.down = True
+
+        async def go():
+            h = Harness(aux=aux)
+            start = asyncio.ensure_future(h.setup._startup(poll=False))
+            assert (await h.get())["state"] == "pending"
+            assert "state" not in h.db.namespaces["muon_setup"]
+            await asyncio.wait_for(start, 2)
+            assert (await h.get())["state"] == "new"
+            assert h.stored()["state"] == "new"
+            assert [change["state"] for change in h.server.changes()] == ["new"]
+
+        run(go())
+        assert "Aux still not answering" in caplog.text
+
+    def test_a_stored_complete_printer_never_enters_setup_at_boot(self):
+        aux = fresh_aux()
+        aux.down = True
+
+        async def go():
+            h = Harness(stored=complete_state(), aux=aux, namespaces={
+                "muon_setup": {"internal": {"marker_written": True}},
+            })
+            assert h.setup.public_state()["state"] == "complete"
+            assert h.setup.public_state()["cursor"] == "finish"
+            await h.setup._startup(poll=False)
+            assert (await h.get())["state"] == "complete"
+            assert [change["state"] for change in h.server.changes()] == ["complete"]
+            assert aux.calls == []
+
         run(go())
 
     def test_a_stored_state_is_loaded_not_migrated_again(self):
@@ -1403,7 +1450,7 @@ class TestAuxUnavailable:
                 result = await h.post(endpoint, body)
                 assert result["ok"] is False, endpoint
                 assert result["error"]["code"] == "aux_unavailable", endpoint
-            assert (await h.get())["state"] == "complete"
+            assert (await h.get())["state"] == "pending"
             h.setup._closed = True
             await asyncio.wait_for(task, 1)
         run(go())

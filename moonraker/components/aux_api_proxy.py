@@ -641,8 +641,8 @@ class AuxAutoProxy:
         return "protected"
 
     def _setup_state(self) -> Optional[str]:
-        """new | in_progress | complete, from muon_setup, or None when it is
-        not configured on this printer."""
+        """new | in_progress | pending | complete, from muon_setup, or None
+        when it is not configured on this printer."""
         setup = self.server.lookup_component("muon_setup", None)
         if setup is None:
             return None
