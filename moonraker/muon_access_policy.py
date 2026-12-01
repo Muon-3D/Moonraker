@@ -878,6 +878,9 @@ def decide_action(
         if action.name in BLUETOOTH_ACTIONS:
             return Decision(True, action.name)
         return Decision(False, action.name, BLUETOOTH_REASON)
+    if (state.entry == ENTRY_OPEN and principal.home
+            and action.name in ("wifi", "hotspot")):
+        return Decision(True, action.name, "", SIGNED_OUT_GUEST)
     if principal.role == VIEWER and not (action.read or action.viewer_allowed):
         return Decision(False, action.name, "a Viewer can only watch")
     if action.delegated:

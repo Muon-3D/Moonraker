@@ -10,6 +10,7 @@ import asyncio
 import json
 import pathlib
 import time
+from types import SimpleNamespace
 from typing import Any, Dict
 
 import pytest
@@ -17,7 +18,7 @@ import pytest
 from moonraker import muon_access_policy as policy
 from moonraker import muon_floor
 from moonraker.common import APIDefinition, RequestType, UserInfo, WebRequest
-from moonraker.components import muon_access_api
+from moonraker.components import muon_access_api, muon_link
 from moonraker.utils.exceptions import ServerError
 
 from muon_access_fakes import (
@@ -117,6 +118,15 @@ class TestTheContract:
         result = asyncio.run(api.request({"entry": "protected"},
                                          RequestType.POST, *HOME))
         assert result == {"applied": False}
+        assert access.record["entry"] == "open"
+
+    def test_open_network_access_does_not_expose_ownership_changes(self):
+        _access, server = printer_for(CASES[4])
+        muon_link.MuonLink(SimpleNamespace(
+            get_server=lambda: server, get=lambda _key, default: default,
+        ))
+        for action in ("confirm", "unlink"):
+            assert f"/server/muon/link/{action}" not in server.handlers
 
     def test_answer_is_the_panels_alone_through_the_request_path(self):
         access, server = printer_for(CASES[3])

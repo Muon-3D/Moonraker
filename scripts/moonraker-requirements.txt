@@ -2,7 +2,7 @@
 --find-links=python_wheels
 tornado==6.5.9
 pyserial==3.5
-pillow>=12.2.0, <=12.3.0
+pillow>=13.0.0, <14
 streaming-form-data>=1.11.0, <=1.19.1
 distro==1.9.0
 inotify-simple==1.3.5
@@ -13,6 +13,8 @@ preprocess-cancellation==0.2.1
 jinja2==3.1.6
 dbus-fast>=2.21.3, <=2.44.1
 apprise==1.9.2
+urllib3>=2.8.0
+markdown>=3.8.1
 ldap3==2.9.1
 python-periphery==2.4.1
 importlib_metadata==6.7.0 ; python_version=='3.7'

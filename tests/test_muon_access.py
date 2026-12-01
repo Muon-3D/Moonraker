@@ -31,6 +31,7 @@ LOOPBACK = ipaddress.ip_address("127.0.0.1")
 LAN = ipaddress.ip_address("192.168.1.50")
 SENTINEL = ipaddress.ip_address("192.0.2.1")
 HOTSPOT = ipaddress.ip_address("10.42.0.23")
+BLUETOOTH = muon_floor.BLUETOOTH_SENTINEL
 PUBLIC = ipaddress.ip_address("203.0.113.9")
 
 # The printer's own interfaces in these tests: a /24 LAN and an IPv6 /64.
@@ -229,6 +230,8 @@ class TestStandardForEveryLevelAndRole:
             may = RANK[level] >= RANK[needed]
             if role == "viewer":
                 may = may and row in VIEWER_ROWS
+            if entry == "open" and row in {"wifi", "hotspot"}:
+                may = True
             if may:
                 assert message is None, (level, role, row, message)
             else:
@@ -526,10 +529,10 @@ class TestOwnerReadings:
         s = state(owner="account", entry="open")
         assert policy.effective_preset(s) == "relaxed"
         policy.set_state(s)
-        # Jack's single-owner Open case: a guest at home may print, Wi-Fi
+        # A guest at home may print and change Wi-Fi or the hotspot.
         assert refused("print", LAN, TRUSTED_USER) is None
         assert refused("wifi", LAN, TRUSTED_USER) is None
-        assert refused("hotspot", LAN, TRUSTED_USER) is not None
+        assert refused("hotspot", LAN, TRUSTED_USER) is None
         assert refused("updates", LAN, TRUSTED_USER) is not None
         assert refused("protection", LAN, TRUSTED_USER) is not None
 
@@ -599,12 +602,12 @@ class TestTheUnknownOwnerWindow:
     def test_open_keeps_the_guest_rows_and_puts_admin_rows_at_the_panel(self):
         policy.set_state(state(entry="open", owner="unknown"))
         for row in ("read", "emergency_stop", "print", "files", "motion",
-                    "wifi"):
+                    "wifi", "hotspot"):
             assert refused(row, LAN, TRUSTED_USER) is None, row
         # KAN-3603: Relaxed lets anyone at home rename (it needed a signed-in
         # guest before Jack's 17 Nov rule for an Open printer)
         assert refused("rename", LAN, TRUSTED_USER) is None
-        trusted = gateway("admin", "operator")
+        trusted = gateway("admin", "operator", home=False)
         for row in ("protection", "hotspot", "updates", "console", "config",
                     "files_others"):
             message = refused(row, SENTINEL, trusted)
@@ -645,7 +648,7 @@ class TestTheUnknownOwnerWindow:
 
         asyncio.run(start())
         assert access.owner == "unknown"
-        trusted = gateway("admin", "operator")
+        trusted = gateway("admin", "operator", home=False)
         assert "panel" in (refused("hotspot", SENTINEL, trusted) or "")
         link.answers = True
         asyncio.run(access.refresh_owner())
@@ -655,6 +658,82 @@ class TestTheUnknownOwnerWindow:
         link.answers = False
         asyncio.run(access.refresh_owner())
         assert access.owner == "account"
+
+
+class TestOpenNetworkControls:
+    @pytest.mark.parametrize("endpoint,capability", [
+        ("/server/aux/wifi/connect", "wifi"),
+        ("/server/aux/wifi/disconnect", "wifi"),
+        ("/server/aux/wifi/ap/up", "hotspot"),
+        ("/server/aux/wifi/ap/down", "hotspot"),
+    ])
+    @pytest.mark.parametrize("entry,preset", [
+        ("open", "relaxed"), ("open", "standard"), ("open", "strict"),
+        ("protected", "standard"),
+    ])
+    @pytest.mark.parametrize("owner", ["none", "account", "organisation", "unknown"])
+    @pytest.mark.parametrize("caller", [
+        "lan-signed-out", "lan-member", "hotspot", "paired-home-member",
+        "paired-home-viewer", "bluetooth-signed-out", "bluetooth-member",
+        "away", "paired-away-member", "paired-away-admin", "panel",
+    ])
+    def test_dispatch(self, monkeypatch, endpoint, capability, entry, preset,
+                      owner, caller):
+        monkeypatch.setattr(muon_floor, "_setup_complete_source", lambda: True)
+        muon_floor.set_protection_level(
+            muon_floor.LEVEL_OPEN if entry == "open"
+            else muon_floor.LEVEL_PROTECTED
+        )
+        # Even an Admin override must not restrict Open home network controls.
+        overrides = {"wifi": policy.ADMIN, "hotspot": policy.ADMIN} if (
+            entry == "open" and preset == "strict"
+        ) else {}
+        policy.set_state(state(entry=entry, preset=preset, owner=owner,
+                               overrides=overrides))
+        member = gateway("member", "operator", home=True)
+        ip, user = {
+            "lan-signed-out": (LAN, None),
+            "lan-member": (LAN, member),
+            "hotspot": (HOTSPOT, None),
+            "paired-home-member": (SENTINEL, member),
+            "paired-home-viewer": (SENTINEL, gateway("member", "viewer")),
+            "bluetooth-signed-out": (BLUETOOTH, None),
+            # Even a home-marked Bluetooth token is resolved as off-home.
+            "bluetooth-member": (BLUETOOTH, member),
+            "away": (PUBLIC, None),
+            "paired-away-member": (SENTINEL, gateway("member", "operator", False)),
+            "paired-away-admin": (SENTINEL, gateway("admin", "operator", False)),
+            "panel": (LOOPBACK, None),
+        }[caller]
+        assert policy.classify(endpoint, RequestType.POST) == (
+            policy.ACTIONS[capability],
+        )
+        may = (
+            caller == "panel"
+            or (entry == "open" and caller in {
+                "lan-signed-out", "lan-member", "hotspot",
+                "paired-home-member", "paired-home-viewer",
+            })
+            or (caller == "paired-away-admin" and (
+                owner != "unknown" or (entry == "open" and preset == "relaxed"
+                                       and capability == "wifi")
+            ))
+            or (entry == "protected" and caller == "paired-home-member"
+                and owner == "organisation" and capability == "wifi")
+        )
+        api = _api(endpoint)
+        if may:
+            assert asyncio.run(api.request({}, RequestType.POST, HTTP, ip, user)) == {
+                "reached": endpoint,
+            }
+        else:
+            with pytest.raises(ServerError) as err:
+                asyncio.run(api.request({}, RequestType.POST, HTTP, ip, user))
+            assert err.value.status_code == 403
+            if caller == "bluetooth-signed-out":
+                assert "setup routes only" in str(err.value)
+            if caller == "bluetooth-member" and owner != "unknown":
+                assert "home network" in str(err.value)
 
 
 class TestHomeOnly:
@@ -1247,3 +1326,12 @@ class TestTheSettings:
             asyncio.run(api.request({"entry": "protected"}, RequestType.POST,
                                     HTTP, LAN, TRUSTED_USER))
         assert str(err.value).startswith("access-denied:protection:")
+
+    def test_a_lan_caller_cannot_change_legacy_protection_on_open(self):
+        _access, protection, _server = _printer(old_level=0, link="linked")
+        endpoint = "/server/muon/protection"
+        api = APIDefinition.create(endpoint, ["POST"], protection._handle)
+        with pytest.raises(ServerError) as err:
+            asyncio.run(api.request({"level": 1}, RequestType.POST, HTTP, LAN))
+        assert err.value.status_code == 403
+        assert muon_floor.protection_level() == muon_floor.LEVEL_OPEN
