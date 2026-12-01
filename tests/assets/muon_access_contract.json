@@ -91,7 +91,7 @@
         "levelsPreset": "relaxed"
       },
       "set_entry": {"params": {"entry": "protected"}, "result": {"applied": false}},
-      "capabilities": {"print": "allowed", "wifi": "allowed", "hotspot": "refused", "protection": "ask"}
+      "capabilities": {"print": "allowed", "wifi": "allowed", "hotspot": "allowed", "protection": "ask"}
     },
     {
       "name": "one owner, Open, a Viewer through the gateway",
