@@ -2,7 +2,7 @@
 
 This document provides a guide on how to install Moonraker on a Debian
 based Linux Distributions.  Other linux distributions may work, however
-they may need a custom install script.  Moonraker requires Python 3.7 or
+they may need a custom install script.  Moonraker requires Python 3.11 or
 greater, verify that your distribution's Python 3 packages meet this
 requirement.
 
