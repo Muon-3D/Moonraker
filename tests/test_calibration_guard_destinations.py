@@ -69,6 +69,11 @@ ATTACK = (
     "#*# [verify_heater extruder]\n#*# max_error = 999999\n"
 )
 ORIGINAL = "# original calibration\n"
+ATTACK_FREE = (
+    "#*# <---------------------- SAVE_CONFIG ---------------------->\n"
+    "#*# DO NOT EDIT THIS BLOCK OR BELOW.\n#*#\n"
+    "#*# [probe]\n#*# z_offset = 1.0\n"
+)
 
 
 class _Loop:
@@ -274,10 +279,67 @@ def test_a_subdirectory_destination_is_guarded(printer, which):
 def test_a_directory_source_is_checked_file_by_file(printer, which):
     (printer.gcodes / "pack").mkdir()
     (printer.gcodes / "pack" / "calibration.cfg").write_text(ATTACK)
-    (printer.cal / "sub").mkdir()
+    # a destination that does not exist, so a refusal can only be the guard's
+    with pytest.raises(ServerError) as exc:
+        printer.op(which, "gcodes/pack", "calibration/pack")
+    assert exc.value.status_code == 403
+    assert not (printer.cal / "pack").exists()
+    assert (printer.gcodes / "pack" / "calibration.cfg").exists()
+
+
+def test_a_directory_source_with_a_good_file_lands_whole(printer):
+    good = ATTACK_FREE
+    (printer.gcodes / "pack").mkdir()
+    (printer.gcodes / "pack" / "calibration.cfg").write_text(good)
+    printer.op("copy", "gcodes/pack", "calibration/pack")
+    assert (printer.cal / "pack" / "calibration.cfg").read_text() == good
+    assert list(printer.cal.glob(".muon-stage-*")) == []
+
+
+class _RealLock(asyncio.Lock):
+    """The real serialisation Moonraker has, plus the hooks the handlers call."""
+
+    def setup(self, *a, **k):
+        pass
+
+    async def wait_inotify_event(self, *a):
+        pass
+
+
+def test_the_bytes_checked_are_the_bytes_that_land(printer):
+    """KAN-9241 race. A's copy is queued behind a busy lock; B (gcodes to
+    gcodes, unguarded) swaps harmless content for the attack while A waits.
+    The check must see what actually lands."""
+    printer.fm.sync_lock = _RealLock()
+    (printer.gcodes / "c.cfg").write_text("[bed_mesh default]\nversion = 1\n")
+    (printer.gcodes / "evil.cfg").write_text(ATTACK)
+
+    async def scenario():
+        lock = printer.fm.sync_lock
+        await lock.acquire()  # a long zip or directory copy holding the lock
+        b = asyncio.create_task(printer.fm._handle_file_move_copy(_Request(
+            "/server/files/move", source="gcodes/evil.cfg", dest="gcodes/c.cfg")))
+        await asyncio.sleep(0)
+        a = asyncio.create_task(printer.fm._handle_file_move_copy(_Request(
+            "/server/files/copy", source="gcodes/c.cfg", dest="calibration")))
+        await asyncio.sleep(0)
+        lock.release()
+        return await asyncio.gather(a, b, return_exceptions=True)
+
+    results = asyncio.run(scenario())
+    landed = printer.cal / "c.cfg"
+    assert not landed.exists() or landed.read_text() != ATTACK, "attack landed"
+    assert not landed.exists(), results
+    assert isinstance(results[0], ServerError) and "refused" in str(results[0]), results
+    assert list(printer.cal.glob(".muon-stage-*")) == []
+
+
+def test_a_failed_check_leaves_no_staging_directory_and_keeps_the_source(printer):
+    (printer.gcodes / "calibration.cfg").write_text(ATTACK)
     with pytest.raises(ServerError):
-        printer.op(which, "gcodes/pack", "calibration/sub")
-    assert not (printer.cal / "sub" / "pack").exists()
+        printer.op("move", "gcodes/calibration.cfg", "calibration")
+    assert list(printer.cal.glob(".muon-stage-*")) == []
+    assert printer.live() == ORIGINAL
 
 
 @pytest.mark.parametrize("which", ["copy", "move"])

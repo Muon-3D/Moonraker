@@ -888,6 +888,55 @@ class FileManager:
             source_path, self._effective_move_copy_dest(ep, source_path, dest_path)
         )
 
+    def _staged_calibration_op(
+        self, ep: str, source_path: str, dest_path: str
+    ) -> str:
+        """Copy or move into the calibration root so the bytes checked are the
+        bytes that land (KAN-9241).
+
+        Reading the source for the allowlist and later letting shutil read it
+        again leaves a window in which another queued request (a move in
+        gcodes, which is itself unguarded) swaps the content. So: copy the
+        source once into a private staging directory on the destination's
+        filesystem, run the allowlist on that copy, and publish it with an
+        atomic rename. A move then removes the source. Runs in a thread, with
+        the file-manager lock held by the caller.
+        """
+        effective = self._effective_move_copy_dest(ep, source_path, dest_path)
+        real = os.path.realpath(effective)
+        name = os.path.basename(real)
+        src_is_dir = os.path.isdir(source_path)
+        if os.path.lexists(real) and (
+            src_is_dir or (ep == "/server/files/move" and real != os.path.realpath(dest_path))
+        ):
+            # shutil.copytree and shutil.move into a directory both refuse to
+            # overwrite; keep that.
+            raise self.server.error(f"Destination path '{effective}' already exists")
+        if os.path.isdir(real):
+            raise self.server.error(f"Destination path '{effective}' is a directory")
+        stage = tempfile.mkdtemp(prefix=".muon-stage-", dir=os.path.dirname(real))
+        try:
+            staged = os.path.join(stage, name)
+            if src_is_dir:
+                shutil.copytree(source_path, staged)
+                for dirpath, _dirs, files in os.walk(staged):
+                    for fname in files:
+                        self._guard_calibration_write(
+                            os.path.join(dirpath, fname), fname
+                        )
+            else:
+                shutil.copy2(source_path, staged)
+                self._guard_calibration_write(staged, name)
+            os.replace(staged, real)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        if ep == "/server/files/move":
+            if src_is_dir:
+                shutil.rmtree(source_path)
+            else:
+                os.remove(source_path)
+        return effective
+
     async def _handle_file_move_copy(self,
                                      web_request: WebRequest
                                      ) -> Dict[str, Any]:
@@ -902,6 +951,10 @@ class FileManager:
         # MUON, CFG-2: otherwise the allowlist on upload is bypassed by
         # uploading to gcodes and moving the file into place. KAN-9241: judged
         # on where the file really lands, whatever root the request names.
+        # This early look only refuses an obvious violation before the request
+        # queues on the lock. It is NOT the authority: the source can change
+        # while we wait, so the bytes that land are staged, checked and
+        # published inside the lock by _staged_calibration_op below.
         self._guard_calibration_move_copy(ep, source_path, dest_path)
         self.check_reserved_path(source_path, False)
         self.check_reserved_path(dest_path, True)
@@ -947,6 +1000,11 @@ class FileManager:
                 "source": f"{source_root}/{source_rel}",
                 "dest": f"{dest_root}/{dest_rel}",
             })
+            if self._lands_in_guarded_root(effective_dest) is not None:
+                # MUON, KAN-9241: check-then-use on the SAME bytes. Decided
+                # here, under the lock, after the in-use checks above.
+                def op_func(src: str, dst: str, _ep: str = ep) -> str:
+                    return self._staged_calibration_op(_ep, src, dst)
             self.sync_lock.setup(action, dest_path, move_copy=True)
             try:
                 full_dest = await self.event_loop.run_in_thread(
