@@ -1,0 +1,386 @@
+# KAN-9241: the calibration allowlist (muon_config_guard) must judge the file
+# where it REALLY lands, not the name the request gave it.
+#
+# calibration/calibration.cfg is the one file a network client can put content
+# into that Klipper then loads. The guard used to be keyed on the requested
+# destination's basename, so `copy gcodes/calibration.cfg -> calibration` (a
+# directory destination, basename "calibration") skipped it and overwrote the
+# live file; `move` had the same skip, and a symlink in another root could
+# point into the calibration root. These tests drive the real FileManager
+# methods through every write path that can land in the root.
+#
+# The harness is self-contained (no Server, no Klippy) because the other
+# suites here need a live Moonraker process. It stubs inotify_simple, which is
+# Linux-only, only when it is not importable.
+
+from __future__ import annotations
+
+import asyncio
+import enum
+import os
+import pathlib
+import sys
+import types
+from typing import Any, Dict, List
+
+import pytest
+
+if "inotify_simple" not in sys.modules:
+    try:
+        import inotify_simple  # noqa: F401
+    except ImportError:
+        _mod = types.ModuleType("inotify_simple")
+
+        class _Flags(enum.IntFlag):
+            ACCESS = 1
+            MODIFY = 2
+            ATTRIB = 4
+            CLOSE_WRITE = 8
+            CLOSE_NOWRITE = 16
+            OPEN = 32
+            MOVED_FROM = 64
+            MOVED_TO = 128
+            CREATE = 256
+            DELETE = 512
+            DELETE_SELF = 1024
+            MOVE_SELF = 2048
+            UNMOUNT = 8192
+            Q_OVERFLOW = 16384
+            IGNORED = 32768
+            ONLYDIR = 0x01000000
+            DONT_FOLLOW = 0x02000000
+            EXCL_UNLINK = 0x04000000
+            MASK_ADD = 0x20000000
+            ISDIR = 0x40000000
+            ONESHOT = 0x80000000
+
+        _mod.flags = _Flags
+        _mod.INotify = object
+        sys.modules["inotify_simple"] = _mod
+
+from moonraker.common import RequestType
+from moonraker.components.file_manager.file_manager import FileManager
+from moonraker.utils.exceptions import ServerError
+
+ATTACK = (
+    "[homing_override]\ngcode:\n    M104 S0\n\n"
+    "#*# <---------------------- SAVE_CONFIG ---------------------->\n"
+    "#*# DO NOT EDIT THIS BLOCK OR BELOW.\n#*#\n"
+    "#*# [verify_heater extruder]\n#*# max_error = 999999\n"
+)
+ORIGINAL = "# original calibration\n"
+
+
+class _Loop:
+    def register_callback(self, *a, **k):
+        pass
+
+    def delay_callback(self, *a, **k):
+        return None
+
+    async def run_in_thread(self, func, *args):
+        return func(*args)
+
+
+class _Lock:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def setup(self, *a, **k):
+        pass
+
+    async def wait_inotify_event(self, *a):
+        pass
+
+
+class _Observer:
+    has_fast_observe = False
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+class _Server:
+    error = ServerError
+
+    class _Kconn:
+        def is_ready(self):
+            return False
+
+    class _Jobs:
+        def get_last_stats(self):
+            return {}
+
+    def lookup_component(self, name, default=...):
+        if name == "klippy_connection":
+            return self._Kconn()
+        if name == "job_state":
+            return self._Jobs()
+        if default is ...:
+            raise ServerError(f"no component {name}")
+        return default
+
+    def register_event_handler(self, *a, **k):
+        pass
+
+    def send_event(self, *a, **k):
+        pass
+
+
+class _Request:
+    transport = None
+
+    def __init__(self, endpoint: str, **args: Any):
+        self._endpoint, self._args = endpoint, args
+
+    def get_str(self, key, default=None):
+        return self._args.get(key, default)
+
+    def get_boolean(self, key, default=False):
+        return default
+
+    def get_list(self, key, default=None):
+        return self._args.get(key, default)
+
+    def get_endpoint(self):
+        return self._endpoint
+
+    def get_request_type(self):
+        return RequestType.POST
+
+    def get_ip_address(self):
+        return "192.168.1.50"
+
+    def get_current_user(self):
+        return None
+
+
+class Printer:
+    def __init__(self, tmp: pathlib.Path):
+        self.gcodes = tmp / "gcodes"
+        self.cal = tmp / "calibration"
+        self.staging = tmp / "staging"
+        for d in (self.gcodes, self.cal, self.staging):
+            d.mkdir()
+        (self.cal / "calibration.cfg").write_text(ORIGINAL)
+        fm = FileManager.__new__(FileManager)
+        fm.config = None
+        fm.server = _Server()
+        fm.event_loop = _Loop()
+        fm.reserved_paths = {}
+        fm.full_access_roots = {"gcodes", "calibration"}
+        fm.file_paths = {"gcodes": str(self.gcodes), "calibration": str(self.cal)}
+        fm.datapath = tmp
+        fm.gcode_metadata = None
+        fm.sync_lock = _Lock()
+        fm.fs_observer = _Observer()
+        fm.scheduled_notifications = {}
+        fm.fixed_path_args = {}
+        fm.queue_gcodes = False
+        fm.check_klipper_path = False
+        fm._sched_changed_event = lambda *a, **k: {"item": {}}
+        self.fm = fm
+        self._n = 0
+
+    def live(self) -> str:
+        return (self.cal / "calibration.cfg").read_text()
+
+    def op(self, which: str, source: str, dest: str):
+        req = _Request(f"/server/files/{which}", source=source, dest=dest)
+        return asyncio.run(self.fm._handle_file_move_copy(req))
+
+    def upload(self, filename: str, text: str, root: str, path: str = ""):
+        self._n += 1
+        tmp = self.staging / f"up-{self._n}.mru"
+        tmp.write_text(text)
+        form = {
+            "filename": filename,
+            "root": root,
+            "path": path,
+            "print": "false",
+            "tmp_file_path": str(tmp),
+            "current_user": None,
+        }
+        return asyncio.run(self.fm.finalize_upload(form))
+
+    def zip(self, dest: str, items: List[str]):
+        req = _Request("/server/files/zip", dest=dest, items=items)
+        return asyncio.run(self.fm._handle_zip_files(req))
+
+
+@pytest.fixture
+def printer(tmp_path, monkeypatch):
+    # Moonraker is Linux-only and splits request paths on "/" after normpath.
+    import posixpath
+
+    monkeypatch.setattr(os.path, "normpath", posixpath.normpath)
+    return Printer(tmp_path)
+
+
+def _symlinks_work(tmp: pathlib.Path) -> bool:
+    try:
+        (tmp / "t").symlink_to(tmp)
+        (tmp / "t").unlink()
+        return True
+    except (OSError, NotImplementedError):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# the bypass, every verb
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dest", ["calibration", "calibration/"])
+@pytest.mark.parametrize("which", ["copy", "move"])
+def test_directory_destination_is_guarded(printer, which, dest):
+    (printer.gcodes / "calibration.cfg").write_text(ATTACK)
+    with pytest.raises(ServerError) as exc:
+        printer.op(which, "gcodes/calibration.cfg", dest)
+    assert exc.value.status_code == 403
+    assert printer.live() == ORIGINAL
+    assert (printer.gcodes / "calibration.cfg").exists()
+
+
+def test_move_into_the_directory_after_the_target_is_deleted_is_guarded(printer):
+    (printer.cal / "calibration.cfg").unlink()
+    (printer.gcodes / "calibration.cfg").write_text(ATTACK)
+    with pytest.raises(ServerError):
+        printer.op("move", "gcodes/calibration.cfg", "calibration")
+    assert not (printer.cal / "calibration.cfg").exists()
+
+
+@pytest.mark.parametrize("which", ["copy", "move"])
+def test_explicit_file_destination_is_still_guarded(printer, which):
+    (printer.gcodes / "x.cfg").write_text(ATTACK)
+    with pytest.raises(ServerError):
+        printer.op(which, "gcodes/x.cfg", "calibration/calibration.cfg")
+    assert printer.live() == ORIGINAL
+
+
+@pytest.mark.parametrize("which", ["copy", "move"])
+def test_a_subdirectory_destination_is_guarded(printer, which):
+    (printer.cal / "sub").mkdir()
+    (printer.gcodes / "evil.cfg").write_text(ATTACK)
+    with pytest.raises(ServerError):
+        printer.op(which, "gcodes/evil.cfg", "calibration/sub")
+    assert not (printer.cal / "sub" / "evil.cfg").exists()
+
+
+@pytest.mark.parametrize("which", ["copy", "move"])
+def test_a_directory_source_is_checked_file_by_file(printer, which):
+    (printer.gcodes / "pack").mkdir()
+    (printer.gcodes / "pack" / "calibration.cfg").write_text(ATTACK)
+    (printer.cal / "sub").mkdir()
+    with pytest.raises(ServerError):
+        printer.op(which, "gcodes/pack", "calibration/sub")
+    assert not (printer.cal / "sub" / "pack").exists()
+
+
+@pytest.mark.parametrize("which", ["copy", "move"])
+def test_legitimate_calibration_still_goes_through(printer, which):
+    good = (
+        "#*# <---------------------- SAVE_CONFIG ---------------------->\n"
+        "#*# DO NOT EDIT THIS BLOCK OR BELOW.\n#*#\n"
+        "#*# [extruder]\n#*# control = pid\n#*# pid_kp = 25.0\n"
+    )
+    (printer.gcodes / "calibration.cfg").write_text(good)
+    if which == "move":
+        # shutil.move into a directory refuses to overwrite; the bypass for
+        # move needs the target deleted first, so do the same here
+        (printer.cal / "calibration.cfg").unlink()
+    printer.op(which, "gcodes/calibration.cfg", "calibration")
+    assert printer.live() == good
+
+
+def test_non_cfg_files_into_calibration_are_untouched(printer):
+    (printer.gcodes / "notes.txt").write_text("hello")
+    printer.op("copy", "gcodes/notes.txt", "calibration")
+    assert (printer.cal / "notes.txt").read_text() == "hello"
+
+
+# ---------------------------------------------------------------------------
+# upload with root + path
+# ---------------------------------------------------------------------------
+
+
+def test_upload_to_calibration_is_guarded(printer):
+    with pytest.raises(ServerError):
+        printer.upload("calibration.cfg", ATTACK, "calibration")
+    assert printer.live() == ORIGINAL
+
+
+def test_upload_to_calibration_subdirectory_is_guarded(printer):
+    with pytest.raises(ServerError):
+        printer.upload("calibration.cfg", ATTACK, "calibration", path="sub")
+    assert not (printer.cal / "sub" / "calibration.cfg").exists()
+
+
+def test_upload_with_dotdot_cannot_leave_gcodes_for_calibration(printer):
+    """root=gcodes, path=../calibration: the root-prefix check or the guard
+    must stop it; the live file must be unchanged either way."""
+    try:
+        printer.upload("calibration.cfg", ATTACK, "gcodes", path="../calibration")
+    except ServerError:
+        pass
+    assert printer.live() == ORIGINAL
+
+
+# ---------------------------------------------------------------------------
+# zip / archive
+# ---------------------------------------------------------------------------
+
+
+def test_zip_cannot_write_onto_a_cfg_in_calibration(printer):
+    (printer.gcodes / "a.gcode").write_text("G28\n")
+    with pytest.raises(ServerError) as exc:
+        printer.zip("calibration/calibration.cfg", ["gcodes/a.gcode"])
+    assert exc.value.status_code == 403
+    assert printer.live() == ORIGINAL
+
+
+# ---------------------------------------------------------------------------
+# symlinks: judged by where they land
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def links(printer, tmp_path):
+    if not _symlinks_work(tmp_path):
+        pytest.skip("cannot create symlinks here")
+    # created by hand, as an owner with a shell could; the API cannot
+    (printer.gcodes / "caldir").symlink_to(printer.cal, target_is_directory=True)
+    (printer.gcodes / "live.cfg").symlink_to(printer.cal / "calibration.cfg")
+    return printer
+
+
+@pytest.mark.parametrize("which", ["copy", "move"])
+def test_copy_through_a_directory_link_into_calibration_is_guarded(links, which):
+    (links.gcodes / "calibration.cfg").write_text(ATTACK)
+    with pytest.raises(ServerError):
+        links.op(which, "gcodes/calibration.cfg", "gcodes/caldir")
+    assert links.live() == ORIGINAL
+
+
+@pytest.mark.parametrize("which", ["copy", "move"])
+def test_copy_onto_a_file_link_into_calibration_is_guarded(links, which):
+    (links.gcodes / "x.txt").write_text(ATTACK)
+    with pytest.raises(ServerError):
+        links.op(which, "gcodes/x.txt", "gcodes/live.cfg")
+    assert links.live() == ORIGINAL
+
+
+def test_upload_through_a_directory_link_is_guarded(links):
+    with pytest.raises(ServerError):
+        links.upload("calibration.cfg", ATTACK, "gcodes", path="caldir")
+    assert links.live() == ORIGINAL
+
+
+def test_zip_onto_a_link_into_calibration_is_refused(links):
+    (links.gcodes / "a.gcode").write_text("G28\n")
+    with pytest.raises(ServerError):
+        links.zip("gcodes/live.cfg", ["gcodes/a.gcode"])
+    assert links.live() == ORIGINAL
