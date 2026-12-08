@@ -334,6 +334,82 @@ def test_the_bytes_checked_are_the_bytes_that_land(printer):
     assert list(printer.cal.glob(".muon-stage-*")) == []
 
 
+@pytest.mark.parametrize("which", ["copy", "move"])
+def test_what_is_published_is_the_staged_copy_that_was_checked(
+    printer, monkeypatch, which
+):
+    """The source changes AFTER it is staged and before the check. The check
+    must run on, and publish, the staged bytes: the attack content written to
+    the source in that window must never land. (If the guard looked at the
+    source instead, it would refuse a clean file here, or approve a dirty one
+    in the mirror case.)"""
+    import shutil
+
+    (printer.gcodes / "c.cfg").write_text(ATTACK_FREE)
+    real_copy2 = shutil.copy2
+
+    def copy_then_swap(src, dst, *a, **k):
+        out = real_copy2(src, dst, *a, **k)
+        pathlib.Path(src).write_text(ATTACK)
+        return out
+
+    monkeypatch.setattr(shutil, "copy2", copy_then_swap)
+    printer.op(which, "gcodes/c.cfg", "calibration")
+    assert (printer.cal / "c.cfg").read_text() == ATTACK_FREE
+
+
+def test_a_dirty_swap_after_staging_is_not_approved_by_the_clean_source(
+    printer, monkeypatch
+):
+    """Mirror image: staged bytes are the attack, the source is swapped to
+    something clean before the check. Checking the source would approve it."""
+    import shutil
+
+    (printer.gcodes / "c.cfg").write_text(ATTACK)
+    real_copy2 = shutil.copy2
+
+    def copy_then_clean(src, dst, *a, **k):
+        out = real_copy2(src, dst, *a, **k)
+        pathlib.Path(src).write_text(ATTACK_FREE)
+        return out
+
+    monkeypatch.setattr(shutil, "copy2", copy_then_clean)
+    # bypass the early advisory look, which would see the dirty source first
+    monkeypatch.setattr(
+        printer.fm, "_guard_calibration_move_copy", lambda *a, **k: None
+    )
+    with pytest.raises(ServerError):
+        printer.op("copy", "gcodes/c.cfg", "calibration")
+    assert not (printer.cal / "c.cfg").exists()
+
+
+def test_a_directory_copy_creates_missing_parents_as_before(printer):
+    (printer.gcodes / "pack").mkdir()
+    (printer.gcodes / "pack" / "calibration.cfg").write_text(ATTACK_FREE)
+    printer.op("copy", "gcodes/pack", "calibration/a/b")
+    assert (printer.cal / "a" / "b" / "calibration.cfg").read_text() == ATTACK_FREE
+    assert list(printer.cal.rglob(".muon-stage-*")) == []
+
+
+def test_a_refused_directory_copy_creates_no_parents(printer, monkeypatch):
+    (printer.gcodes / "pack").mkdir()
+    (printer.gcodes / "pack" / "calibration.cfg").write_text(ATTACK)
+    monkeypatch.setattr(
+        printer.fm, "_guard_calibration_move_copy", lambda *a, **k: None
+    )
+    with pytest.raises(ServerError):
+        printer.op("copy", "gcodes/pack", "calibration/a/b")
+    assert not (printer.cal / "a").exists()
+    assert list(printer.cal.rglob(".muon-stage-*")) == []
+
+
+def test_a_file_copy_to_a_missing_parent_still_fails(printer):
+    (printer.gcodes / "n.txt").write_text("x")
+    with pytest.raises(ServerError):
+        printer.op("copy", "gcodes/n.txt", "calibration/nope/n.txt")
+    assert not (printer.cal / "nope").exists()
+
+
 def test_a_failed_check_leaves_no_staging_directory_and_keeps_the_source(printer):
     (printer.gcodes / "calibration.cfg").write_text(ATTACK)
     with pytest.raises(ServerError):

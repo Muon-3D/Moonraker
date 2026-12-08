@@ -906,15 +906,21 @@ class FileManager:
         real = os.path.realpath(effective)
         name = os.path.basename(real)
         src_is_dir = os.path.isdir(source_path)
-        if os.path.lexists(real) and (
-            src_is_dir or (ep == "/server/files/move" and real != os.path.realpath(dest_path))
-        ):
+        is_move = ep == "/server/files/move"
+        into_dir = real != os.path.realpath(dest_path)
+        if os.path.lexists(real) and (src_is_dir or (is_move and into_dir)):
             # shutil.copytree and shutil.move into a directory both refuse to
             # overwrite; keep that.
             raise self.server.error(f"Destination path '{effective}' already exists")
         if os.path.isdir(real):
             raise self.server.error(f"Destination path '{effective}' is a directory")
-        stage = tempfile.mkdtemp(prefix=".muon-stage-", dir=os.path.dirname(real))
+        # Stage in the nearest existing ancestor (inside the root, which
+        # exists), so a refused copy creates no directories and a directory
+        # copy to a path with missing parents still works as copytree did.
+        ancestor = os.path.dirname(real)
+        while not os.path.isdir(ancestor):
+            ancestor = os.path.dirname(ancestor)
+        stage = tempfile.mkdtemp(prefix=".muon-stage-", dir=ancestor)
         try:
             staged = os.path.join(stage, name)
             if src_is_dir:
@@ -927,6 +933,8 @@ class FileManager:
             else:
                 shutil.copy2(source_path, staged)
                 self._guard_calibration_write(staged, name)
+            if src_is_dir:
+                os.makedirs(os.path.dirname(real), exist_ok=True)
             os.replace(staged, real)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
@@ -1003,8 +1011,9 @@ class FileManager:
             if self._lands_in_guarded_root(effective_dest) is not None:
                 # MUON, KAN-9241: check-then-use on the SAME bytes. Decided
                 # here, under the lock, after the in-use checks above.
-                def op_func(src: str, dst: str, _ep: str = ep) -> str:
+                def staged_op(src: str, dst: str, _ep: str = ep) -> str:
                     return self._staged_calibration_op(_ep, src, dst)
+                op_func = staged_op
             self.sync_lock.setup(action, dest_path, move_copy=True)
             try:
                 full_dest = await self.event_loop.run_in_thread(
