@@ -97,10 +97,14 @@ ALLOWED_SECTION_KEYS: Dict[str, FrozenSet[str]] = {
     # probe triggers are per printer (Muon3D_Klipper#157). Core.cfg gives
     # default_* values for a printer whose block lacks them; the per-printer
     # values live here so they can be tuned without changing core.
+    # calibration_gain: the ADC gain those counts were saved at
+    # (Muon3D_Klipper#185, B1 load cell 64 -> 16). LOAD_CELL_CALIBRATE_MAX
+    # writes it with reference_max_load_counts.
     "load_cell_probe": frozenset({
         "z_offset", "reference_max_load_counts",
         "counts_per_gram", "reference_tare_counts", "trigger_phase",
         "trigger_counts", "mesh_trigger_counts", "mesh_settle",
+        "calibration_gain",
     }),
     "probe": frozenset({"z_offset"}),
 }
