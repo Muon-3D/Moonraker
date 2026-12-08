@@ -908,6 +908,20 @@ class FileManager:
         src_is_dir = os.path.isdir(source_path)
         is_move = ep == "/server/files/move"
         into_dir = real != os.path.realpath(dest_path)
+        source_real = os.path.realpath(source_path)
+        if is_move and not into_dir and source_real == real:
+            # Moving a file onto itself (or an alias of itself): os.rename
+            # made that a no-op. Copying, replacing and then deleting the
+            # source would delete the only copy.
+            return effective
+        if src_is_dir and (
+            real == source_real or real.startswith(source_real + os.sep)
+        ):
+            # What shutil.move refused, and staging would recurse into itself.
+            raise self.server.error(
+                f"Cannot {'move' if is_move else 'copy'} '{source_path}' "
+                f"into itself or its own subdirectory '{effective}'"
+            )
         if os.path.lexists(real) and (src_is_dir or (is_move and into_dir)):
             # shutil.copytree and shutil.move into a directory both refuse to
             # overwrite; keep that.

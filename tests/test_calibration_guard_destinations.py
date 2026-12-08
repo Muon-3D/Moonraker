@@ -21,7 +21,7 @@ import os
 import pathlib
 import sys
 import types
-from typing import Any, Dict, List
+from typing import Any, List
 
 import pytest
 
@@ -408,6 +408,28 @@ def test_a_file_copy_to_a_missing_parent_still_fails(printer):
     with pytest.raises(ServerError):
         printer.op("copy", "gcodes/n.txt", "calibration/nope/n.txt")
     assert not (printer.cal / "nope").exists()
+
+
+@pytest.mark.parametrize(
+    "dest", ["calibration/calibration.cfg", "calibration/sub/../calibration.cfg"]
+)
+def test_moving_a_file_onto_itself_is_a_no_op(printer, dest):
+    (printer.cal / "sub").mkdir()
+    printer.op("move", "calibration/calibration.cfg", dest)
+    assert printer.live() == ORIGINAL
+    assert list(printer.cal.rglob(".muon-stage-*")) == []
+
+
+@pytest.mark.parametrize("which", ["copy", "move"])
+def test_a_directory_cannot_go_into_its_own_subtree(printer, which):
+    (printer.cal / "a").mkdir()
+    (printer.cal / "a" / "keep.txt").write_text("k")
+    with pytest.raises(ServerError) as exc:
+        printer.op(which, "calibration/a", "calibration/a/b")
+    assert "itself" in str(exc.value)
+    assert (printer.cal / "a" / "keep.txt").read_text() == "k"
+    assert not (printer.cal / "a" / "b").exists()
+    assert list(printer.cal.rglob(".muon-stage-*")) == []
 
 
 def test_a_failed_check_leaves_no_staging_directory_and_keeps_the_source(printer):
