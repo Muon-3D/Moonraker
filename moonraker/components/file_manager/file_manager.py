@@ -703,6 +703,13 @@ class FileManager:
             dir_info = self._list_directory(dir_path, root, is_extended)
             return dir_info
         async with self.sync_lock:
+            if root == muon_config_guard.GUARDED_ROOT and (
+                req_type in (RequestType.POST, RequestType.DELETE)
+            ):
+                self._check_calibration_mutation(
+                    dir_path,
+                    "delete" if req_type == RequestType.DELETE else "create",
+                    is_dir=True)
             self.check_reserved_path(dir_path, True)
             action = "create_dir"
             if req_type == RequestType.POST and root in self.full_access_roots:
@@ -807,6 +814,54 @@ class FileManager:
                 f"Refused: '{os.path.basename(path)}' resolves outside the "
                 "calibration folder", 403
             )
+
+    def _calibration_rel(self, path: str) -> str:
+        root_real = os.path.realpath(self.file_paths[muon_config_guard.GUARDED_ROOT])
+        return os.path.relpath(os.path.realpath(path), root_real)
+
+    def _check_calibration_mutation(
+        self, path: str, op: str, is_dir: bool = False
+    ) -> None:
+        # --- MUON, KAN-9561 -------------------------------------------------
+        # EVERY route that changes the calibration folder passes here, on the
+        # RESOLVED path (a symlink pointing at a protected file is caught, as
+        # are "./x", "a//x", case variants and a trailing dot or space).
+        # Default-deny: only a plain *.cfg may be written, deleted or renamed
+        # in the root, and never one of PROTECTED_FILES, which Klipper itself
+        # reads (variables.cfg, the D-018 latch state and its .trip marker): a
+        # missing latch file means "no fault". Reads are not affected.
+        rel = self._calibration_rel(path)
+        name = os.path.basename(rel)
+        if muon_config_guard.is_protected(rel):
+            raise self.server.error(
+                f"Refused: '{name}' is a protected file that Klipper reads; "
+                "it cannot be written, deleted or renamed", 403)
+        if is_dir:
+            if op == "delete":
+                self._check_calibration_tree(path)
+            return
+        if not muon_config_guard.writable_name(name):
+            raise self.server.error(
+                f"Refused: only .cfg files may be {op}d in the calibration "
+                f"folder, not '{name}'", 403)
+
+    def _check_calibration_tree(self, path: str) -> None:
+        # A directory may be removed or moved only if it holds nothing but
+        # plain .cfg files (no symlinks, no other file types).
+        for dir_path, dir_names, files in os.walk(path, followlinks=False):
+            for name in dir_names + files:
+                full = os.path.join(dir_path, name)
+                if os.path.islink(full):
+                    raise self.server.error(
+                        f"Refused: '{name}' is a link inside the folder", 403)
+            for name in files:
+                rel = self._calibration_rel(os.path.join(dir_path, name))
+                if muon_config_guard.is_protected(rel) or not (
+                    muon_config_guard.writable_name(name)
+                ):
+                    raise self.server.error(
+                        f"Refused: the folder holds '{name}', which is not "
+                        "a plain .cfg file", 403)
 
     def _guard_calibration_write(self, path: str, filename: str) -> None:
         # --- MUON, CFG-2 / CFG-3 --------------------------------------------
@@ -917,6 +972,18 @@ class FileManager:
             # The content guard runs further down, inside the lock, on a
             # staged copy of the bytes that are then written (not on the
             # source, which may change between a check and the copy).
+            target = (
+                os.path.join(dest_path, os.path.basename(source_path))
+                if os.path.isdir(dest_path) else dest_path
+            )
+            self._check_calibration_mutation(target, "write")
+        if (
+            ep == "/server/files/move"
+            and source_root == muon_config_guard.GUARDED_ROOT
+        ):
+            # renaming a file OFF a protected name (or a non-.cfg) is a delete
+            self._check_calibration_mutation(
+                source_path, "delete", is_dir=os.path.isdir(source_path))
         self.check_reserved_path(source_path, False)
         self.check_reserved_path(dest_path, True)
         async with self.sync_lock:
@@ -1260,6 +1327,8 @@ class FileManager:
             raise self.server.error(
                 f"Cannot write to path: {dest_path}")
         self._check_calibration_path(root, dest_path)
+        if root == muon_config_guard.GUARDED_ROOT:
+            self._check_calibration_mutation(dest_path, "write")
         if (
             root == muon_config_guard.GUARDED_ROOT
             and os.path.basename(dest_path) != upload_args['filename'].strip()
@@ -1548,6 +1617,8 @@ class FileManager:
     async def delete_file(self, path: str) -> Dict[str, Any]:
         async with self.sync_lock:
             root, full_path = self._convert_request_path(path)
+            if root == muon_config_guard.GUARDED_ROOT:
+                self._check_calibration_mutation(full_path, "delete")
             self.check_reserved_path(full_path, True)
             if root not in self.full_access_roots:
                 raise self.server.error(
