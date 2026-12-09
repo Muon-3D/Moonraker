@@ -125,11 +125,15 @@ HTTP = _Transport("HTTP")
 INTERNAL = _Transport("INTERNAL")
 
 
-def gateway(level: str, role: str, home: bool = True) -> GatewayUser:
+def gateway(level: str, role: str, home: bool = True,
+            may_edit_calibration: bool = True) -> GatewayUser:
+    # may_edit_calibration is True here so the level/role matrix tests keep
+    # asking only about levels; the claim itself is tested in
+    # test_muon_config_guard.py.
     return GatewayUser(
         "muon-link:0123456789abcdef", "", source="muon_gateway",
         principal="device:abcd", access_level=level, access_role=role,
-        access_home=home,
+        access_home=home, may_edit_calibration=may_edit_calibration,
     )
 
 

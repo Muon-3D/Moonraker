@@ -53,6 +53,7 @@
 
 from __future__ import annotations
 
+import configparser
 import re
 from typing import Dict, FrozenSet, List, Tuple
 
@@ -127,70 +128,75 @@ DENIED_KEYS: FrozenSet[str] = frozenset({
 })
 
 # Markers of a Jinja template in any value.
-_TEMPLATE_MARKERS = ("{%", "{{", "{#")
+_TEMPLATE_MARKERS = ("{%", "{{")
 
 AUTOSAVE_PREFIX = "#*#"
+
+
+# The banner SAVE_CONFIG writes at the top of the autosave block.  Klipper
+# consumes it as the block's header (configfile.py AUTOSAVE_HEADER); it is not
+# configuration.
+_AUTOSAVE_BANNER = (
+    "<---------------------- SAVE_CONFIG ---------------------->",
+    "DO NOT EDIT THIS BLOCK OR BELOW. The contents are auto-generated.",
+)
+
+# A line inside a multi-line value that reads like ``key = value``.  Real
+# calibration values (bed_mesh points) are numbers; text shaped like an
+# assignment is a smuggled key.
+_KEYLIKE = re.compile(r"^\s*[A-Za-z_][\w.\- ]*\s*[=:]")
 
 
 def _normalise(text: str) -> str:
     return text.replace("\ufeff", "").replace("\x00", "")
 
 
-def _parse(text: str) -> Tuple[
-    List[Tuple[int, str, bool]],
-    List[Tuple[int, str, str]],
-    List[Tuple[int, str]],
-]:
-    """Return (section declarations, assignments, template lines).
+def _views(text: str) -> Tuple[List[str], List[str]]:
+    """Split a file into its plain half and its ``#*#`` autosave half.
 
-    Sections are (line number, name, in the autosave block).  They are
-    reported separately from the keys because a section can be dangerous with
-    no keys at all: ``[include /etc/passwd]`` and a bare ``[gcode_macro X]``
-    both do something.
-
-    Both halves of the file are read: Klipper loads only the ``#*#`` autosave
-    block from a calibration file today (configfile.py:313-316), but a guard
-    that looked at the block alone would be one Klipper change away from being
-    wrong.  Continuation lines are read too, and are scanned for templates and
-    for anything shaped like a section header: a value must not be a place to
-    hide either.
+    Both halves are checked: Klipper loads only the autosave block from a
+    calibration file today (configfile.py), but a guard that read only that
+    block would be one Klipper change away from being wrong.  The autosave
+    half has its ``#*# `` prefix removed as ConfigAutoSave._find_autosave_data
+    does (``line[4:]``), and the banner is dropped.
     """
-    sections: List[Tuple[int, str, bool]] = []
-    assignments: List[Tuple[int, str, str]] = []
-    templates: List[Tuple[int, str]] = []
-    section = ""
-    for lineno, raw in enumerate(_normalise(text).splitlines(), start=1):
-        line = raw.rstrip()
-        autosave = False
+    plain: List[str] = []
+    auto: List[str] = []
+    for raw in _normalise(text).split("\n"):
+        line = raw.rstrip("\r")
         if line.lstrip().startswith(AUTOSAVE_PREFIX):
-            # expose the autosave block's real content
-            autosave = True
-            line = line.lstrip()[len(AUTOSAVE_PREFIX):]
-            if line.startswith(" "):
-                line = line[1:]
-            if not line.strip():
+            body = line.lstrip()[len(AUTOSAVE_PREFIX):]
+            if body.startswith(" "):
+                body = body[1:]
+            if body in _AUTOSAVE_BANNER:
                 continue
-        elif not line.strip() or line.lstrip()[0] in "#;":
-            continue
-        if any(m in line for m in _TEMPLATE_MARKERS):
-            templates.append((lineno, section))
-        stripped = line.strip()
-        if stripped.startswith("["):
-            # Also from an indented line: a continuation that looks like a
-            # section header is treated as one, never trusted as a value.
-            section = stripped[1:].split("]", 1)[0].strip()
-            sections.append((lineno, section, autosave))
-            continue
-        if line[:1].isspace():
-            # a continuation of the previous value (bed_mesh points, say)
-            continue
-        # configparser splits at the EARLIEST of "=" and ":"
-        # A line with neither is not an assignment (the SAVE_CONFIG banner).
-        cut = [i for i in (stripped.find("="), stripped.find(":")) if i >= 0]
-        key = stripped[:min(cut)].strip().lower() if cut else ""
-        if key:
-            assignments.append((lineno, section, key))
-    return sections, assignments, templates
+            auto.append(body)
+        else:
+            plain.append(line)
+    return plain, auto
+
+
+def _strip_comments(lines: List[str]) -> List[str]:
+    # configfile.py _parse_config / append_fileconfig: everything from the
+    # first '#' on a line is dropped before configparser sees it.
+    out = []
+    for line in lines:
+        pos = line.find("#")
+        out.append(line[:pos] if pos >= 0 else line)
+    return out
+
+
+def _load(lines: List[str], strict: bool = False) -> configparser.RawConfigParser:
+    """Parse exactly as Klipper does (configfile.py _create_fileconfig):
+    RawConfigParser(strict=False, inline_comment_prefixes=(';', '#')), fed the
+    comment-stripped text.  configparser itself decides what is a key, a
+    continuation or a section; this module does not second-guess it.  (A
+    hand-written parser here once treated every indented line as a
+    continuation, which configparser does not do straight after a header.)"""
+    parser = configparser.RawConfigParser(
+        strict=strict, inline_comment_prefixes=(";", "#"))
+    parser.read_string("\n".join(_strip_comments(lines)))
+    return parser
 
 
 def section_type(section: str) -> str:
@@ -217,45 +223,58 @@ def _is_gcode_key(key: str) -> bool:
 def violations(text: str) -> List[str]:
     """Every reason this content may not be written to the calibration layer."""
     out: List[str] = []
-    sections, assignments, templates = _parse(text)
-    seen: Dict[Tuple[str, bool], int] = {}
-    for lineno, section, autosave in sections:
-        stype = section_type(section)
-        if _denied_section(stype):
+    for half, lines in zip(("file", "autosave block"), _views(text)):
+        if not any(ln.strip() for ln in _strip_comments(lines)):
+            continue
+        try:
+            parser = _load(lines)
+        except configparser.Error as e:
+            # Klipper refuses it too, and an unparsable file is not one this
+            # guard can vouch for.
+            out.append(f"the {half} cannot be parsed: "
+                       f"{' '.join(str(e).split())[:160]}")
+            continue
+        try:
+            _load(lines, strict=True)
+        except configparser.DuplicateSectionError as e:
+            out.append(f"[{e.section}] is declared twice in the {half}")
+        except configparser.DuplicateOptionError as e:
+            out.append(f"[{e.section}] '{e.option}' is set twice")
+        except configparser.Error:
+            pass
+        if parser.defaults():
             out.append(
-                f"line {lineno}: [{section}] is refused: it can run G-code, "
-                "include a file, run a command or change a limit"
-            )
-        elif stype not in ALLOWED_SECTION_TYPES:
-            out.append(
-                f"line {lineno}: [{section}] is not a calibration section"
-            )
-        ident = (" ".join(section.lower().split()), autosave)
-        if ident in seen:
-            out.append(
-                f"line {lineno}: [{section}] is declared twice "
-                f"(first at line {seen[ident]})"
-            )
-        else:
-            seen[ident] = lineno
-    for lineno, section, key in assignments:
-        if not section:
-            out.append(f"line {lineno}: '{key}' is outside any section")
-        elif _is_gcode_key(key):
-            out.append(
-                f"line {lineno}: [{section}] '{key}' carries G-code, which "
-                "calibration never does"
-            )
-        elif key in DENIED_KEYS:
-            out.append(
-                f"line {lineno}: [{section}] '{key}' is a safety limit, not "
-                "a calibration result"
-            )
-    for lineno, section in templates:
-        out.append(
-            f"line {lineno}: a template ('{{%' or '{{{{') is not allowed in "
-            "a calibration value"
-        )
+                "[DEFAULT] is not allowed: its keys would apply to every "
+                "section")
+        for section in parser.sections():
+            stype = section_type(section)
+            if _denied_section(stype):
+                out.append(
+                    f"[{section}] is refused: it can run G-code, include a "
+                    "file, run a command or change a limit"
+                )
+            elif stype not in ALLOWED_SECTION_TYPES:
+                out.append(f"[{section}] is not a calibration section")
+            for key, value in parser.items(section):
+                key = key.lower()
+                if _is_gcode_key(key):
+                    out.append(
+                        f"[{section}] '{key}' carries G-code, which "
+                        "calibration never does")
+                elif key in DENIED_KEYS:
+                    out.append(
+                        f"[{section}] '{key}' is a safety limit, not a "
+                        "calibration result")
+                if any(m in key or m in value for m in _TEMPLATE_MARKERS):
+                    out.append(
+                        f"[{section}] '{key}': a template is not allowed in "
+                        "a calibration value")
+                for extra in value.split("\n")[1:]:
+                    if _KEYLIKE.match(extra):
+                        out.append(
+                            f"[{section}] '{key}': a key-like line inside a "
+                            "value is not allowed")
+                        break
     return out
 
 

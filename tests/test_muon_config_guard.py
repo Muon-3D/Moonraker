@@ -110,16 +110,61 @@ class TestRefused:
 
     @pytest.mark.parametrize("variant", [
         "[include x]", "[INCLUDE x]", "[Include\tx]", "[ include x]",
-        "[include", "[include]", "[ \tinclude\t x ]",
-        "  [include x]", "#*# [include x]",
+        "[include]", "[ \tinclude\t x ]", "#*# [include x]",
     ])
     def test_include_in_any_spelling(self, variant):
         assert guard.violations(variant + "\n")
         assert guard.violations("[probe]\nz_offset = 1\n" + variant + "\n")
 
-    def test_a_section_header_hidden_in_a_continuation_is_refused(self):
-        text = "[probe]\nz_offset = 1\n  [include /etc/passwd]\n"
-        assert any("include" in v for v in guard.violations(text))
+    @pytest.mark.parametrize("text", ["[include", "[include x"])
+    def test_a_broken_include_is_unparsable_and_refused(self, text):
+        assert guard.violations("[probe]\nz_offset = 1\n" + text + "\n")
+
+    def test_an_indented_header_straight_after_a_header_is_a_section(self):
+        assert guard.violations("[probe]\n  [include /etc/passwd]\n")
+
+    # --- the configparser-continuation rule (security review, HIGH 1) -------
+
+    @pytest.mark.parametrize("text", [
+        # indented key straight after a header is a NEW key, not a continuation
+        "#*# [load_cell_probe]\n#*#   on_calibrate_gcode = SET_HEATER_TEMPERATURE\n",
+        "[load_cell_probe]\n  on_calibrate_gcode = M112\n",
+        "[load_cell_probe]\n\ton_calibrate_gcode = M112\n",
+        "[extruder]\n   max_temp = 900\n",
+        "[extruder]\n\tmax_temp = 900\n",
+        "#*# [extruder]\n#*# \tmax_temp = 900\n",
+        # after a comment or a blank line
+        "[probe]\n# c\n  gcode = M112\n",
+        "[probe]\n\n  gcode = M112\n",
+        # an indented line after a key is a continuation, but key-like text
+        # inside a value is refused
+        "[probe]\nz_offset = 1\n  gcode = M112\n",
+        "[probe]\nz_offset = 1\n\tgcode : M112\n",
+        "#*# [probe]\n#*# z_offset = 1\n#*#   gcode = M112\n",
+    ])
+    def test_indented_keys_cannot_hide_from_the_guard(self, text):
+        assert guard.violations(text), text
+
+    def test_the_guard_agrees_with_configparser_on_what_a_key_is(self):
+        import configparser
+        text = "[load_cell_probe]\n  on_calibrate_gcode = X\n"
+        cp = configparser.RawConfigParser(
+            strict=False, inline_comment_prefixes=(";", "#"))
+        cp.read_string(text)
+        assert "on_calibrate_gcode" in cp["load_cell_probe"]
+        assert guard.violations(text)
+
+    def test_a_legitimate_multiline_value_is_accepted(self):
+        assert guard.violations(
+            "[bed_mesh default]\npoints =\n\t  -0.04, -0.12\n\t  0.18, 0.12\n"
+        ) == []
+
+    def test_default_section_is_refused(self):
+        assert guard.violations("[DEFAULT]\nx = 1\n[probe]\nz_offset = 1\n")
+
+    def test_the_banner_is_not_a_violation(self):
+        assert guard.violations(_auto("[probe]\nz_offset = 1")) == []
+        assert guard.violations(SHIPPED_TEXT) == []
 
     @pytest.mark.parametrize("key", [
         "gcode", "runout_gcode", "insert_gcode", "activate_gcode",
@@ -148,7 +193,7 @@ class TestRefused:
 
     def test_a_duplicate_section_is_refused(self):
         assert guard.violations("[probe]\nz_offset=1\n[probe]\nz_offset=2\n")
-        assert guard.violations("[bed_mesh a]\n[bed_mesh  A]\n")
+        assert guard.violations(_auto("[probe]\nz_offset=1\n[probe]\nz_offset=2"))
 
     def test_the_heater_safety_envelope_is_refused(self):
         for key in ("max_temp", "min_temp", "max_power", "heater_power"):
@@ -198,8 +243,10 @@ class TestAccessPolicy:
         assert config.home_only and config.standard == policy.ADMIN
 
     @staticmethod
-    def _who(level, role=policy.OPERATOR, home=True):
-        return policy.Principal("gateway", "device:x", level, role, home, True)
+    def _who(level, role=policy.OPERATOR, home=True, may_edit=True):
+        # a muon-link caller whose token carries may_edit_calibration
+        return policy.Principal(
+            "gateway", "device:x", level, role, home, True, may_edit)
 
     @staticmethod
     def _decide(endpoint, args, principal, st):
@@ -264,6 +311,24 @@ class TestAccessPolicy:
         assert self._decide(
             "/server/files/upload", {"root": "config", "path": ""},
             home_admin, st) == [True]
+
+    def test_a_muon_link_forwarded_caller_is_allowed(self):
+        """muon-link forwards Owner AND Operator as level admin, role operator,
+        and never sends a home claim (home=False). The row must not be
+        home-only or role-checked, or no relay save could pass; muon-link's
+        Owner-only gate is the real boundary between Owner and Operator."""
+        row = policy.ACTIONS["calibration"]
+        assert not row.home_only and not row.admin_from_away
+        st = policy.AccessState(
+            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
+        forwarded = policy.Principal(
+            "gateway", "device:abcd", policy.ADMIN, policy.OPERATOR, False, True,
+            True)
+        assert not forwarded.home
+        for args in ({"root": "calibration", "path": ""},
+                     {"root": "calibration"}):
+            assert self._decide(
+                "/server/files/upload", args, forwarded, st) == [True]
 
     def test_a_non_dev_mode_calibration_save_passes_both_layers(self):
         """Neither layer knows about developer mode."""
@@ -382,3 +447,379 @@ class TestStrictCalibrationPaths:
     def test_other_roots_are_not_affected(self, tmp_path):
         fm, cal, cfg = _fm(tmp_path)
         fm._check_calibration_path("config", str(tmp_path / "elsewhere"))
+
+
+# --- copy / move / zip into calibration (security review, HIGH 2 + MEDIUM) --
+
+import asyncio
+
+from moonraker.common import WebRequest
+
+
+class _Lock:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class _PastGuard(Exception):
+    pass
+
+
+def _fm_ops(tmp_path):
+    fm, cal, cfg = _fm(tmp_path)
+    fm.full_access_roots = {"calibration", "config", "gcodes"}
+    fm.sync_lock = _Lock()
+    fm.file_paths["gcodes"] = str(tmp_path / "gcodes")
+    (tmp_path / "gcodes").mkdir()
+
+    def past(*a, **k):
+        raise _PastGuard()
+
+    # check_reserved_path is the first call after the calibration guard
+    fm.check_reserved_path = past
+    return fm, cal
+
+
+def _req(endpoint, **args):
+    return WebRequest(endpoint, args, RequestType.POST)
+
+
+def _run(fm, handler, req):
+    return asyncio.run(getattr(fm, handler)(req))
+
+
+ATTACK = "#*# [verify_heater extruder]\n#*# max_error = 999999\n"
+GOOD = "#*# [probe]\n#*# z_offset = 0.1\n"
+
+
+class TestCopyMoveZipIntoCalibration:
+    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    def test_a_bad_file_into_the_folder_itself_is_guarded(self, tmp_path, ep):
+        """dest 'calibration' is an existing folder, so the file lands as
+        calibration/<source name>. The guard used to see basename(dest)
+        ('calibration', no .cfg) and let it through."""
+        fm, cal = _fm_ops(tmp_path)
+        (tmp_path / "gcodes" / "calibration.cfg").write_text(ATTACK)
+        with pytest.raises(ServerError) as exc:
+            _run(fm, "_handle_file_move_copy", _req(
+                ep, source="gcodes/calibration.cfg", dest="calibration"))
+        assert exc.value.status_code == 403
+        assert not (cal / "calibration.cfg").exists()
+
+    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    def test_a_good_file_into_the_folder_passes_the_guard(self, tmp_path, ep):
+        fm, cal = _fm_ops(tmp_path)
+        (tmp_path / "gcodes" / "calibration.cfg").write_text(GOOD)
+        with pytest.raises(_PastGuard):
+            _run(fm, "_handle_file_move_copy", _req(
+                ep, source="gcodes/calibration.cfg", dest="calibration"))
+
+    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    def test_a_directory_into_calibration_is_refused(self, tmp_path, ep):
+        fm, cal = _fm_ops(tmp_path)
+        d = tmp_path / "gcodes" / "pack"
+        d.mkdir()
+        (d / "calibration.cfg").write_text(ATTACK)
+        for dest in ("calibration", "calibration/pack"):
+            with pytest.raises(ServerError) as exc:
+                _run(fm, "_handle_file_move_copy", _req(
+                    ep, source="gcodes/pack", dest=dest))
+            assert exc.value.status_code == 403
+        assert list(cal.iterdir()) == []
+
+    def test_a_renamed_destination_is_still_guarded(self, tmp_path):
+        fm, cal = _fm_ops(tmp_path)
+        (tmp_path / "gcodes" / "x.txt").write_text(ATTACK)
+        with pytest.raises(ServerError):
+            _run(fm, "_handle_file_move_copy", _req(
+                "/server/files/copy", source="gcodes/x.txt",
+                dest="calibration/calibration.cfg"))
+
+    def test_a_zip_into_calibration_is_refused(self, tmp_path):
+        fm, cal = _fm_ops(tmp_path)
+        with pytest.raises(ServerError) as exc:
+            _run(fm, "_handle_zip_files", _req(
+                "/server/files/zip", dest="calibration/a.zip",
+                items=["gcodes"]))
+        assert exc.value.status_code == 403
+
+    def test_a_zip_elsewhere_is_not_refused_by_this_rule(self, tmp_path):
+        fm, cal = _fm_ops(tmp_path)
+        with pytest.raises(_PastGuard):
+            _run(fm, "_handle_zip_files", _req(
+                "/server/files/zip", dest="gcodes/a.zip", items=["gcodes"]))
+
+
+# --- across roots, and every other write endpoint --------------------------
+
+
+def _fm_roots(tmp_path, dev_mode=False):
+    fm, cal = _fm_ops(tmp_path)
+    (tmp_path / "defaults").mkdir()
+    fm.file_paths["defaults"] = str(tmp_path / "defaults")
+    # the config root is writable only while developer mode is on
+    fm.full_access_roots = {"calibration", "gcodes"}
+    if dev_mode:
+        fm.full_access_roots.add("config")
+    return fm, cal
+
+
+def _w(root, name, text="x"):
+    pass
+
+
+class TestAcrossRoots:
+    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    @pytest.mark.parametrize("root", ["config", "defaults"])
+    def test_config_and_defaults_cannot_be_read_out_without_dev_mode(
+        self, tmp_path, ep, root
+    ):
+        fm, cal = _fm_roots(tmp_path, dev_mode=False)
+        (tmp_path / root / "printer.cfg").write_text(GOOD)
+        with pytest.raises(ServerError) as exc:
+            _run(fm, "_handle_file_move_copy", _req(
+                ep, source=f"{root}/printer.cfg", dest="calibration"))
+        assert exc.value.status_code == 403
+        assert "developer mode" in str(exc.value)
+        assert list(cal.iterdir()) == []
+
+    def test_the_gate_cannot_be_dodged_by_dotdot_in_the_source(self, tmp_path):
+        """The access policy reads roots from the raw path, so it sees
+        'calibration/..' as calibration. file_manager resolves it first."""
+        fm, cal = _fm_roots(tmp_path)
+        (tmp_path / "config" / "printer.cfg").write_text(GOOD)
+        with pytest.raises(ServerError) as exc:
+            _run(fm, "_handle_file_move_copy", _req(
+                "/server/files/copy",
+                source="calibration/../config/printer.cfg",
+                dest="calibration"))
+        assert exc.value.status_code == 403
+
+    def test_with_dev_mode_on_the_copy_is_still_content_guarded(self, tmp_path):
+        fm, cal = _fm_roots(tmp_path, dev_mode=True)
+        (tmp_path / "config" / "printer.cfg").write_text(
+            "[printer]\nmax_accel = 1\n")
+        with pytest.raises(ServerError):
+            _run(fm, "_handle_file_move_copy", _req(
+                "/server/files/copy", source="config/printer.cfg",
+                dest="calibration"))
+        (tmp_path / "config" / "good.cfg").write_text(GOOD)
+        with pytest.raises(_PastGuard):
+            _run(fm, "_handle_file_move_copy", _req(
+                "/server/files/copy", source="config/good.cfg",
+                dest="calibration"))
+
+    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    @pytest.mark.parametrize("dest", ["config", "defaults"])
+    def test_nothing_goes_out_of_calibration_into_config_or_defaults(
+        self, tmp_path, ep, dest
+    ):
+        fm, cal = _fm_roots(tmp_path, dev_mode=False)
+        (cal / "calibration.cfg").write_text(GOOD)
+        with pytest.raises(ServerError):
+            _run(fm, "_handle_file_move_copy", _req(
+                ep, source="calibration/calibration.cfg", dest=dest))
+        assert list((tmp_path / dest).iterdir()) == []
+
+    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    def test_calibration_to_gcodes_and_back_is_not_blocked(self, tmp_path, ep):
+        fm, cal = _fm_roots(tmp_path)
+        (cal / "calibration.cfg").write_text(GOOD)
+        with pytest.raises(_PastGuard):
+            _run(fm, "_handle_file_move_copy", _req(
+                ep, source="calibration/calibration.cfg", dest="gcodes"))
+        (tmp_path / "gcodes" / "calibration.cfg").write_text(GOOD)
+        with pytest.raises(_PastGuard):
+            _run(fm, "_handle_file_move_copy", _req(
+                ep, source="gcodes/calibration.cfg", dest="calibration"))
+
+    def test_a_rename_inside_calibration_to_cfg_is_guarded(self, tmp_path):
+        fm, cal = _fm_roots(tmp_path)
+        (cal / "notes.txt").write_text(ATTACK)
+        with pytest.raises(ServerError) as exc:
+            _run(fm, "_handle_file_move_copy", _req(
+                "/server/files/move", source="calibration/notes.txt",
+                dest="calibration/calibration.cfg"))
+        assert exc.value.status_code == 403
+
+
+class TestOtherWriteEndpoints:
+    def test_mkdir_in_calibration_is_allowed_and_contained(self, tmp_path):
+        fm, cal = _fm_roots(tmp_path)
+        with pytest.raises(_PastGuard):
+            _run(fm, "_handle_directory_request", _req(
+                "/server/files/directory", path="calibration/old"))
+
+    def test_mkdir_and_rmdir_through_a_symlink_are_refused(self, tmp_path):
+        fm, cal = _fm_roots(tmp_path)
+        _symlink(tmp_path / "config", cal / "link")
+        for path in ("calibration/link/new", "calibration/link"):
+            with pytest.raises(ServerError) as exc:
+                _run(fm, "_handle_directory_request", _req(
+                    "/server/files/directory", path=path))
+            assert exc.value.status_code == 403
+
+    @pytest.mark.parametrize("path", ["calibration/../config/x", "calibration/.."])
+    def test_dotdot_directory_requests_do_not_reach_config(self, tmp_path, path):
+        fm, cal = _fm_roots(tmp_path)
+        fm.check_reserved_path = lambda *a, **k: True
+        with pytest.raises(ServerError):
+            _run(fm, "_handle_directory_request", _req(
+                "/server/files/directory", path=path))
+
+    @pytest.mark.parametrize("path", [
+        "calibration", "calibration/", "calibration/.", "calibration//"])
+    def test_the_calibration_root_itself_cannot_be_deleted(self, tmp_path, path):
+        fm, cal = _fm_roots(tmp_path)
+        fm.check_reserved_path = lambda *a, **k: True
+        (cal / "calibration.cfg").write_text(GOOD)
+        req = WebRequest("/server/files/directory",
+                         {"path": path, "force": True}, RequestType.DELETE)
+        with pytest.raises(ServerError):
+            _run(fm, "_handle_directory_request", req)
+        assert (cal / "calibration.cfg").exists()
+
+    def test_delete_file_in_calibration_is_contained(self, tmp_path):
+        fm, cal = _fm_roots(tmp_path)
+        (tmp_path / "config" / "printer.cfg").write_text(GOOD)
+        _symlink(tmp_path / "config", cal / "link")
+        with pytest.raises(ServerError) as exc:
+            _run(fm, "_handle_file_delete", WebRequest(
+                "/server/files/delete_file",
+                {"path": "calibration/link/printer.cfg"}, RequestType.DELETE))
+        assert exc.value.status_code == 403
+        assert (tmp_path / "config" / "printer.cfg").exists()
+
+    def test_delete_file_in_calibration_is_allowed(self, tmp_path):
+        fm, cal = _fm_roots(tmp_path)
+        (cal / "old.cfg").write_text(GOOD)
+        with pytest.raises(_PastGuard):
+            _run(fm, "_handle_file_delete", WebRequest(
+                "/server/files/delete_file", {"path": "calibration/old.cfg"},
+                RequestType.DELETE))
+
+    def test_metadata_endpoints_cannot_reach_calibration(self, tmp_path):
+        fm, cal = _fm_roots(tmp_path)
+        (cal / "calibration.cfg").write_text(GOOD)
+        with pytest.raises(ServerError):
+            _run(fm, "_handle_metascan_request", _req(
+                "/server/files/metascan",
+                filename="../calibration/calibration.cfg"))
+
+
+class TestTheOwnerClaim:
+    """muon-link forwards Owner and Operator both as level admin, role
+    operator, home=false. Only its `may_edit_calibration` claim tells them
+    apart; absent means refused, so a new Moonraker with an old muon-link
+    fails closed."""
+
+    ST = policy.AccessState(
+        entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
+    REQ = ("/server/files/upload", {"root": "calibration", "path": ""})
+
+    def _allowed(self, principal):
+        actions = policy.classify(self.REQ[0], RequestType.POST, self.REQ[1])
+        return [policy.decide_action(a, principal, self.ST).allowed
+                for a in actions]
+
+    def test_the_claim_true_is_allowed_over_a_relay(self):
+        who = policy.Principal(
+            "gateway", "d", policy.ADMIN, policy.OPERATOR, False, True, True)
+        assert self._allowed(who) == [True]
+
+    def test_admin_operator_without_the_claim_is_refused(self):
+        who = policy.Principal(
+            "gateway", "d", policy.ADMIN, policy.OPERATOR, False, True)
+        assert self._allowed(who) == [False]
+        decision = policy.decide_action(
+            policy.ACTIONS["calibration"], who, self.ST)
+        assert "owner" in decision.reason
+
+    def test_an_old_muon_link_sends_no_claim_and_fails_closed(self):
+        from moonraker.components.muon_gateway import (
+            GatewayUser, parse_principal)
+        fields = parse_principal(
+            b'{"client":"ab","principal":"acct:sam","level":"admin",'
+            b'"role":"operator","home":false}')
+        assert "may_edit_calibration" not in fields
+        user = GatewayUser("muon-link:ab", "", source="muon_gateway", **fields)
+        assert user.may_edit_calibration is False
+        who = policy._gateway_principal(user)
+        assert who.level == policy.ADMIN and not who.may_edit_calibration
+        assert self._allowed(who) == [False]
+
+    def test_a_new_muon_link_claim_is_carried_through(self):
+        from moonraker.components.muon_gateway import (
+            GatewayUser, parse_principal)
+        fields = parse_principal(
+            b'{"client":"ab","level":"admin","role":"operator",'
+            b'"may_edit_calibration":true}')
+        user = GatewayUser("muon-link:ab", "", source="muon_gateway", **fields)
+        who = policy._gateway_principal(user)
+        assert who.may_edit_calibration is True
+        assert self._allowed(who) == [True]
+
+    @pytest.mark.parametrize("bad", ['"yes"', "1", "null", '"true"'])
+    def test_the_claim_must_be_a_real_boolean(self, bad):
+        from moonraker.components.muon_gateway import parse_principal
+        with pytest.raises(ValueError):
+            parse_principal((
+                '{"client":"ab","level":"admin","role":"operator",'
+                '"may_edit_calibration":%s}' % bad).encode())
+
+    def test_the_claim_needs_a_level_and_a_role(self):
+        from moonraker.components.muon_gateway import parse_principal
+        with pytest.raises(ValueError):
+            parse_principal(b'{"client":"ab","may_edit_calibration":true}')
+
+    def test_a_no_principal_gateway_never_holds_the_claim(self):
+        from moonraker.components.muon_gateway import GatewayUser
+        user = GatewayUser("muon-link:ab", "", source="muon_gateway",
+                           may_edit_calibration=True)
+        who = policy._gateway_principal(user)
+        assert not who.may_edit_calibration
+        assert self._allowed(who) == [False]
+
+    def test_direct_callers_keep_the_admin_rule(self):
+        # not a gateway principal: the level alone decides
+        admin = policy.Principal(
+            "home", "h", policy.ADMIN, policy.OPERATOR, True, True)
+        guest = policy.Principal(
+            "password", "p", policy.SIGNED_OUT_GUEST, policy.OPERATOR, True,
+            True)
+        assert self._allowed(admin) == [True]
+        assert self._allowed(guest) == [False]
+
+    def test_client_supplied_attributes_are_not_claims(self):
+        """Only a token the gateway socket issued counts. A direct caller (or
+        one holding any other user object) that merely carries the attribute
+        names is a password/home principal, and a gateway-address caller with
+        a non-gateway user is not admitted."""
+        import ipaddress
+
+        from moonraker import muon_floor
+        from moonraker.common import UserInfo
+
+        class Forged(UserInfo):
+            access_level = "admin"
+            access_role = "operator"
+            access_home = True
+            may_edit_calibration = True
+
+        forged = Forged("admin", "", source="moonraker",
+                        groups=[muon_floor.PANEL_LOGIN_GROUP])
+        lan = ipaddress.ip_address("192.168.1.50")
+        home = policy.HomeNetwork.from_interface_addresses(
+            [("192.168.1.10", 24)])
+        who = policy.resolve_principal(
+            type("T", (), {"transport_type": type("X", (), {"name": "HTTP"})()})(),
+            lan, forged, policy.ENTRY_PROTECTED, home)
+        assert who is not None and who.kind != "gateway"
+        assert self._allowed(who) == [False]
+        sentinel = ipaddress.ip_address("192.0.2.1")
+        assert policy.resolve_principal(
+            type("T", (), {"transport_type": type("X", (), {"name": "HTTP"})()})(),
+            sentinel, forged, policy.ENTRY_PROTECTED, home) is None
