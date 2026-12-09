@@ -269,3 +269,14 @@ class TestAccessPolicy:
             "/server/files/upload", {"root": "calibration", "path": ""},
             relay_admin, st) == [True]
         assert guard.violations(SHIPPED_TEXT) == []
+
+    def test_gcodes_writes_are_unchanged(self):
+        assert _cls("/server/files/upload", {"root": "gcodes"}) == ["files"]
+        assert _cls("/server/files/upload", {}) == ["files"]
+        assert _cls("/server/files/delete_file",
+                    {"path": "gcodes/a.gcode"}, RequestType.DELETE) == [
+                        "files_others"]
+        # a copy from gcodes into calibration is a calibration write
+        assert _cls("/server/files/copy", {
+            "source": "gcodes/a.cfg", "dest": "calibration/a.cfg"}
+        ) == ["calibration"]
