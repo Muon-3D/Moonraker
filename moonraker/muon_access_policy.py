@@ -172,6 +172,11 @@ class Action:
 #: The file_manager root Klipper's writable overlay lives in.
 CALIBRATION_ROOT = "calibration"
 
+#: WHO MAY WRITE THE CALIBRATION ROOT (KAN-9561). One constant, to change in
+#: one place: ADMIN is the owner or an admin; MEMBER would add operators.
+#: Pending confirmation by cos and Jack.
+CALIBRATION_LEVEL = ADMIN
+
 _A = Action
 _ROWS = (
     # Connect, see status, camera
@@ -211,10 +216,10 @@ _ROWS = (
     _A("config", ADMIN, ADMIN, ADMIN, home_only=True),
     # The calibration root (KAN-9561, Jack): editable whether or not
     # developer mode is on, and not the `config` row, which is the developer
-    # tree. Same levels as `console`, because a caller who may run raw G-code
-    # (SAVE_CONFIG included) can already write this file, and the content
-    # guard (muon_config_guard) bounds what a write may contain.
-    _A("calibration", MEMBER, ADMIN, ADMIN),
+    # tree. Owner/admin only (CALIBRATION_LEVEL), but over any route: no
+    # home_only, so a relay or cloud admin may save it. The content guard
+    # (muon_config_guard) bounds what a write may contain.
+    _A("calibration", CALIBRATION_LEVEL, CALIBRATION_LEVEL, CALIBRATION_LEVEL),
     # Protection: entry, ways in, people, levels, data, private uploads
     _A("protection", ADMIN, ADMIN, ADMIN, fixed=True),
     # The owner: changes only by linking, which LINK-3 confirms at the panel
