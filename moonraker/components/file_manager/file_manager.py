@@ -780,7 +780,27 @@ class FileManager:
                 raise self.server.error(
                     f"Invalid path request, '{request_path}'' is outside "
                     f"root '{root}'")
+        self._check_calibration_path(root, dest_path)
         return root, dest_path
+
+    def _check_calibration_path(self, root: str, path: str) -> None:
+        # --- MUON, KAN-9561 --------------------------------------------------
+        # The calibration root is writable without developer mode, so a path in
+        # it has to stay in it. The generic check above (and the one in
+        # _parse_upload_args) is lexical: abspath() then startswith(), which
+        # does not follow a symlink, so calibration/link -> ../config would
+        # write into the developer-mode tree, and a bare prefix test also
+        # accepts a sibling such as "calibration-old". Resolve the real path
+        # and require it to be the root or inside it.
+        if root != muon_config_guard.GUARDED_ROOT:
+            return
+        root_real = os.path.realpath(self.file_paths[root])
+        target = os.path.realpath(path)
+        if target != root_real and not target.startswith(root_real + os.sep):
+            raise self.server.error(
+                f"Refused: '{os.path.basename(path)}' resolves outside the "
+                "calibration folder", 403
+            )
 
     def _guard_calibration_write(self, path: str, filename: str) -> None:
         # --- MUON, CFG-2 / CFG-3 --------------------------------------------
@@ -1133,6 +1153,7 @@ class FileManager:
         if not dest_path.startswith(root_path):
             raise self.server.error(
                 f"Cannot write to path: {dest_path}")
+        self._check_calibration_path(root, dest_path)
         start_print: bool = upload_args.get('print', "false") == "true"
         f_ext = os.path.splitext(dest_path)[-1].lower()
         unzip_ufp = f_ext == ".ufp" and root == "gcodes"
