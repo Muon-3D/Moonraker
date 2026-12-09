@@ -121,6 +121,10 @@ class GatewayUser(UserInfo):
     access_level: Optional[str] = None
     access_role: Optional[str] = None
     access_home: bool = False
+    #: KAN-9561: muon-link's claim that this caller may edit the calibration
+    #: folder (the Owner only). Absent means False, so a Moonraker newer than
+    #: its muon-link fails closed.
+    may_edit_calibration: bool = False
 
 
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
@@ -179,9 +183,13 @@ def parse_principal(line: bytes) -> Dict[str, Any]:
     role = request.get("role")
     principal = request.get("principal")
     home = request.get("home", False)
+    may_edit = request.get("may_edit_calibration", False)
     if level is None and role is None:
-        if principal is not None or "home" in request:
-            raise ValueError("principal and home need a level and a role")
+        if (principal is not None or "home" in request
+                or "may_edit_calibration" in request):
+            raise ValueError(
+                "principal, home and may_edit_calibration need a level "
+                "and a role")
         return {}
     if level not in muon_access_policy.PRINCIPAL_LEVELS:
         raise ValueError(
@@ -195,9 +203,13 @@ def parse_principal(line: bytes) -> Dict[str, Any]:
         raise ValueError("principal must be 1-128 of [A-Za-z0-9._:@+-]")
     if not isinstance(home, bool):
         raise ValueError("home must be true or false")
+    if not isinstance(may_edit, bool):
+        raise ValueError("may_edit_calibration must be true or false")
     fields: Dict[str, Any] = {
         "access_level": level, "access_role": role, "access_home": home,
     }
+    if "may_edit_calibration" in request:
+        fields["may_edit_calibration"] = may_edit
     if principal is not None:
         fields["principal"] = principal
     return fields
