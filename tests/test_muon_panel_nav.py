@@ -2187,3 +2187,53 @@ class TestSetupRoleWhileUnowned:
                 assert reason(err) == "owner_only"
         finally:
             muon_floor.set_setup_incomplete_source(None)
+
+
+class TestSetupOwnershipFlipsMidSession:
+    def test_the_next_write_is_refused_once_setup_completes(self):
+        # The state is read on every request: nothing is cached.
+        complete()
+        state = {"incomplete": True}
+        muon_floor.set_setup_incomplete_source(lambda: state["incomplete"])
+        reads = []
+        muon_floor.set_setup_incomplete_source(
+            lambda: reads.append(1) or state["incomplete"])
+        APIDefinition._cache.clear()
+        who = with_role(MEMBER, "setup")
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig, WIFI_PASSWORD)
+            KB.reply(rig, panel, length=8)
+            args = {"k": K, "text": "abcdefgh"}
+            first = await rig.call("keyboard_text", args, who)
+            state["incomplete"] = False          # the printer is now owned
+            err = await rig.refused(rig.call("keyboard_text", args, who))
+            second_read = len(reads)
+            state["incomplete"] = True           # and unknown or back again
+            third = await rig.call("keyboard_text", args, who)
+            return first, err, second_read, third, panel.calls
+        try:
+            first, err, second_read, third, calls = run(scenario)
+        finally:
+            muon_floor.set_setup_incomplete_source(None)
+        assert first["ok"] is True
+        assert (err.status_code, reason(err)) == (403, "owner_only")
+        assert third["ok"] is True
+        assert second_read == 2 and len(reads) == 3  # one read per request
+        assert len(calls) == 2                       # the refused one never typed
+
+
+class TestNoTrackedKeyFiles:
+    def test_no_key_or_certificate_file_is_tracked(self):
+        import pathlib
+        import re
+        import shutil
+        import subprocess
+        root = pathlib.Path(__file__).resolve().parent.parent
+        if shutil.which("git") is None or not (root / ".git").exists():
+            pytest.skip("not a git checkout")
+        out = subprocess.run(
+            ["git", "ls-files"], cwd=root, check=True,
+            capture_output=True, text=True).stdout.splitlines()
+        bad = [f for f in out if re.search(r"\.(pem|key|crt)$", f, re.I)]
+        assert bad == [], f"tracked key or certificate files: {bad}"

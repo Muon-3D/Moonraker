@@ -31,6 +31,12 @@ jobs:
     runs-on: ${{ fromJSON(vars.LINUX_RUNS_ON || '["self-hosted","muon-ci"]') }}
     steps:
       - uses: actions/checkout@v3
+      # KAN-9320: a test run once committed its throwaway key and cert files.
+      - name: Refuse tracked key or certificate files
+        run: |
+          if git ls-files | grep -Ei '\.(pem|key|crt)$'; then
+            echo "tracked key or certificate files (listed above)"; exit 1
+          fi
       - uses: actions/setup-python@v4
         with:
           python-version: "3.11"
