@@ -602,6 +602,11 @@ WRITE_ACTIONS: Tuple[Tuple[str, str], ...] = (
     # from the panel's own connection, which the component checks again.
     ("/server/muon/panel/publish", "panel_only"),
     ("/server/muon/panel/navigate_result", "panel_only"),
+    ("/server/muon/panel/keyboard_result", "panel_only"),
+    # KAN-9320: typing into the panel's keyboard from a phone is navigating's
+    # level; check_access also lets it through while set-up is incomplete.
+    ("/server/muon/panel/keyboard_text", "ui_settings"),
+    ("/server/muon/panel/keyboard_submit", "ui_settings"),
     ("/server/muon/panel/navigate", "ui_settings"),
     ("/server/aux/dev_mode", "dev_mode"),
     ("/server/aux/wifi/ap", "hotspot"),
@@ -925,6 +930,13 @@ AUTH_BOOTSTRAP = frozenset((
 ))
 
 
+#: KAN-9320: the verbs that type into the panel's open keyboard.
+KEYBOARD_ENDPOINTS = frozenset((
+    "/server/muon/panel/keyboard_text",
+    "/server/muon/panel/keyboard_submit",
+))
+
+
 def check_access(
     endpoint: str,
     request_type: Optional[Any] = None,
@@ -965,6 +977,11 @@ def check_access(
         if muon_floor.is_bluetooth_setup_endpoint(endpoint):
             return
         raise refusal(Decision(False, actions[0].name, BLUETOOTH_REASON))
+    if endpoint in KEYBOARD_ENDPOINTS and not muon_floor.setup_complete():
+        # KAN-9320: anyone may type into the panel's keyboard during
+        # first-run set-up (the phone is on the set-up hotspot, not yet
+        # admitted). The panel enforces that a keyboard is open.
+        return
     if principal is None and at_home_unadmitted(actions, ip_addr, current):
         return
     if _files is not None and principal is not None:
