@@ -280,3 +280,93 @@ class TestAccessPolicy:
         assert _cls("/server/files/copy", {
             "source": "gcodes/a.cfg", "dest": "calibration/a.cfg"}
         ) == ["calibration"]
+
+
+# --- strict path validation (KAN-9561) -------------------------------------
+
+import os
+
+from moonraker.components.file_manager.file_manager import FileManager
+from moonraker.utils.exceptions import ServerError
+
+
+class _Srv:
+    error = ServerError
+
+
+def _fm(tmp_path):
+    cal = tmp_path / "calibration"
+    cfg = tmp_path / "config"
+    for d in (cal, cfg, tmp_path / "calibration-old"):
+        d.mkdir()
+    fm = FileManager.__new__(FileManager)
+    fm.server = _Srv()
+    fm.file_paths = {"calibration": str(cal), "config": str(cfg),
+                     "gcodes": str(tmp_path)}
+    return fm, cal, cfg
+
+
+def _symlink(src, dst):
+    try:
+        os.symlink(src, dst, target_is_directory=os.path.isdir(src))
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available here")
+
+
+def _upload(fm, filename, path=""):
+    return fm._parse_upload_args({
+        "filename": filename, "root": "calibration", "path": path,
+        "tmp_file_path": "x"})
+
+
+class TestStrictCalibrationPaths:
+    def test_a_normal_subfolder_and_empty_path_are_allowed(self, tmp_path):
+        fm, cal, _ = _fm(tmp_path)
+        (cal / "old").mkdir()
+        assert _upload(fm, "calibration.cfg")["dest_path"] == str(
+            cal / "calibration.cfg")
+        assert _upload(fm, "a.cfg", "old")["dest_path"].endswith("a.cfg")
+        fm._check_calibration_path("calibration", str(cal))
+
+    def test_a_symlinked_folder_to_config_is_refused(self, tmp_path):
+        fm, cal, cfg = _fm(tmp_path)
+        _symlink(cfg, cal / "link")
+        with pytest.raises(ServerError) as exc:
+            _upload(fm, "printer.cfg", "link")
+        assert exc.value.status_code == 403
+
+    def test_a_symlinked_file_elsewhere_is_refused(self, tmp_path):
+        fm, cal, cfg = _fm(tmp_path)
+        (cfg / "printer.cfg").write_text("x")
+        _symlink(cfg / "printer.cfg", cal / "calibration.cfg")
+        with pytest.raises(ServerError):
+            _upload(fm, "calibration.cfg")
+
+    def test_a_symlink_inside_the_root_is_allowed(self, tmp_path):
+        fm, cal, _ = _fm(tmp_path)
+        (cal / "real").mkdir()
+        _symlink(cal / "real", cal / "alias")
+        assert _upload(fm, "a.cfg", "alias")
+
+    @pytest.mark.parametrize("path", ["..", "../config", "a/../../config",
+                                      "../calibration-old"])
+    def test_dotdot_is_refused(self, tmp_path, path):
+        fm, cal, _ = _fm(tmp_path)
+        with pytest.raises(ServerError):
+            _upload(fm, "x.cfg", path)
+
+    def test_an_absolute_filename_cannot_leave_the_root(self, tmp_path):
+        fm, cal, cfg = _fm(tmp_path)
+        info = _upload(fm, str(cfg / "printer.cfg"))
+        assert os.path.realpath(info["dest_path"]).startswith(
+            os.path.realpath(str(cal)))
+
+    def test_a_sibling_with_the_same_prefix_is_refused(self, tmp_path):
+        fm, cal, _ = _fm(tmp_path)
+        with pytest.raises(ServerError):
+            fm._check_calibration_path(
+                "calibration", str(tmp_path / "calibration-old" / "a.cfg"))
+
+    def test_other_roots_are_not_affected(self, tmp_path):
+        fm, cal, cfg = _fm(tmp_path)
+        fm._check_calibration_path("config", str(tmp_path / "elsewhere"))
