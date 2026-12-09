@@ -703,6 +703,13 @@ class FileManager:
             dir_info = self._list_directory(dir_path, root, is_extended)
             return dir_info
         async with self.sync_lock:
+            if root == muon_config_guard.GUARDED_ROOT and (
+                req_type in (RequestType.POST, RequestType.DELETE)
+            ):
+                self._check_calibration_mutation(
+                    dir_path,
+                    "delete" if req_type == RequestType.DELETE else "create",
+                    is_dir=True)
             self.check_reserved_path(dir_path, True)
             action = "create_dir"
             if req_type == RequestType.POST and root in self.full_access_roots:
@@ -716,7 +723,13 @@ class FileManager:
             elif req_type == RequestType.DELETE and root in self.full_access_roots:
                 # Remove a directory
                 action = "delete_dir"
-                if directory.strip("/") == root:
+                # Compared on the resolved path as well: "calibration/." and
+                # "calibration//" name the root but do not equal it as text.
+                if (
+                    directory.strip("/") == root
+                    or os.path.realpath(dir_path)
+                    == os.path.realpath(self.file_paths[root])
+                ):
                     raise self.server.error(
                         "Cannot delete root directory")
                 if not os.path.isdir(dir_path):
@@ -780,7 +793,75 @@ class FileManager:
                 raise self.server.error(
                     f"Invalid path request, '{request_path}'' is outside "
                     f"root '{root}'")
+        self._check_calibration_path(root, dest_path)
         return root, dest_path
+
+    def _check_calibration_path(self, root: str, path: str) -> None:
+        # --- MUON, KAN-9561 --------------------------------------------------
+        # The calibration root is writable without developer mode, so a path in
+        # it has to stay in it. The generic check above (and the one in
+        # _parse_upload_args) is lexical: abspath() then startswith(), which
+        # does not follow a symlink, so calibration/link -> ../config would
+        # write into the developer-mode tree, and a bare prefix test also
+        # accepts a sibling such as "calibration-old". Resolve the real path
+        # and require it to be the root or inside it.
+        if root != muon_config_guard.GUARDED_ROOT:
+            return
+        root_real = os.path.realpath(self.file_paths[root])
+        target = os.path.realpath(path)
+        if target != root_real and not target.startswith(root_real + os.sep):
+            raise self.server.error(
+                f"Refused: '{os.path.basename(path)}' resolves outside the "
+                "calibration folder", 403
+            )
+
+    def _calibration_rel(self, path: str) -> str:
+        root_real = os.path.realpath(self.file_paths[muon_config_guard.GUARDED_ROOT])
+        return os.path.relpath(os.path.realpath(path), root_real)
+
+    def _check_calibration_mutation(
+        self, path: str, op: str, is_dir: bool = False
+    ) -> None:
+        # --- MUON, KAN-9561 -------------------------------------------------
+        # EVERY route that changes the calibration folder passes here, on the
+        # RESOLVED path (a symlink pointing at a protected file is caught, as
+        # are "./x", "a//x", case variants and a trailing dot or space).
+        # Default-deny: only a plain *.cfg may be written, deleted or renamed
+        # in the root, and never one of PROTECTED_FILES, which Klipper itself
+        # reads (variables.cfg, the D-018 latch state and its .trip marker): a
+        # missing latch file means "no fault". Reads are not affected.
+        rel = self._calibration_rel(path)
+        name = os.path.basename(rel)
+        if muon_config_guard.is_protected(rel):
+            raise self.server.error(
+                f"Refused: '{name}' is a protected file that Klipper reads; "
+                "it cannot be written, deleted or renamed", 403)
+        if is_dir:
+            if op == "delete":
+                self._check_calibration_tree(path)
+            return
+        if not muon_config_guard.writable_name(name):
+            raise self.server.error(
+                f"Refused: only .cfg files may be {op}d in the calibration "
+                f"folder, not '{name}'", 403)
+
+    def _check_calibration_tree(self, path: str) -> None:
+        # A directory may be removed or moved only if it holds nothing but
+        # plain .cfg files (no symlinks, no other file types).
+        for dir_path, dir_names, files in os.walk(path, followlinks=False):
+            for name in dir_names + files:
+                full = os.path.join(dir_path, name)
+                if os.path.islink(full):
+                    raise self.server.error(
+                        f"Refused: '{name}' is a link inside the folder", 403)
+            for name in files:
+                rel = self._calibration_rel(os.path.join(dir_path, name))
+                if muon_config_guard.is_protected(rel) or not (
+                    muon_config_guard.writable_name(name)
+                ):
+                    raise self.server.error(
+                        f"Refused: the folder holds '{name}', which is not "
+                        "a plain .cfg file", 403)
 
     def _guard_calibration_write(self, path: str, filename: str) -> None:
         # --- MUON, CFG-2 / CFG-3 --------------------------------------------
@@ -825,6 +906,35 @@ class FileManager:
                 muon_config_guard.rejection_message(filename, found), 403
             )
 
+    def _stage_calibration_source(self, source_path: str, name: str) -> str:
+        # MUON, KAN-9561: read the source ONCE, bounded, into a private file,
+        # and guard that file. The caller writes from it, so what is checked is
+        # what is written.
+        limit = muon_config_guard.MAX_GUARDED_BYTES
+        try:
+            with open(source_path, "rb") as src:
+                data = src.read(limit + 1)
+        except OSError as e:
+            raise self.server.error(
+                f"Unable to read '{name}' for validation: {e}", 500) from e
+        if len(data) > limit:
+            raise self.server.error(
+                f"'{name}' is larger than {limit} bytes; the calibration "
+                "layer holds calibration results, which are kilobytes. "
+                "Refused unread.", 413)
+        fd, staged = tempfile.mkstemp(prefix="muon-calibration-", suffix=".cfg")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+            self._guard_calibration_write(staged, name)
+        except BaseException:
+            try:
+                os.remove(staged)
+            except OSError:
+                pass
+            raise
+        return staged
+
     async def _handle_file_move_copy(self,
                                      web_request: WebRequest
                                      ) -> Dict[str, Any]:
@@ -836,10 +946,44 @@ class FileManager:
         if dest_root not in self.full_access_roots:
             raise self.server.error(
                 f"Destination path is read-only: {dest_root}")
-        if dest_root == muon_config_guard.GUARDED_ROOT and os.path.isfile(source_path):
+        if (
+            dest_root == muon_config_guard.GUARDED_ROOT
+            and source_root in (CUSTOM_CONFIG_ROOT, "defaults")
+            and CUSTOM_CONFIG_ROOT not in self.full_access_roots
+        ):
+            # MUON, KAN-9561: the calibration folder is writable and readable
+            # without developer mode, the config and defaults trees are not.
+            # Copying one into the other would read them out through the
+            # calibration folder, so a source in either needs what writing the
+            # config root needs: developer mode (the config root is in
+            # full_access_roots only while it is on).
+            raise self.server.error(
+                f"Copying from '{source_root}' into the calibration folder "
+                "needs developer mode", 403)
+        if dest_root == muon_config_guard.GUARDED_ROOT:
             # MUON, CFG-2: otherwise the allowlist on upload is bypassed by
             # uploading to gcodes and moving the file into place.
-            self._guard_calibration_write(source_path, os.path.basename(dest_path))
+            if os.path.isdir(source_path):
+                # KAN-9561: a directory would put files into the calibration
+                # root that nothing here inspects. Refuse it, whole.
+                raise self.server.error(
+                    "Directories cannot be copied or moved into the "
+                    "calibration folder", 403)
+            # The content guard runs further down, inside the lock, on a
+            # staged copy of the bytes that are then written (not on the
+            # source, which may change between a check and the copy).
+            target = (
+                os.path.join(dest_path, os.path.basename(source_path))
+                if os.path.isdir(dest_path) else dest_path
+            )
+            self._check_calibration_mutation(target, "write")
+        if (
+            ep == "/server/files/move"
+            and source_root == muon_config_guard.GUARDED_ROOT
+        ):
+            # renaming a file OFF a protected name (or a non-.cfg) is a delete
+            self._check_calibration_mutation(
+                source_path, "delete", is_dir=os.path.isdir(source_path))
         self.check_reserved_path(source_path, False)
         self.check_reserved_path(dest_path, True)
         async with self.sync_lock:
@@ -887,6 +1031,30 @@ class FileManager:
                 "dest": f"{dest_root}/{dest_rel}",
             })
             self.sync_lock.setup(action, dest_path, move_copy=True)
+            staged: Optional[str] = None
+            if dest_root == muon_config_guard.GUARDED_ROOT and os.path.isfile(
+                source_path
+            ):
+                # MUON, KAN-9561: check and write the SAME bytes. The file
+                # that lands is named as shutil would name it (into an
+                # existing folder, under the source's own name), and a .cfg is
+                # staged, guarded, and copied from the staged copy, so the
+                # source cannot be swapped between the check and the write.
+                target = (
+                    os.path.join(dest_path, os.path.basename(source_path))
+                    if os.path.isdir(dest_path) else dest_path
+                )
+                if os.path.basename(target).lower().endswith(".cfg"):
+                    staged = self._stage_calibration_source(
+                        source_path, os.path.basename(target))
+                    is_move = ep == "/server/files/move"
+                    staged_path = staged
+
+                    def op_func(src: str, dst: str) -> str:  # type: ignore
+                        full = shutil.copy2(staged_path, target)
+                        if is_move:
+                            os.remove(src)
+                        return full
             try:
                 full_dest = await self.event_loop.run_in_thread(
                     op_func, source_path, dest_path)
@@ -894,6 +1062,12 @@ class FileManager:
                     await self.sync_lock.wait_inotify_event(full_dest)
             except Exception as e:
                 raise self.server.error(str(e)) from e
+            finally:
+                if staged is not None:
+                    try:
+                        os.remove(staged)
+                    except OSError:
+                        pass
             if action.startswith("move"):
                 ret = self.fs_observer.on_item_move(
                     source_root, dest_root, source_path, full_dest
@@ -920,6 +1094,10 @@ class FileManager:
                 raise self.server.error(
                     f"Destination Root '{dest_root}' is read-only"
                 )
+            if dest_root == muon_config_guard.GUARDED_ROOT:
+                # KAN-9561: an archive written here is not content-checked.
+                raise self.server.error(
+                    "Archives cannot be written to the calibration folder", 403)
             dest_path = pathlib.Path(dest_str_path)
             self.check_reserved_path(dest_path, True)
             if dest_path.is_dir():
@@ -1125,6 +1303,21 @@ class FileManager:
             dest_path = root_path
             dir_path = ""
         else:
+            if root == muon_config_guard.GUARDED_ROOT:
+                # MUON, KAN-9561: one file name, no path. "calibration.cfg/"
+                # and "calibration.cfg/." abspath() to calibration.cfg but
+                # fail an endswith(".cfg") test on the raw name, which used to
+                # skip the content guard. Anything that is not a plain single
+                # name is refused; the folder comes from `path`.
+                raw_name = upload_args['filename'].strip()
+                if (
+                    not raw_name or raw_name in (".", "..")
+                    or "/" in raw_name or "\\" in raw_name
+                    or "\x00" in raw_name
+                ):
+                    raise self.server.error(
+                        "Refused: a calibration upload must be a plain file "
+                        "name (no slash, no '.' or '..')", 403)
             filename = upload_args['filename'].strip().lstrip("/")
             if dir_path:
                 filename = os.path.join(dir_path, filename)
@@ -1133,6 +1326,17 @@ class FileManager:
         if not dest_path.startswith(root_path):
             raise self.server.error(
                 f"Cannot write to path: {dest_path}")
+        self._check_calibration_path(root, dest_path)
+        if root == muon_config_guard.GUARDED_ROOT:
+            self._check_calibration_mutation(dest_path, "write")
+        if (
+            root == muon_config_guard.GUARDED_ROOT
+            and os.path.basename(dest_path) != upload_args['filename'].strip()
+        ):
+            # The name that will exist on disk must be the name given.
+            raise self.server.error(
+                "Refused: the upload name does not match the file it would "
+                "write", 403)
         start_print: bool = upload_args.get('print', "false") == "true"
         f_ext = os.path.splitext(dest_path)[-1].lower()
         unzip_ufp = f_ext == ".ufp" and root == "gcodes"
@@ -1271,8 +1475,12 @@ class FileManager:
         # try below so finalize_upload's except clause removes the staged file
         # and a refused write leaves nothing behind.
         if upload_info['root'] == muon_config_guard.GUARDED_ROOT:
+            # Decided on the RESOLVED destination's name, not the raw one:
+            # every file written to this root is judged by what it will be
+            # called on disk, and a .cfg is content-guarded.
             self._guard_calibration_write(
-                upload_info['tmp_file_path'], upload_info['filename']
+                upload_info['tmp_file_path'],
+                os.path.basename(upload_info['dest_path']),
             )
         try:
             if upload_info['dir_path']:
@@ -1409,6 +1617,8 @@ class FileManager:
     async def delete_file(self, path: str) -> Dict[str, Any]:
         async with self.sync_lock:
             root, full_path = self._convert_request_path(path)
+            if root == muon_config_guard.GUARDED_ROOT:
+                self._check_calibration_mutation(full_path, "delete")
             self.check_reserved_path(full_path, True)
             if root not in self.full_access_roots:
                 raise self.server.error(

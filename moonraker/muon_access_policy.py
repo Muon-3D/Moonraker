@@ -163,11 +163,23 @@ class Action:
     #: it follows that row's, so a setting made before the split still
     #: covers everything it covered (KAN-878).
     inherits: Optional[str] = None
+    #: A gateway principal (muon-link) may do it only if its token carries
+    #: this claim as True. A missing claim is False. Callers that are not
+    #: gateway principals follow the level alone (KAN-9561).
+    gateway_claim: Optional[str] = None
 
     def level_for(self, preset: str) -> int:
         return {RELAXED: self.relaxed, STANDARD: self.standard,
                 STRICT: self.strict}[preset]
 
+
+#: The file_manager root Klipper's writable overlay lives in.
+CALIBRATION_ROOT = "calibration"
+
+#: WHO MAY WRITE THE CALIBRATION ROOT (KAN-9561). One constant, to change in
+#: one place: ADMIN is the owner or an admin; MEMBER would add operators.
+#: Pending confirmation by cos and Jack.
+CALIBRATION_LEVEL = ADMIN
 
 _A = Action
 _ROWS = (
@@ -206,6 +218,13 @@ _ROWS = (
     _A("rename", SIGNED_OUT_GUEST, ADMIN, ADMIN),
     # printer.cfg (config root)
     _A("config", ADMIN, ADMIN, ADMIN, home_only=True),
+    # The calibration root (KAN-9561, Jack): editable whether or not
+    # developer mode is on, and not the `config` row, which is the developer
+    # tree. Owner/admin only (CALIBRATION_LEVEL), but over any route: no
+    # home_only, so a relay or cloud admin may save it. The content guard
+    # (muon_config_guard) bounds what a write may contain.
+    _A("calibration", CALIBRATION_LEVEL, CALIBRATION_LEVEL, CALIBRATION_LEVEL,
+       gateway_claim="may_edit_calibration"),
     # Protection: entry, ways in, people, levels, data, private uploads
     _A("protection", ADMIN, ADMIN, ADMIN, fixed=True),
     # The owner: changes only by linking, which LINK-3 confirms at the panel
@@ -454,6 +473,8 @@ class Principal:
     home: bool
     #: Carries an identity (ACC-34): everything except anyone at home.
     identified: bool
+    #: Gateway only: the token's `may_edit_calibration` claim (KAN-9561).
+    may_edit_calibration: bool = False
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -478,6 +499,7 @@ def _gateway_principal(user: Any) -> Principal:
         getattr(user, "principal", "") or getattr(user, "username", "") or ""
     )
     home = getattr(user, "access_home", False) is True
+    may_edit = getattr(user, "may_edit_calibration", False) is True
     if level_name is None and role is None:
         # KAN-877: a muon-link that sends no principal is nobody in
         # particular, so it fails closed to the least there is: a signed-out
@@ -490,7 +512,7 @@ def _gateway_principal(user: Any) -> Principal:
     level = PRINCIPAL_LEVELS.get(level_name or "", SIGNED_OUT_GUEST)
     if role not in ROLES:
         role = VIEWER
-    return Principal("gateway", name, level, role, home, True)
+    return Principal("gateway", name, level, role, home, True, may_edit)
 
 
 #: KAN-436: the principal of a phone setting the printer up over Bluetooth.
@@ -730,30 +752,57 @@ def _klippy_actions(endpoint: str, args: Mapping[str, Any]) -> Tuple[Action, ...
     return (ACTIONS["console"],)
 
 
+def _root_of(path: str) -> str:
+    """The root a request path resolves to, as file_manager resolves it
+    (_convert_request_path): normalise FIRST, then take the first segment.
+    Reading the raw text made `calibration/../config/x` the calibration root
+    while file_manager wrote config/x (KAN-9578, KAN-9561). A path that
+    normalises out of any root begins with `..`, which is not gcodes either,
+    so it is classified as the config row."""
+    return posixpath.normpath(path).strip("/").split("/", 1)[0]
+
+
+def _path_args(args: Mapping[str, Any]) -> List[str]:
+    paths: List[str] = []
+    for key in ("path", "source", "dest"):
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            paths.append(value)
+    items = args.get("items")
+    if isinstance(items, (list, tuple)):
+        paths.extend(i for i in items if isinstance(i, str) and i)
+    return paths
+
+
 def _file_roots(args: Mapping[str, Any]) -> List[str]:
-    """The file roots a file request names: `root`, or the first segment of
-    each path argument. gcodes when none is named, as file_manager does."""
+    """The file roots a file request names: `root`, or the root each path
+    argument resolves to. gcodes when none is named, as file_manager does."""
     roots: List[str] = []
     root = args.get("root")
     if isinstance(root, str) and root:
         roots.append(root)
-    for key in ("path", "source", "dest"):
-        value = args.get(key)
-        if isinstance(value, str) and value:
-            roots.append(value.lstrip("/").split("/", 1)[0])
-    items = args.get("items")
-    if isinstance(items, (list, tuple)):
-        for item in items:
-            if isinstance(item, str) and item:
-                roots.append(item.lstrip("/").split("/", 1)[0])
+    roots.extend(_root_of(p) for p in _path_args(args))
     return roots or ["gcodes"]
 
 
+def _has_dotdot(args: Mapping[str, Any]) -> bool:
+    return any(
+        ".." in p.replace("\\", "/").split("/") for p in _path_args(args)
+    )
+
+
 def _with_roots(action: Action, args: Mapping[str, Any]) -> Tuple[Action, ...]:
-    """A write outside the gcodes root is the config row."""
-    if any(root != "gcodes" for root in _file_roots(args)):
-        return (ACTIONS["config"],)
-    return (action,)
+    """A write outside the gcodes root is the config row, except one that
+    touches only the calibration root (and gcodes), which is its own row:
+    KAN-9561. Any other root in the request makes it a config write."""
+    others = {root for root in _file_roots(args) if root != "gcodes"}
+    if not others:
+        return (action,)
+    if others == {CALIBRATION_ROOT} and not _has_dotdot(args):
+        # `..` is refused outright for this row: a path that climbs is never
+        # a calibration edit, whatever it resolves to.
+        return (ACTIONS["calibration"],)
+    return (ACTIONS["config"],)
 
 
 def classify(
@@ -882,6 +931,18 @@ def decide_action(
         return Decision(False, action.name, "a Viewer can only watch")
     if action.delegated:
         return Decision(True, action.name)
+    if (
+        action.gateway_claim
+        and principal.kind == "gateway"
+        and getattr(principal, action.gateway_claim, False) is not True
+    ):
+        # Moonraker cannot tell the Owner from an Operator on this path (both
+        # arrive as level admin, role operator); muon-link says which.
+        return Decision(
+            False, action.name,
+            "only the printer's owner may do it, and this connection does "
+            "not carry that claim", ADMIN,
+        )
     required = required_level(action, state)
     if required >= PANEL:
         return Decision(

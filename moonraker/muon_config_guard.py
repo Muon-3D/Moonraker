@@ -13,29 +13,42 @@
 # (file_manager.py:155).  So the calibration file is the one file a network
 # client can put content into that Klipper will then load.
 #
-# Klipper does guard it, but the guard is a blacklist: ``ConfigAutoSave.
-# load_main_config`` (klippy/configfile.py:324-340) rejects a calibration key
-# that *core already defines* and accepts everything else.  ``core.cfg`` defines
-# ``[verify_heater heater_bed]`` but not ``[verify_heater extruder]``, so
+# The original Klipper guard was a blacklist: it rejected a calibration key
+# that *core already defines* and accepted everything else.  ``core.cfg``
+# defined ``[verify_heater heater_bed]`` but not ``[verify_heater extruder]``,
+# so
 #
 #     #*# [verify_heater extruder]
 #     #*# max_error = 999999
 #
-# is a section core does not define, is accepted, and disables thermal-runaway
-# protection on the hot end persistently -- it survives reboots, because it is
-# a config file rather than a runtime command.
+# was a section core did not define, was accepted, and disabled thermal-runaway
+# protection on the hot end persistently (KAN-108).  The Klipper fork has since
+# grown three layers (``find_calibration_conflicts``, configfile.py at the
+# MuonOS pin: SAFETY_SECTIONS, SAFETY_OPTIONS, then core's declarations).  This
+# module is the second, independent lock, on the WRITE path, so a refused file
+# never reaches disk and Klipper never fails to start because of it.
 #
-# The fix is to invert it: an allowlist of the sections and keys calibration is
-# *for*.  Anything else is refused at the point of writing.
+# The fix is to invert it: an allowlist of the *sections* calibration is for,
+# plus a reviewable deny-list of everything that can run G-code, include
+# another file, run a shell command, or change a limit.  Anything else is
+# refused at the point of writing.
 #
-# Where the allowlist comes from
-# ------------------------------
-# Not invented here.  It is the set of ``configfile.set()`` targets in the
-# Klipper fork -- that is, exactly what SAVE_CONFIG itself writes on this
-# machine -- minus anything that is not a calibration result.  If a calibration
-# routine is added to Klipper and starts saving a new key, this list needs the
-# key adding, and the failure mode is a refused write with the key named in the
-# message rather than a silently accepted one.
+# KAN-9561 (Jack): the folder is editable without developer mode, and inside a
+# calibration section EVERY key is allowed.  The per-key lists that used to be
+# here refused each new calibration result (calibration_gain, KAN-9241) until
+# someone edited this file, and a refused save is a 403 on the user's screen.
+# What keeps calibration from becoming a developer-mode back door is not a key
+# list; it is that
+#   * only calibration sections are allowed at all (ALLOWED_SECTION_TYPES);
+#   * the sections that run code are refused by name (DENIED_SECTION_TYPES,
+#     DENIED_SECTION_PREFIXES, DENIED_SECTION_SUFFIXES) even though the
+#     allow-list would refuse them anyway, so a reviewer can read the rule;
+#   * in ANY section a key named ``gcode`` or ending ``_gcode``, and any value
+#     carrying a Jinja template, is refused (G-code can hide in a section the
+#     allow-list one day grows);
+#   * DENIED_KEYS, the heater safety envelope, is refused even in [extruder]
+#     and [heater_bed]: Klipper itself rejects those at load, which would stop
+#     the printer starting, so refusing the write is the kinder lock.
 #
 # Note this does not constrain SAVE_CONFIG: Klipper writes the file directly on
 # disk and never goes through Moonraker's file API.  The guard applies to human
@@ -43,6 +56,8 @@
 
 from __future__ import annotations
 
+import configparser
+import re
 from typing import Dict, FrozenSet, List, Tuple
 
 # The file_manager root that Klipper reads (file_manager.py:155).  CFG-3: this
@@ -58,126 +73,265 @@ GUARDED_ROOT = "calibration"
 # shipped calibration.cfg is under 3 KB.
 MAX_GUARDED_BYTES = 1 << 20  # 1 MiB
 
-# PID and MPC model constants, written by heaters.py and control_mpc.py.  The
-# MPC set is the one the shipped core/M1/calibration.cfg actually carries;
-# tests/test_calibration_guard.py reads that file and fails if this list cannot
-# express it, which is how filament_density got here.
-#
-# Deliberately absent, though control_mpc.py also names them: max_temp,
-# min_temp, max_power, max_error, heater_power, cooling_fan,
-# ambient_temp_sensor.  Those are the safety envelope and the hardware
-# description, not a calibration result -- they belong to the read-only core
-# config, and a calibration file that could set heater_power would be a
-# calibration file that could set how hard the heater is driven.
-_HEATER_TUNING: FrozenSet[str] = frozenset({
-    "control",
-    "pid_kp", "pid_ki", "pid_kd", "pid_version",
-    "block_heat_capacity", "sensor_responsiveness",
-    "ambient_transfer", "fan_ambient_transfer",
-    "filament_density", "filament_heat_capacity",
+# The sections calibration is for: the set of ``configfile.set()`` targets in
+# the Klipper fork, i.e. what SAVE_CONFIG writes on this machine.  Every key is
+# allowed inside them (see the header), apart from DENIED_KEYS.
+ALLOWED_SECTION_TYPES: FrozenSet[str] = frozenset({
+    "bed_mesh",          # "[bed_mesh default]": a saved mesh profile
+    "extruder",          # PID / MPC tuning
+    "heater_bed",
+    "heater_supply",     # [heater_supply heater_bed]: saves `resistance`
+    "temperature_fan",   # PID coefficients; Klipper's own comment (configfile.py
+                         # SAFETY_SECTIONS) says this section must stay allowed
+    "input_shaper",
+    "bed_tilt",
+    "skew_correction",
+    "load_cell",
+    "load_cell_probe",   # incl. calibration_gain, trigger counts, z_offset
+    "probe",
 })
 
-ALLOWED_SECTION_KEYS: Dict[str, FrozenSet[str]] = {
-    # bed_mesh.py saves a profile section, e.g. "[bed_mesh default]".
-    "bed_mesh": frozenset({
-        "version", "points", "x_count", "y_count",
-        "mesh_x_pps", "mesh_y_pps", "algo", "tension",
-        "min_x", "max_x", "min_y", "max_y",
-    }),
-    "extruder": _HEATER_TUNING,
-    "heater_bed": _HEATER_TUNING,
-    "input_shaper": frozenset({
-        "shaper_type_x", "shaper_freq_x", "damping_ratio_x",
-        "shaper_type_y", "shaper_freq_y", "damping_ratio_y",
-    }),
-    "bed_tilt": frozenset({"x_adjust", "y_adjust", "z_adjust"}),
-    "skew_correction": frozenset({"xy_skew", "xz_skew", "yz_skew"}),
-    "load_cell": frozenset({"counts_per_gram", "reference_tare_counts"}),
-    # trigger_counts, mesh_trigger_counts and mesh_settle: the B1's fixed
-    # probe triggers are per printer (Muon3D_Klipper#157). Core.cfg gives
-    # default_* values for a printer whose block lacks them; the per-printer
-    # values live here so they can be tuned without changing core.
-    "load_cell_probe": frozenset({
-        "z_offset", "reference_max_load_counts",
-        "counts_per_gram", "reference_tare_counts", "trigger_phase",
-        "trigger_counts", "mesh_trigger_counts", "mesh_settle",
-    }),
-    "probe": frozenset({"z_offset"}),
-}
+# Sections refused BY NAME.  The allow-list above already refuses all of these;
+# the constants exist so the rule is written down where a reviewer reads it.
+# Anything that can run G-code, include another file, run a shell command or
+# change a limit belongs here.
+DENIED_SECTION_TYPES: FrozenSet[str] = frozenset({
+    # include other files
+    "include",
+    # run G-code
+    "gcode_macro", "delayed_gcode", "gcode_button", "gcode_arcs",
+    "homing_override", "safe_z_home", "idle_timeout", "respond",
+    "pause_resume", "display_status", "menu", "display_template",
+    "display_data", "display_glyph", "bed_screws", "screws_tilt_adjust",
+    "z_tilt", "quad_gantry_level", "z_tilt_ng", "firmware_retraction",
+    "exclude_object", "force_move", "save_variables", "virtual_sdcard",
+    "filament_switch_sensor", "filament_motion_sensor",  # runout_gcode etc.
+    # run a shell command
+    "gcode_shell_command",
+    # limits, hardware description, and the safety envelope
+    "printer", "verify_heater", "heater_generic", "heater_fan",
+    "controller_fan", "fan", "fan_generic", "output_pin", "servo",
+    "manual_stepper", "extruder_stepper", "danger_options", "board_pins",
+    "resonance_tester", "mcu", "temperature_sensor",
+    # Klipper's SAFETY_SECTIONS (configfile.py at the MuonOS pin)
+    "bed_removal_detector", "muon_guard", "contact_guard",
+})
+
+# Prefix / suffix rules, for sections the exact names above cannot list.  Any
+# section type that starts ``gcode``, ends ``_macro`` or is a numbered
+# extruder, stepper, tmc driver or mcu is refused.
+DENIED_SECTION_PREFIXES: Tuple[str, ...] = (
+    "gcode", "delayed", "stepper_", "tmc", "mcu", "extruder_", "led",
+    "neopixel", "dotstar", "display", "filament_", "include",
+)
+DENIED_SECTION_SUFFIXES: Tuple[str, ...] = ("_macro", "_gcode")
+_NUMBERED_EXTRUDER = re.compile(r"^extruder\d+$")
+
+# The heater safety envelope and hardware description.  Refused in every
+# section, including the allowed [extruder] and [heater_bed].
+#
+# A superset of Klipper's own SAFETY_OPTIONS (configfile.py at the MuonOS
+# pin), which it refuses at load in any section: refusing the write here keeps
+# a bad save from stopping the printer starting.  The extras (heater_power,
+# cooling_fan, ambient_temp_sensor) are the MPC hardware description.
+KLIPPER_SAFETY_OPTIONS: FrozenSet[str] = frozenset({
+    "min_temp", "max_temp", "max_power", "min_extrude_temp",
+    "heater_pin", "sensor_pin", "sensor_type", "pwm_cycle_time",
+    "max_error", "check_gain_time", "heating_gain", "hysteresis",
+    "enable_force_move", "remove_threshold", "attach_threshold",
+})
+DENIED_KEYS: FrozenSet[str] = KLIPPER_SAFETY_OPTIONS | frozenset({
+    "heater_power", "cooling_fan", "ambient_temp_sensor",
+})
+
+# Files in the calibration folder that Klipper reads or writes itself but that
+# are NOT calibration configs.  Nothing may write, delete, rename onto or off,
+# or make a directory of these names, by any route (every route reaches the
+# same file_manager code).  At the MuonOS Klipper pin (e033531f):
+#   variables.cfg                  [save_variables] filename (core.cfg:58-59)
+#   hotend_fan_latch.state         [hotend_fan_latch] state_file (core.cfg:64-65)
+#   hotend_fan_latch.state.trip    the trip marker, state_file + '.trip'
+#                                  (hotend_fan_latch.py:18).  A missing state
+#                                  file means "no fault", so deleting or
+#                                  replacing either clears the D-018 latch
+#                                  without the heatsink check.
+# calibration.cfg is the one file Klipper loads as config (klippy -c, see
+# klipper.service.template) and is NOT protected: it is what this module
+# guards the CONTENT of.  Matching is on the resolved path, casefolded, with
+# trailing dots and spaces ignored.
+PROTECTED_FILES: FrozenSet[str] = frozenset({
+    "variables.cfg",
+    "hotend_fan_latch.state",
+    "hotend_fan_latch.state.trip",
+})
+
+CALIBRATION_SUFFIX = ".cfg"
+
+
+def _fold(part: str) -> str:
+    return part.rstrip(". ").casefold()
+
+
+def is_protected(relative_path: str) -> bool:
+    """Whether a path relative to the calibration root names a protected file
+    (only at the root: the files Klipper reads are at fixed root paths)."""
+    parts = [p for p in relative_path.replace("\\", "/").split("/")
+             if p not in ("", ".")]
+    return len(parts) == 1 and _fold(parts[0]) in PROTECTED_FILES
+
+
+def writable_name(name: str) -> bool:
+    """Default-deny: only a plain `*.cfg` may be written in calibration."""
+    return name.lower().endswith(CALIBRATION_SUFFIX)
+
+# Markers of a Jinja template in any value.
+_TEMPLATE_MARKERS = ("{%", "{{")
 
 AUTOSAVE_PREFIX = "#*#"
 
 
-def _parse(text: str) -> Tuple[List[Tuple[int, str]], List[Tuple[int, str, str]]]:
-    """Return (section declarations, assignments) as (line number, ...) tuples.
+# The banner SAVE_CONFIG writes at the top of the autosave block.  Klipper
+# consumes it as the block's header (configfile.py AUTOSAVE_HEADER); it is not
+# configuration.
+_AUTOSAVE_BANNER = (
+    "<---------------------- SAVE_CONFIG ---------------------->",
+    "DO NOT EDIT THIS BLOCK OR BELOW. The contents are auto-generated.",
+)
 
-    Sections are reported separately from the keys inside them because a
-    section can be dangerous with no keys at all: ``[include /etc/passwd]`` and
-    a bare ``[gcode_macro X]`` both do something, and a guard that only looked
-    at assignments would wave them through.
+# A line inside a multi-line value that reads like ``key = value``.  Real
+# calibration values (bed_mesh points) are numbers; text shaped like an
+# assignment is a smuggled key.
+_KEYLIKE = re.compile(r"^\s*[A-Za-z_][\w.\- ]*\s*[=:]")
 
-    Both halves of the file are read.  Klipper only loads the ``#*#`` autosave
-    block from a calibration file today (configfile.py:313-316), but the plain
-    half is parsed too: it costs nothing, and a guard that only looked at the
-    block would be one Klipper change away from being wrong.
+
+def _normalise(text: str) -> str:
+    return text.replace("\ufeff", "").replace("\x00", "")
+
+
+def _views(text: str) -> Tuple[List[str], List[str]]:
+    """Split a file into its plain half and its ``#*#`` autosave half.
+
+    Both halves are checked: Klipper loads only the autosave block from a
+    calibration file today (configfile.py), but a guard that read only that
+    block would be one Klipper change away from being wrong.  The autosave
+    half has its ``#*# `` prefix removed as ConfigAutoSave._find_autosave_data
+    does (``line[4:]``), and the banner is dropped.
     """
-    sections: List[Tuple[int, str]] = []
-    assignments: List[Tuple[int, str, str]] = []
-    section = ""
-    for lineno, raw in enumerate(text.splitlines(), start=1):
-        line = raw.rstrip()
+    plain: List[str] = []
+    auto: List[str] = []
+    for raw in _normalise(text).split("\n"):
+        line = raw.rstrip("\r")
         if line.lstrip().startswith(AUTOSAVE_PREFIX):
-            # expose the autosave block's real content
-            line = line.lstrip()[len(AUTOSAVE_PREFIX):]
-            if line.startswith(" "):
-                line = line[1:]
-            if not line.strip():
+            body = line.lstrip()[len(AUTOSAVE_PREFIX):]
+            if body.startswith(" "):
+                body = body[1:]
+            if body in _AUTOSAVE_BANNER:
                 continue
-        elif not line.strip() or line.lstrip()[0] in "#;":
-            continue
-        if line[:1].isspace():
-            # a continuation of the previous value (bed_mesh points, say)
-            continue
-        stripped = line.strip()
-        if stripped.startswith("["):
-            section = stripped[1:].split("]", 1)[0].strip()
-            sections.append((lineno, section))
-            continue
-        for sep in (":", "="):
-            if sep in stripped:
-                key = stripped.split(sep, 1)[0].strip().lower()
-                if key:
-                    assignments.append((lineno, section, key))
-                break
-    return sections, assignments
+            auto.append(body)
+        else:
+            plain.append(line)
+    return plain, auto
+
+
+def _strip_comments(lines: List[str]) -> List[str]:
+    # configfile.py _parse_config / append_fileconfig: everything from the
+    # first '#' on a line is dropped before configparser sees it.
+    out = []
+    for line in lines:
+        pos = line.find("#")
+        out.append(line[:pos] if pos >= 0 else line)
+    return out
+
+
+def _load(lines: List[str], strict: bool = False) -> configparser.RawConfigParser:
+    """Parse exactly as Klipper does (configfile.py _create_fileconfig):
+    RawConfigParser(strict=False, inline_comment_prefixes=(';', '#')), fed the
+    comment-stripped text.  configparser itself decides what is a key, a
+    continuation or a section; this module does not second-guess it.  (A
+    hand-written parser here once treated every indented line as a
+    continuation, which configparser does not do straight after a header.)"""
+    parser = configparser.RawConfigParser(
+        strict=strict, inline_comment_prefixes=(";", "#"))
+    parser.read_string("\n".join(_strip_comments(lines)))
+    return parser
 
 
 def section_type(section: str) -> str:
     """"bed_mesh default" -> "bed_mesh"; "verify_heater extruder" -> "verify_heater"."""
-    return section.split()[0].lower() if section.split() else ""
+    parts = section.split()
+    return parts[0].lower() if parts else ""
+
+
+def _denied_section(stype: str) -> bool:
+    if stype in ALLOWED_SECTION_TYPES:
+        return False
+    return (
+        stype in DENIED_SECTION_TYPES
+        or stype.startswith(DENIED_SECTION_PREFIXES)
+        or stype.endswith(DENIED_SECTION_SUFFIXES)
+        or bool(_NUMBERED_EXTRUDER.match(stype))
+    )
+
+
+def _is_gcode_key(key: str) -> bool:
+    return key == "gcode" or key.endswith("_gcode")
 
 
 def violations(text: str) -> List[str]:
     """Every reason this content may not be written to the calibration layer."""
     out: List[str] = []
-    sections, assignments = _parse(text)
-    for lineno, section in sections:
-        if section_type(section) not in ALLOWED_SECTION_KEYS:
-            out.append(
-                f"line {lineno}: [{section}] is not a calibration section"
-            )
-    for lineno, section, key in assignments:
-        if not section:
-            out.append(f"line {lineno}: '{key}' is outside any section")
+    for half, lines in zip(("file", "autosave block"), _views(text)):
+        if not any(ln.strip() for ln in _strip_comments(lines)):
             continue
-        allowed = ALLOWED_SECTION_KEYS.get(section_type(section))
-        if allowed is None:
-            # already reported at the section declaration
+        try:
+            parser = _load(lines)
+        except configparser.Error as e:
+            # Klipper refuses it too, and an unparsable file is not one this
+            # guard can vouch for.
+            out.append(f"the {half} cannot be parsed: "
+                       f"{' '.join(str(e).split())[:160]}")
             continue
-        if key not in allowed:
+        try:
+            _load(lines, strict=True)
+        except configparser.DuplicateSectionError as e:
+            out.append(f"[{e.section}] is declared twice in the {half}")
+        except configparser.DuplicateOptionError as e:
+            out.append(f"[{e.section}] '{e.option}' is set twice")
+        except configparser.Error:
+            pass
+        if parser.defaults():
             out.append(
-                f"line {lineno}: [{section}] '{key}' is not a calibration key"
-            )
+                "[DEFAULT] is not allowed: its keys would apply to every "
+                "section")
+        for section in parser.sections():
+            stype = section_type(section)
+            if _denied_section(stype):
+                out.append(
+                    f"[{section}] is refused: it can run G-code, include a "
+                    "file, run a command or change a limit"
+                )
+            elif stype not in ALLOWED_SECTION_TYPES:
+                out.append(f"[{section}] is not a calibration section")
+            for key, value in parser.items(section):
+                key = key.lower()
+                if _is_gcode_key(key):
+                    out.append(
+                        f"[{section}] '{key}' carries G-code, which "
+                        "calibration never does")
+                elif key in DENIED_KEYS:
+                    out.append(
+                        f"[{section}] '{key}' is a safety limit, not a "
+                        "calibration result")
+                if any(m in key or m in value for m in _TEMPLATE_MARKERS):
+                    out.append(
+                        f"[{section}] '{key}': a template is not allowed in "
+                        "a calibration value")
+                for extra in value.split("\n")[1:]:
+                    if _KEYLIKE.match(extra):
+                        out.append(
+                            f"[{section}] '{key}': a key-like line inside a "
+                            "value is not allowed")
+                        break
     return out
 
 
