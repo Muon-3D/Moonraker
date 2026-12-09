@@ -13,17 +13,20 @@
 # (file_manager.py:155).  So the calibration file is the one file a network
 # client can put content into that Klipper will then load.
 #
-# Klipper does guard it, but the guard is a blacklist: ``ConfigAutoSave.
-# load_main_config`` (klippy/configfile.py:324-340) rejects a calibration key
-# that *core already defines* and accepts everything else.  ``core.cfg`` defines
-# ``[verify_heater heater_bed]`` but not ``[verify_heater extruder]``, so
+# The original Klipper guard was a blacklist: it rejected a calibration key
+# that *core already defines* and accepted everything else.  ``core.cfg``
+# defined ``[verify_heater heater_bed]`` but not ``[verify_heater extruder]``,
+# so
 #
 #     #*# [verify_heater extruder]
 #     #*# max_error = 999999
 #
-# is a section core does not define, is accepted, and disables thermal-runaway
-# protection on the hot end persistently -- it survives reboots, because it is
-# a config file rather than a runtime command.
+# was a section core did not define, was accepted, and disabled thermal-runaway
+# protection on the hot end persistently (KAN-108).  The Klipper fork has since
+# grown three layers (``find_calibration_conflicts``, configfile.py at the
+# MuonOS pin: SAFETY_SECTIONS, SAFETY_OPTIONS, then core's declarations).  This
+# module is the second, independent lock, on the WRITE path, so a refused file
+# never reaches disk and Klipper never fails to start because of it.
 #
 # The fix is to invert it: an allowlist of the *sections* calibration is for,
 # plus a reviewable deny-list of everything that can run G-code, include
@@ -78,6 +81,8 @@ ALLOWED_SECTION_TYPES: FrozenSet[str] = frozenset({
     "extruder",          # PID / MPC tuning
     "heater_bed",
     "heater_supply",     # [heater_supply heater_bed]: saves `resistance`
+    "temperature_fan",   # PID coefficients; Klipper's own comment (configfile.py
+                         # SAFETY_SECTIONS) says this section must stay allowed
     "input_shaper",
     "bed_tilt",
     "skew_correction",
@@ -107,7 +112,9 @@ DENIED_SECTION_TYPES: FrozenSet[str] = frozenset({
     "printer", "verify_heater", "heater_generic", "heater_fan",
     "controller_fan", "fan", "fan_generic", "output_pin", "servo",
     "manual_stepper", "extruder_stepper", "danger_options", "board_pins",
-    "resonance_tester", "mcu", "temperature_sensor", "temperature_fan",
+    "resonance_tester", "mcu", "temperature_sensor",
+    # Klipper's SAFETY_SECTIONS (configfile.py at the MuonOS pin)
+    "bed_removal_detector", "muon_guard", "contact_guard",
 })
 
 # Prefix / suffix rules, for sections the exact names above cannot list.  Any
@@ -122,11 +129,60 @@ _NUMBERED_EXTRUDER = re.compile(r"^extruder\d+$")
 
 # The heater safety envelope and hardware description.  Refused in every
 # section, including the allowed [extruder] and [heater_bed].
-DENIED_KEYS: FrozenSet[str] = frozenset({
-    "max_temp", "min_temp", "max_power", "max_error", "heater_power",
-    "cooling_fan", "ambient_temp_sensor", "heater_pin", "sensor_pin",
-    "sensor_type", "min_extrude_temp",
+#
+# A superset of Klipper's own SAFETY_OPTIONS (configfile.py at the MuonOS
+# pin), which it refuses at load in any section: refusing the write here keeps
+# a bad save from stopping the printer starting.  The extras (heater_power,
+# cooling_fan, ambient_temp_sensor) are the MPC hardware description.
+KLIPPER_SAFETY_OPTIONS: FrozenSet[str] = frozenset({
+    "min_temp", "max_temp", "max_power", "min_extrude_temp",
+    "heater_pin", "sensor_pin", "sensor_type", "pwm_cycle_time",
+    "max_error", "check_gain_time", "heating_gain", "hysteresis",
+    "enable_force_move", "remove_threshold", "attach_threshold",
 })
+DENIED_KEYS: FrozenSet[str] = KLIPPER_SAFETY_OPTIONS | frozenset({
+    "heater_power", "cooling_fan", "ambient_temp_sensor",
+})
+
+# Files in the calibration folder that Klipper reads or writes itself but that
+# are NOT calibration configs.  Nothing may write, delete, rename onto or off,
+# or make a directory of these names, by any route (every route reaches the
+# same file_manager code).  At the MuonOS Klipper pin (e033531f):
+#   variables.cfg                  [save_variables] filename (core.cfg:58-59)
+#   hotend_fan_latch.state         [hotend_fan_latch] state_file (core.cfg:64-65)
+#   hotend_fan_latch.state.trip    the trip marker, state_file + '.trip'
+#                                  (hotend_fan_latch.py:18).  A missing state
+#                                  file means "no fault", so deleting or
+#                                  replacing either clears the D-018 latch
+#                                  without the heatsink check.
+# calibration.cfg is the one file Klipper loads as config (klippy -c, see
+# klipper.service.template) and is NOT protected: it is what this module
+# guards the CONTENT of.  Matching is on the resolved path, casefolded, with
+# trailing dots and spaces ignored.
+PROTECTED_FILES: FrozenSet[str] = frozenset({
+    "variables.cfg",
+    "hotend_fan_latch.state",
+    "hotend_fan_latch.state.trip",
+})
+
+CALIBRATION_SUFFIX = ".cfg"
+
+
+def _fold(part: str) -> str:
+    return part.rstrip(". ").casefold()
+
+
+def is_protected(relative_path: str) -> bool:
+    """Whether a path relative to the calibration root names a protected file
+    (only at the root: the files Klipper reads are at fixed root paths)."""
+    parts = [p for p in relative_path.replace("\\", "/").split("/")
+             if p not in ("", ".")]
+    return len(parts) == 1 and _fold(parts[0]) in PROTECTED_FILES
+
+
+def writable_name(name: str) -> bool:
+    """Default-deny: only a plain `*.cfg` may be written in calibration."""
+    return name.lower().endswith(CALIBRATION_SUFFIX)
 
 # Markers of a Jinja template in any value.
 _TEMPLATE_MARKERS = ("{%", "{{")

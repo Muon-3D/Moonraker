@@ -917,7 +917,7 @@ class TestUploadNames:
 
     def test_a_plain_name_is_still_accepted(self, tmp_path):
         fm, cal, _ = _fm(tmp_path)
-        for name in ("calibration.cfg", "notes.txt", "my profile.cfg"):
+        for name in ("calibration.cfg", "my profile.cfg", "Backup.CFG"):
             info = _upload(fm, name)
             assert os.path.basename(info["dest_path"]) == name
 
@@ -989,8 +989,9 @@ class TestRawPathClassification:
 
 
 # The sections Klipper's SAVE_CONFIG writes on the M1: every
-# `configfile.set(...)` in the pinned Muon3D_Klipper whose section the M1
-# core.cfg declares. (Klipper extras the M1 does not enable -- angle,
+# `configfile.set(...)` in Muon3D_Klipper at the MuonOS pin e033531f (the
+# writer set is identical at 315457f2) whose section the M1 core.cfg declares;
+# temperature_fan because configfile.py's own comment requires it. (Klipper extras the M1 does not enable -- angle,
 # axis_twist_compensation, delta*, endstop_phase, ldc1612, manual_probe,
 # probe_eddy_current, temperature_probe -- are deliberately not listed.)
 M1_AUTOSAVED = {
@@ -1009,6 +1010,8 @@ M1_AUTOSAVED = {
     "load_cell_probe": "calibration_gain = 16\nreference_max_load_counts = -415828\n"
                        "z_offset = 0.0\ntrigger_counts = 30000\n"
                        "mesh_trigger_counts = 50000\nmesh_settle = 0.05",
+    "temperature_fan toolhead_fan_air":
+        "control = pid\npid_kp = 1.0\npid_ki = 0.5\npid_kd = 0.1",
     "load_cell": "counts_per_gram = 1.2\nreference_tare_counts = 100",
     "bed_tilt": "x_adjust = 0.0\ny_adjust = 0.0\nz_adjust = 0.0",
     "probe": "z_offset = 0.1",
@@ -1032,3 +1035,281 @@ class TestKlippersOwnAutosave:
     def test_heater_supply_does_not_open_the_heater_limits(self):
         assert guard.violations(
             "[heater_supply heater_bed]\nresistance = 1\nmax_power = 1\n")
+
+
+KLIPPER_SAFETY_OPTIONS_AT_PIN = {
+    "min_temp", "max_temp", "max_power", "min_extrude_temp",
+    "heater_pin", "sensor_pin", "sensor_type", "pwm_cycle_time",
+    "max_error", "check_gain_time", "heating_gain", "hysteresis",
+    "enable_force_move", "remove_threshold", "attach_threshold",
+}
+
+
+class TestDeniedKeys:
+    def test_a_superset_of_klippers_safety_options(self):
+        assert guard.DENIED_KEYS >= KLIPPER_SAFETY_OPTIONS_AT_PIN
+
+    @pytest.mark.parametrize("key", sorted(KLIPPER_SAFETY_OPTIONS_AT_PIN))
+    def test_each_is_refused_even_in_an_allowed_section(self, key):
+        for section in ("extruder", "temperature_fan CPU", "probe"):
+            assert guard.violations(f"[{section}]\n{key} = 1\n"), (section, key)
+
+    def test_it_matches_the_sibling_klipper_clone_when_present(self):
+        import ast
+        path = SHIPPED.parents[2] / "klippy" / "configfile.py"
+        if not path.is_file():
+            pytest.skip("Klipper clone not beside")
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Assign)
+                    and getattr(node.targets[0], "id", "") == "SAFETY_OPTIONS"):
+                listed = {c.value for c in ast.walk(node.value)
+                          if isinstance(c, ast.Constant)}
+                assert guard.DENIED_KEYS >= listed
+                return
+        pytest.skip("SAFETY_OPTIONS not in this Klipper revision")
+
+    def test_klippers_safety_sections_are_all_refused(self):
+        for section in ("verify_heater x", "force_move", "bed_removal_detector",
+                        "muon_guard", "contact_guard", "mcu", "gcode_macro x",
+                        "delayed_gcode x", "gcode_button x", "idle_timeout"):
+            assert guard.violations(f"[{section}]\nx = 1\n"), section
+
+    def test_temperature_fan_is_allowed(self):
+        assert guard.violations(_auto(
+            "[temperature_fan CPU]\ncontrol = pid\npid_kp = 1\n")) == []
+
+
+# --- protected files (the D-018 latch, variables.cfg) -----------------------
+
+PROTECTED = ["hotend_fan_latch.state", "hotend_fan_latch.state.trip",
+             "variables.cfg"]
+VARIANTS = ["{n}", "./{n}", "/{n}", "{n}.", "{n} ", "{N}", "{n}//", ]
+
+
+def _variants(name):
+    out = []
+    for v in ("{n}", "./{n}", "sub/../{n}", "{N}", "{n}.", "{n} "):
+        out.append(v.format(n=name, N=name.upper()))
+    return out
+
+
+def _paths(name):
+    # request paths as a client could send them
+    return [f"calibration/{v}" for v in _variants(name)] + [
+        f"calibration//{name}", f"calibration/./{name}",
+        f"/calibration/{name}",
+    ]
+
+
+def _fm_protected(tmp_path):
+    fm, cal = _fm_cm(tmp_path)
+    fm.full_access_roots = {"calibration", "gcodes"}
+    for n in PROTECTED:
+        (cal / n).write_text("data")
+    return fm, cal
+
+
+def _intact(cal):
+    return all((cal / n).read_text() == "data" for n in PROTECTED)
+
+
+class TestProtectedFiles:
+    """Klipper reads these from the calibration folder, and a missing latch
+    file means "no fault". The same file_manager code serves a relay owner, a
+    gateway caller and a direct-LAN admin, so one set of tests covers all
+    three; only the route (policy) differs."""
+
+    @pytest.mark.parametrize("name", PROTECTED)
+    def test_upload_is_refused(self, tmp_path, name):
+        fm, cal, _ = _fm(tmp_path)
+        for given in _variants(name):
+            if "/" in given:
+                continue  # separators are refused by the name rule anyway
+            with pytest.raises(ServerError) as exc:
+                _upload(fm, given)
+            assert exc.value.status_code == 403, given
+        with pytest.raises(ServerError):
+            _upload(fm, name)
+
+    @pytest.mark.parametrize("name", PROTECTED)
+    def test_delete_file_is_refused_in_every_spelling(self, tmp_path, name):
+        fm, cal = _fm_protected(tmp_path)
+        for path in _paths(name):
+            with pytest.raises(ServerError) as exc:
+                _run(fm, "_handle_file_delete", WebRequest(
+                    "/server/files/delete_file", {"path": path},
+                    RequestType.DELETE))
+            assert exc.value.status_code == 403, path
+        assert _intact(cal)
+
+    @pytest.mark.parametrize("name", PROTECTED)
+    @pytest.mark.parametrize("ep", EPS)
+    def test_writing_onto_a_protected_name_is_refused(self, tmp_path, ep, name):
+        """copy-over and rename-onto, every spelling of the destination."""
+        fm, cal = _fm_protected(tmp_path)
+        (tmp_path / "gcodes" / "x.cfg").write_text(GOOD)
+        for dest in _paths(name):
+            (tmp_path / "gcodes" / "x.cfg").write_text(GOOD)
+            with pytest.raises(ServerError) as exc:
+                _cm(fm, ep, "gcodes/x.cfg", dest)
+            assert exc.value.status_code == 403, dest
+        assert _intact(cal)
+
+    @pytest.mark.parametrize("name", PROTECTED)
+    def test_renaming_off_a_protected_name_is_refused(self, tmp_path, name):
+        fm, cal = _fm_protected(tmp_path)
+        for src in _paths(name):
+            for dest in ("gcodes", "calibration/other.cfg", "calibration/x.txt"):
+                with pytest.raises(ServerError) as exc:
+                    _cm(fm, "/server/files/move", src, dest)
+                assert exc.value.status_code == 403, (src, dest)
+        assert _intact(cal)
+        assert list((tmp_path / "gcodes").iterdir()) == []
+
+    @pytest.mark.parametrize("name", PROTECTED)
+    def test_mkdir_and_rmdir_of_a_protected_name_are_refused(self, tmp_path, name):
+        fm, cal = _fm_protected(tmp_path)
+        for path in _paths(name):
+            with pytest.raises(ServerError) as exc:
+                _run(fm, "_handle_directory_request", _req(
+                    "/server/files/directory", path=path))
+            assert exc.value.status_code == 403, path
+            with pytest.raises(ServerError):
+                _run(fm, "_handle_directory_request", WebRequest(
+                    "/server/files/directory", {"path": path, "force": True},
+                    RequestType.DELETE))
+        assert _intact(cal)
+
+    @pytest.mark.parametrize("name", PROTECTED)
+    def test_a_zip_onto_a_protected_name_is_refused(self, tmp_path, name):
+        fm, cal = _fm_protected(tmp_path)
+        for path in _paths(name):
+            with pytest.raises(ServerError) as exc:
+                _run(fm, "_handle_zip_files", _req(
+                    "/server/files/zip", dest=path, items=["gcodes"]))
+            assert exc.value.status_code == 403, path
+        assert _intact(cal)
+
+    @pytest.mark.parametrize("name", PROTECTED)
+    def test_a_symlink_pointing_at_a_protected_file_is_caught(self, tmp_path, name):
+        fm, cal = _fm_protected(tmp_path)
+        _symlink(cal / name, cal / "innocent.cfg")
+        with pytest.raises(ServerError):
+            _run(fm, "_handle_file_delete", WebRequest(
+                "/server/files/delete_file", {"path": "calibration/innocent.cfg"},
+                RequestType.DELETE))
+        with pytest.raises(ServerError):
+            _upload(fm, "innocent.cfg")
+        (tmp_path / "gcodes" / "x.cfg").write_text(GOOD)
+        with pytest.raises(ServerError):
+            _cm(fm, "/server/files/copy", "gcodes/x.cfg",
+                "calibration/innocent.cfg")
+        with pytest.raises(ServerError):
+            _cm(fm, "/server/files/move", "calibration/innocent.cfg", "gcodes")
+        assert _intact(cal)
+
+    def test_a_folder_holding_a_non_cfg_file_cannot_be_deleted_or_moved(self, tmp_path):
+        fm, cal = _fm_protected(tmp_path)
+        (cal / "old").mkdir()
+        (cal / "old" / "a.cfg").write_text(GOOD)
+        (cal / "old" / "notes.txt").write_text("x")
+        req = WebRequest("/server/files/directory",
+                         {"path": "calibration/old", "force": True},
+                         RequestType.DELETE)
+        with pytest.raises(ServerError) as exc:
+            _run(fm, "_handle_directory_request", req)
+        assert exc.value.status_code == 403
+        with pytest.raises(ServerError):
+            _cm(fm, "/server/files/move", "calibration/old", "gcodes")
+        assert (cal / "old" / "notes.txt").exists()
+
+    def test_the_whole_calibration_folder_cannot_be_deleted(self, tmp_path):
+        fm, cal = _fm_protected(tmp_path)
+        for path in ("calibration", "calibration/", "calibration/."):
+            with pytest.raises(ServerError):
+                _run(fm, "_handle_directory_request", WebRequest(
+                    "/server/files/directory", {"path": path, "force": True},
+                    RequestType.DELETE))
+        assert _intact(cal)
+
+    @pytest.mark.parametrize("name", ["notes.txt", "photo.png", "x.state",
+                                      "hotend_fan_latch.state.bak", "noext"])
+    def test_non_cfg_files_cannot_be_written_deleted_or_renamed(self, tmp_path, name):
+        fm, cal = _fm_protected(tmp_path)
+        (cal / name).write_text("x")
+        with pytest.raises(ServerError):
+            _upload(fm, name)
+        with pytest.raises(ServerError):
+            _run(fm, "_handle_file_delete", WebRequest(
+                "/server/files/delete_file", {"path": f"calibration/{name}"},
+                RequestType.DELETE))
+        (tmp_path / "gcodes" / name).write_text("x")
+        with pytest.raises(ServerError):
+            _cm(fm, "/server/files/copy", f"gcodes/{name}", "calibration")
+        with pytest.raises(ServerError):
+            _cm(fm, "/server/files/move", f"calibration/{name}", "gcodes")
+        assert (cal / name).exists()
+
+    def test_reads_stay_allowed(self, tmp_path):
+        fm, cal = _fm_protected(tmp_path)
+        _cm(fm, "/server/files/copy", "calibration/variables.cfg", "gcodes")
+        assert (tmp_path / "gcodes" / "variables.cfg").read_text() == "data"
+        (cal / "notes.txt").write_text("n")
+        _cm(fm, "/server/files/copy", "calibration/notes.txt", "gcodes")
+        assert (tmp_path / "gcodes" / "notes.txt").read_text() == "n"
+
+    def test_a_normal_cfg_is_still_writable_movable_and_deletable(self, tmp_path):
+        fm, cal = _fm_protected(tmp_path)
+        (cal / "calibration.cfg").write_text(GOOD)
+        (tmp_path / "gcodes" / "x.cfg").write_text(GOOD)
+        _cm(fm, "/server/files/copy", "gcodes/x.cfg", "calibration/y.cfg")
+        assert (cal / "y.cfg").read_text() == GOOD
+        _cm(fm, "/server/files/move", "calibration/y.cfg", "calibration/z.cfg")
+        assert (cal / "z.cfg").exists() and not (cal / "y.cfg").exists()
+        # delete goes through the real delete path
+        fm.event_loop = _Loop()
+        fm.fs_observer.on_item_delete = lambda *a, **k: None
+        fm.sync_lock.setup = lambda *a, **k: None
+        _run(fm, "_handle_file_delete", WebRequest(
+            "/server/files/delete_file", {"path": "calibration/z.cfg"},
+            RequestType.DELETE))
+        assert not (cal / "z.cfg").exists()
+        assert _intact(cal)
+
+
+class TestDirectLanAdminIsRefusedToo:
+    """KAN-9586 (pre-existing): a direct-LAN admin could delete or replace the
+    hotend_fan_latch state files and so clear the D-018 latch. The policy
+    row lets a direct admin edit calibration (the Admin rule), so the
+    protection has to live where it applies to every route: file_manager."""
+
+    def test_the_policy_admits_a_direct_admin_but_file_manager_refuses(self, tmp_path):
+        st = policy.AccessState(
+            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
+        direct_admin = policy.Principal(
+            "home", "lan admin", policy.ADMIN, policy.OPERATOR, True, True)
+        for ep, args in (
+            ("/server/files/delete_file",
+             {"path": "calibration/hotend_fan_latch.state"}),
+            ("/server/files/upload", {"root": "calibration"}),
+            ("/server/files/move", {
+                "source": "calibration/hotend_fan_latch.state.trip",
+                "dest": "gcodes"}),
+        ):
+            method = (RequestType.DELETE if "delete" in ep
+                      else RequestType.POST)
+            actions = policy.classify(ep, method, args)
+            assert [policy.decide_action(a, direct_admin, st).allowed
+                    for a in actions] == [True], ep  # the policy lets it in
+        fm, cal = _fm_protected(tmp_path)
+        for path in ("calibration/hotend_fan_latch.state",
+                     "calibration/hotend_fan_latch.state.trip"):
+            with pytest.raises(ServerError) as exc:
+                _run(fm, "_handle_file_delete", WebRequest(
+                    "/server/files/delete_file", {"path": path},
+                    RequestType.DELETE))
+            assert exc.value.status_code == 403
+        with pytest.raises(ServerError):
+            _upload(fm, "hotend_fan_latch.state")
+        assert _intact(cal)
