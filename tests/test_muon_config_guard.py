@@ -214,10 +214,16 @@ class TestAccessPolicy:
         st = policy.AccessState(entry=entry, owner=owner)
         for home in (True, False):
             who = self._who(policy.ADMIN, home=home)
-            for path in ("", "sub"):
-                assert self._decide(
-                    "/server/files/upload",
-                    {"root": "calibration", "path": path}, who, st) == [True]
+            # The upload handler passes only root and print to the policy
+            # (application.py:1134-1139); a path inside the root never
+            # reaches it. A copy names the root in each path.
+            for endpoint, args in (
+                ("/server/files/upload", {"root": "calibration", "path": ""}),
+                ("/server/files/upload", {"root": "calibration"}),
+                ("/server/files/copy", {"source": "calibration/a/b.cfg",
+                                        "dest": "calibration/c.cfg"}),
+            ):
+                assert self._decide(endpoint, args, who, st) == [True]
 
     @pytest.mark.parametrize("level,role", [
         (policy.MEMBER, policy.OPERATOR),
@@ -243,9 +249,8 @@ class TestAccessPolicy:
             entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
         relay_admin = self._who(policy.ADMIN, policy.OPERATOR, home=False)
         assert self._decide("/server/files/upload", args, relay_admin, st) == [True]
-        # subfolder form, and a stray print flag changes nothing but adds print
         assert _cls("/server/files/upload",
-                    {"root": "calibration", "path": "old"}) == ["calibration"]
+                    {"root": "calibration", "print": "false"}) == ["calibration"]
 
     def test_config_and_defaults_are_unchanged_for_a_relay_admin(self):
         st = policy.AccessState(
@@ -286,7 +291,6 @@ class TestAccessPolicy:
 
 import os
 
-from moonraker.components.file_manager.file_manager import FileManager
 from moonraker.utils.exceptions import ServerError
 
 
@@ -295,6 +299,11 @@ class _Srv:
 
 
 def _fm(tmp_path):
+    # file_manager needs inotify (Linux); skip these on a platform without it
+    try:
+        from moonraker.components.file_manager.file_manager import FileManager
+    except ImportError:
+        pytest.skip("file_manager is not importable on this platform")
     cal = tmp_path / "calibration"
     cfg = tmp_path / "config"
     for d in (cal, cfg, tmp_path / "calibration-old"):
