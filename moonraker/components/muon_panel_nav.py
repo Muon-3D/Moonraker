@@ -81,10 +81,23 @@ KEYBOARD_ERROR = re.compile(r"[a-z0-9_]{1,64}\Z")
 KEYBOARD_STATUS = {
     "keyboard_closed": 409, "too_long": 400, "invalid_text": 400,
 }
+#: KAN-9320: a keyboard field only the Owner may type into or submit: the
+#: Wi-Fi SSID ("network") and the Wi-Fi password or any secret ("secret").
+OWNER_ONLY_FIELDS = ("network", "secret")
+FIELDS = ("network", "secret", "text")
+#: Fail closed when the panel publishes no `field`: a password keyboard, or a
+#: label or title that looks like Wi-Fi, is treated as owner-only.
+WIFI_LOOKING = re.compile(
+    r"wi-?fi|ssid|network|password|passphrase|secret|key|pin",
+    re.IGNORECASE)
+#: Set by muon-link only (hygiene::CALLER_ROLE_HEADER), on its own connection.
+CALLER_ROLE_HEADER = "X-Muon-Caller-Role"
+CALLER_ROLES = ("owner", "operator", "viewer", "support", "setup")
 #: What a panel may say when it refuses a navigation.
 # 403: the panel refused an owner-only screen itself (it enforces owner-only
 # too, including sub-pages opened by params), KAN-4949.
 PASSTHROUGH = (400, 403, 409, 423)
+KEYBOARD_STATUS["owner_only"] = 403
 
 
 def refusal(status: int, reason: str, **fields: Any) -> BodyError:
@@ -355,7 +368,13 @@ class PanelNav:
             or min_len is None or max_len is None or length is None
         ):
             raise refusal(400, "bad_state")
-        return {"k": k, "kind": kind, "label": label, "title": title,
+        field = raw.get("field")
+        # Only these keys are copied, so a typed value in the raw state never
+        # reaches the published state or any client (the redaction, KAN-9320).
+        # A missing or unknown field stays None: fail closed in _owner_only.
+        return {"k": k, "kind": kind,
+                "field": field if field in FIELDS else None,
+                "label": label, "title": title,
                 "min_len": min_len, "max_len": max_len, "length": length}
 
     async def _publish(self, web_request: WebRequest) -> Dict[str, Any]:
@@ -531,6 +550,57 @@ class PanelNav:
                 policy.ACTIONS["ui_settings"], principal, state).allowed:
             raise refusal(403, "forbidden")
 
+    def _caller_role(self, web_request: WebRequest) -> str:
+        """The caller's role for the keyboard: "owner" for a request from the
+        device itself (the panel), muon-link's X-Muon-Caller-Role when, and
+        only when, the request is muon-link's own (a gateway address AND a
+        user muon_gateway authenticated, which cannot be had from anywhere
+        else), else "none". Never read from the request body."""
+        ip = web_request.get_ip_address()
+        if muon_floor.local_address(ip):
+            return "owner"
+        user = web_request.get_current_user()
+        if not (
+            muon_floor._is_gateway_address(ip) and user is not None
+            and getattr(user, "source", None) == muon_floor.GATEWAY_USER_SOURCE
+        ):
+            return "none"
+        headers: Any = web_request.get_http_headers()
+        if headers is None:
+            return "none"
+        if hasattr(headers, "get_list"):
+            values = headers.get_list(CALLER_ROLE_HEADER)
+        else:
+            values = [v for n, v in dict(headers).items()
+                      if n.lower() == CALLER_ROLE_HEADER.lower()]
+        if len(values) != 1:
+            return "none"
+        role = str(values[0]).strip().lower()
+        return role if role in CALLER_ROLES else "none"
+
+    @staticmethod
+    def _owner_only(keyboard: Dict[str, Any]) -> bool:
+        field = keyboard.get("field")
+        if field in OWNER_ONLY_FIELDS:
+            return True
+        if field == "text":
+            return False
+        return (
+            keyboard["kind"] == "password"
+            or bool(WIFI_LOOKING.search(keyboard["label"]))
+            or bool(WIFI_LOOKING.search(keyboard["title"]))
+        )
+
+    def _guard_field(
+        self, web_request: WebRequest, keyboard: Dict[str, Any]
+    ) -> str:
+        """403 owner_only on a network or secret field unless the caller is
+        the Owner. Returns the role to forward to the panel."""
+        role = self._caller_role(web_request)
+        if role != "owner" and self._owner_only(keyboard):
+            raise refusal(403, "owner_only")
+        return role
+
     def _open_keyboard(self, k: Any) -> Tuple[
             BaseRemoteConnection, Dict[str, Any]]:
         """The panel and its open keyboard, when `k` is that keyboard's."""
@@ -556,8 +626,10 @@ class PanelNav:
         panel, keyboard = self._open_keyboard(k)
         if len(text) > keyboard["max_len"]:
             raise refusal(400, "too_long")
+        role = self._guard_field(web_request, keyboard)
         return await self._forward_keyboard(
-            web_request, panel, {"k": k, "op": "text", "text": text})
+            web_request, panel,
+            {"k": k, "op": "text", "text": text, "role": role})
 
     async def _keyboard_submit(
         self, web_request: WebRequest
@@ -566,9 +638,10 @@ class PanelNav:
         k = _key(web_request.get("k", None))
         if k is None:
             raise refusal(400, "bad_params")
-        panel, _ = self._open_keyboard(k)
+        panel, keyboard = self._open_keyboard(k)
+        role = self._guard_field(web_request, keyboard)
         return await self._forward_keyboard(
-            web_request, panel, {"k": k, "op": "submit"})
+            web_request, panel, {"k": k, "op": "submit", "role": role})
 
     async def _forward_keyboard(
         self, web_request: WebRequest, panel: BaseRemoteConnection,

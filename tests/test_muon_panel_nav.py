@@ -34,8 +34,24 @@ STATE = {
     "updated_at": 1700000000.5, "owner_only_routes": OWNER_ONLY,
 }
 K = "AbCdEfGhIjKlMnOpQrStUv"
-KEYBOARD = {"k": K, "kind": "password", "label": "Password", "title": "Wi-Fi",
-            "min_len": 8, "max_len": 63, "length": 0}
+# The printer-name field: open to an Operator.
+KEYBOARD = {"k": K, "kind": "text", "field": "text", "label": "Name",
+            "title": "Printer name", "min_len": 1, "max_len": 63, "length": 0}
+# KAN-9320: the fields only the Owner may type into.
+WIFI_PASSWORD = {**KEYBOARD, "kind": "password", "field": "secret",
+                 "label": "Password", "title": "Wi-Fi", "min_len": 8}
+WIFI_SSID = {**KEYBOARD, "field": "network", "label": "Network name",
+             "title": "Wi-Fi"}
+ROLE_HEADER = "X-Muon-Caller-Role"
+
+
+def with_role(who: Who, *roles: str) -> Who:
+    """`who` plus muon-link's header, once per role given."""
+    from tornado.httputil import HTTPHeaders
+    headers = HTTPHeaders()
+    for role in roles:
+        headers.add(ROLE_HEADER, role)
+    return who[0], who[1], who[2], headers  # type: ignore[return-value]
 SECRET = "hunter2-Sup3r$ecret-wifi"
 
 
@@ -221,8 +237,9 @@ class Rig:
                    who: Who = LOCAL_HTTP) -> Any:
         verb = RequestType.GET if name == "state" else RequestType.POST
         api = self.server.endpoints[f"{muon_panel_nav.PREFIX}/{name}"]
-        transport, ip, user = who
-        return await api.request(dict(args or {}), verb, transport, ip, user)
+        transport, ip, user, *rest = who
+        return await api.request(
+            dict(args or {}), verb, transport, ip, user, *rest)
 
     async def publish(self, conn: Conn, **changes: Any) -> Any:
         return await self.call(
@@ -1617,7 +1634,8 @@ class TestKeyboardVerbs:
         assert answer == {"ok": True, "length": 5}
         (method, params), = calls
         assert method == "muon_panel_keyboard"
-        assert set(params) == {"req_id", "k", "op", "text"}
+        assert set(params) == {"req_id", "k", "op", "text", "role"}
+        assert params["role"] == "none"
         assert params["op"] == "text" and params["text"] == "hello"
         assert params["k"] == K and params["req_id"]
 
@@ -1632,7 +1650,8 @@ class TestKeyboardVerbs:
         answer, calls = run(scenario)
         assert answer["ok"] is True
         (_, params), = calls
-        assert set(params) == {"req_id", "k", "op"} and params["op"] == "submit"
+        assert set(params) == {"req_id", "k", "op", "role"}
+        assert params["op"] == "submit"
 
     def test_the_panel_may_refuse(self):
         complete()
@@ -2008,3 +2027,120 @@ class TestKeyboardVerbs:
             "params": {"k": K, "text": SECRET}}, TransportType.WEBSOCKET)
         assert "Received::" in caplog.text
         assert SECRET not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# KAN-9320: Wi-Fi and secret fields are Owner-only, enforced here
+# ---------------------------------------------------------------------------
+
+
+class TestKeyboardOwnerOnly:
+    @staticmethod
+    def attempt(keyboard: Any, verb: str, who: Who, **extra: Any) -> Any:
+        complete()
+        # one Rig per attempt: the endpoint cache binds a nav to its callbacks
+        APIDefinition._cache.clear()
+        args = {"k": K, **({"text": "abcdefgh"} if verb == "keyboard_text"
+                           else {})}
+        args.update(extra)
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig, keyboard)
+            KB.reply(rig, panel, length=8)
+            try:
+                return await rig.call(verb, args, who), panel.calls
+            except ServerError as err:
+                return err, panel.calls
+        return run(scenario)
+
+    @pytest.mark.parametrize("keyboard", [WIFI_SSID, WIFI_PASSWORD])
+    @pytest.mark.parametrize("verb", ["keyboard_text", "keyboard_submit"])
+    def test_a_remote_operator_is_refused(self, keyboard, verb):
+        for who in (MEMBER, with_role(MEMBER, "operator"),
+                    with_role(OWNER, "viewer")):
+            err, calls = self.attempt(keyboard, verb, who)
+            assert isinstance(err, ServerError)
+            assert (err.status_code, reason(err)) == (403, "owner_only")
+            assert calls == []     # never reached the panel
+
+    @pytest.mark.parametrize("keyboard", [WIFI_SSID, WIFI_PASSWORD])
+    @pytest.mark.parametrize("verb", ["keyboard_text", "keyboard_submit"])
+    def test_the_owner_works_and_the_panel_is_told(self, keyboard, verb):
+        answer, calls = self.attempt(
+            keyboard, verb, with_role(OWNER, "owner"))
+        assert answer["ok"] is True
+        (_, params), = calls
+        assert params["role"] == "owner"
+
+    @pytest.mark.parametrize("verb", ["keyboard_text", "keyboard_submit"])
+    def test_the_printer_name_stays_open_to_an_operator(self, verb):
+        answer, calls = self.attempt(
+            KEYBOARD, verb, with_role(MEMBER, "operator"))
+        assert answer["ok"] is True
+        assert calls[0][1]["role"] == "operator"
+
+    def test_the_local_panel_types_into_anything(self):
+        answer, calls = self.attempt(WIFI_PASSWORD, "keyboard_text",
+                                     LOCAL_HTTP)
+        assert answer["ok"] is True and calls[0][1]["role"] == "owner"
+
+    def test_a_body_supplied_role_is_ignored(self):
+        err, calls = self.attempt(WIFI_PASSWORD, "keyboard_text", MEMBER,
+                                  role="owner")
+        assert reason(err) == "owner_only" and calls == []
+        answer, calls = self.attempt(KEYBOARD, "keyboard_text", MEMBER,
+                                     role="owner")
+        assert answer["ok"] is True and calls[0][1]["role"] == "none"
+
+    def test_a_forged_header_from_a_non_muon_link_caller_is_ignored(self):
+        # a LAN browser, a home-network user, and the gateway's sentinel with
+        # no muon_gateway user: none is muon-link's own connection.
+        from moonraker.common import UserInfo
+        forged = [
+            with_role(HOME, "owner"),
+            with_role((HTTP, LAN, None), "owner"),
+            with_role((HTTP, SENTINEL, None), "owner"),
+            with_role((HTTP, SENTINEL, UserInfo("x", "")), "owner"),
+        ]
+        for who in forged:
+            err, calls = self.attempt(WIFI_PASSWORD, "keyboard_submit", who)
+            # refused by the access table or by the owner_only guard, never
+            # typed: the forged header is not what decides it
+            assert isinstance(err, ServerError), who
+            assert calls == []
+
+    def test_duplicate_or_unknown_role_headers_count_as_non_owner(self):
+        for who in (with_role(MEMBER, "owner", "owner"),
+                    with_role(MEMBER, "owner", "viewer"),
+                    with_role(MEMBER, "root"), with_role(MEMBER, "")):
+            err, _ = self.attempt(WIFI_SSID, "keyboard_text", who)
+            assert reason(err) == "owner_only"
+
+    def test_a_missing_field_fails_closed_when_it_looks_like_wifi(self):
+        legacy = {k: v for k, v in WIFI_PASSWORD.items() if k != "field"}
+        err, _ = self.attempt(legacy, "keyboard_text", MEMBER)
+        assert reason(err) == "owner_only"
+        legacy = {k: v for k, v in WIFI_SSID.items() if k != "field"}
+        err, _ = self.attempt(legacy, "keyboard_submit", MEMBER)
+        assert reason(err) == "owner_only"
+        plain = {k: v for k, v in KEYBOARD.items() if k != "field"}
+        answer, _ = self.attempt(plain, "keyboard_text", MEMBER)
+        assert answer["ok"] is True
+
+    def test_a_mismatched_k_is_refused(self):
+        err, calls = self.attempt(WIFI_PASSWORD, "keyboard_text", MEMBER,
+                                  k="ZyXwVuTsRqPoNmLkJiHgFe")
+        assert isinstance(err, ServerError) and calls == []
+
+    def test_a_typed_value_never_reaches_the_published_state(self):
+        # Redaction: the published keyboard is a whitelist (length only), for
+        # the HTTP read and for the notification every client is sent.
+        async def scenario(rig: Rig) -> Any:
+            await KB.opened(rig, {**WIFI_PASSWORD, "value": SECRET,
+                                  "text": SECRET, "length": 7})
+            return (await rig.call("state", None, VIEWER),
+                    rig.server.wsm.sent)
+        got, sent = run(scenario)
+        assert got["keyboard"]["length"] == 7
+        assert got["keyboard"]["field"] == "secret"
+        assert SECRET not in json.dumps(got) + json.dumps(sent)
