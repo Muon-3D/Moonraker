@@ -72,12 +72,13 @@ STANDARD = {
     "updates": "admin",
     "rename": "admin",
     "config": "admin",
+    "calibration": "admin",
     "protection": "admin",
 }
 RELAXED = dict(
     STANDARD, print="signed_out_guest", files="signed_out_guest",
     motion="signed_out_guest", heat="signed_out_guest",
-    files_others="member", console="member",
+    files_others="member", console="member", calibration="member",
     wifi="signed_out_guest", rename="signed_out_guest",
 )
 STRICT = dict(
@@ -108,6 +109,9 @@ SAMPLES: Dict[str, Tuple[str, RequestType, Dict[str, Any]]] = {
     "rename": ("/server/muon/identity/name", RequestType.POST, {"name": "m1"}),
     "config": ("/server/files/copy", RequestType.POST,
                {"source": "config/printer.cfg", "dest": "config/old.cfg"}),
+    "calibration": ("/server/files/copy", RequestType.POST,
+                    {"source": "calibration/a.cfg",
+                     "dest": "calibration/b.cfg"}),
     "protection": ("/server/muon/access", RequestType.POST, {"entry": "open"}),
 }
 
