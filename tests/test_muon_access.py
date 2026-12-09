@@ -78,7 +78,7 @@ STANDARD = {
 RELAXED = dict(
     STANDARD, print="signed_out_guest", files="signed_out_guest",
     motion="signed_out_guest", heat="signed_out_guest",
-    files_others="member", console="member", calibration="member",
+    files_others="member", console="member",
     wifi="signed_out_guest", rename="signed_out_guest",
 )
 STRICT = dict(

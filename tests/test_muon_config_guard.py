@@ -188,40 +188,84 @@ class TestAccessPolicy:
         assert _cls("/server/files/copy", {
             "source": f"{root}/a", "dest": "calibration/a"}) == ["config"]
 
-    def test_calibration_is_not_home_only_and_follows_console(self):
+    def test_the_row_is_one_constant_owner_admin_and_any_route(self):
         row = policy.ACTIONS["calibration"]
-        console = policy.ACTIONS["console"]
-        assert not row.home_only
+        assert policy.CALIBRATION_LEVEL == policy.ADMIN
         assert (row.relaxed, row.standard, row.strict) == (
-            console.relaxed, console.standard, console.strict)
+            policy.CALIBRATION_LEVEL,) * 3
+        assert not row.home_only
         config = policy.ACTIONS["config"]
         assert config.home_only and config.standard == policy.ADMIN
 
-    def _decide(self, endpoint, args, principal, st):
+    @staticmethod
+    def _who(level, role=policy.OPERATOR, home=True):
+        return policy.Principal("gateway", "device:x", level, role, home, True)
+
+    @staticmethod
+    def _decide(endpoint, args, principal, st):
         actions = policy.classify(endpoint, RequestType.POST, args)
         return [policy.decide_action(a, principal, st).allowed for a in actions]
 
-    def test_a_non_dev_mode_calibration_save_passes_both_layers(self):
-        """An admin away from home: refused as `config` before KAN-9561,
-        allowed as `calibration`; and the shipped template passes the guard.
-        Nothing here knows about developer mode."""
-        st = policy.AccessState(
-            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
-        away_admin = policy.Principal(
-            "gateway", "device:x", policy.ADMIN, policy.OPERATOR, False, True)
-        up = ("/server/files/upload", {"root": "calibration"})
-        assert self._decide(*up, away_admin, st) == [True]
-        assert guard.violations(SHIPPED_TEXT) == []
-        # the same principal is still refused the config root
-        assert self._decide(
-            "/server/files/upload", {"root": "config"}, away_admin, st) == [False]
-        assert self._decide(
-            "/server/files/upload", {"root": "defaults"}, away_admin, st) == [False]
+    @pytest.mark.parametrize("owner", [
+        policy.OWNER_ACCOUNT, policy.OWNER_ORGANISATION])
+    @pytest.mark.parametrize("entry", [
+        policy.ENTRY_PROTECTED, policy.ENTRY_OPEN])
+    def test_admin_may_save_over_lan_and_over_relay(self, owner, entry):
+        st = policy.AccessState(entry=entry, owner=owner)
+        for home in (True, False):
+            who = self._who(policy.ADMIN, home=home)
+            for path in ("", "sub"):
+                assert self._decide(
+                    "/server/files/upload",
+                    {"root": "calibration", "path": path}, who, st) == [True]
 
-    def test_a_guest_is_not_let_into_calibration_on_a_protected_printer(self):
+    @pytest.mark.parametrize("level,role", [
+        (policy.MEMBER, policy.OPERATOR),
+        (policy.SIGNED_IN_GUEST, policy.OPERATOR),
+        (policy.SIGNED_OUT_GUEST, policy.OPERATOR),
+        (policy.ADMIN, policy.VIEWER),
+    ])
+    def test_operator_guest_and_viewer_are_refused(self, level, role):
+        st = policy.AccessState(
+            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ORGANISATION)
+        who = self._who(level, role)
+        assert self._decide(
+            "/server/files/upload", {"root": "calibration", "path": ""},
+            who, st) == [False]
+
+    def test_the_editors_exact_request_is_the_calibration_row(self):
+        """POST /server/files/upload, root=calibration, EMPTY path, no print.
+        Before KAN-9561 this was the `config` row (admin and home-only), so
+        an admin on a relay was refused: this is the reproducing test."""
+        args = {"root": "calibration", "path": ""}
+        assert _cls("/server/files/upload", args) == ["calibration"]
         st = policy.AccessState(
             entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
-        guest = policy.Principal(
-            "gateway", "g", policy.SIGNED_IN_GUEST, policy.OPERATOR, True, True)
+        relay_admin = self._who(policy.ADMIN, policy.OPERATOR, home=False)
+        assert self._decide("/server/files/upload", args, relay_admin, st) == [True]
+        # subfolder form, and a stray print flag changes nothing but adds print
+        assert _cls("/server/files/upload",
+                    {"root": "calibration", "path": "old"}) == ["calibration"]
+
+    def test_config_and_defaults_are_unchanged_for_a_relay_admin(self):
+        st = policy.AccessState(
+            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
+        relay_admin = self._who(policy.ADMIN, home=False)
+        for root in ("config", "defaults"):
+            assert self._decide(
+                "/server/files/upload", {"root": root, "path": ""},
+                relay_admin, st) == [False]
+        home_admin = self._who(policy.ADMIN, home=True)
         assert self._decide(
-            "/server/files/upload", {"root": "calibration"}, guest, st) == [False]
+            "/server/files/upload", {"root": "config", "path": ""},
+            home_admin, st) == [True]
+
+    def test_a_non_dev_mode_calibration_save_passes_both_layers(self):
+        """Neither layer knows about developer mode."""
+        st = policy.AccessState(
+            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
+        relay_admin = self._who(policy.ADMIN, home=False)
+        assert self._decide(
+            "/server/files/upload", {"root": "calibration", "path": ""},
+            relay_admin, st) == [True]
+        assert guard.violations(SHIPPED_TEXT) == []
