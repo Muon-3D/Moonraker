@@ -163,6 +163,10 @@ class Action:
     #: it follows that row's, so a setting made before the split still
     #: covers everything it covered (KAN-878).
     inherits: Optional[str] = None
+    #: A gateway principal (muon-link) may do it only if its token carries
+    #: this claim as True. A missing claim is False. Callers that are not
+    #: gateway principals follow the level alone (KAN-9561).
+    gateway_claim: Optional[str] = None
 
     def level_for(self, preset: str) -> int:
         return {RELAXED: self.relaxed, STANDARD: self.standard,
@@ -219,7 +223,8 @@ _ROWS = (
     # tree. Owner/admin only (CALIBRATION_LEVEL), but over any route: no
     # home_only, so a relay or cloud admin may save it. The content guard
     # (muon_config_guard) bounds what a write may contain.
-    _A("calibration", CALIBRATION_LEVEL, CALIBRATION_LEVEL, CALIBRATION_LEVEL),
+    _A("calibration", CALIBRATION_LEVEL, CALIBRATION_LEVEL, CALIBRATION_LEVEL,
+       gateway_claim="may_edit_calibration"),
     # Protection: entry, ways in, people, levels, data, private uploads
     _A("protection", ADMIN, ADMIN, ADMIN, fixed=True),
     # The owner: changes only by linking, which LINK-3 confirms at the panel
@@ -468,6 +473,8 @@ class Principal:
     home: bool
     #: Carries an identity (ACC-34): everything except anyone at home.
     identified: bool
+    #: Gateway only: the token's `may_edit_calibration` claim (KAN-9561).
+    may_edit_calibration: bool = False
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -492,6 +499,7 @@ def _gateway_principal(user: Any) -> Principal:
         getattr(user, "principal", "") or getattr(user, "username", "") or ""
     )
     home = getattr(user, "access_home", False) is True
+    may_edit = getattr(user, "may_edit_calibration", False) is True
     if level_name is None and role is None:
         # KAN-877: a muon-link that sends no principal is nobody in
         # particular, so it fails closed to the least there is: a signed-out
@@ -504,7 +512,7 @@ def _gateway_principal(user: Any) -> Principal:
     level = PRINCIPAL_LEVELS.get(level_name or "", SIGNED_OUT_GUEST)
     if role not in ROLES:
         role = VIEWER
-    return Principal("gateway", name, level, role, home, True)
+    return Principal("gateway", name, level, role, home, True, may_edit)
 
 
 #: KAN-436: the principal of a phone setting the printer up over Bluetooth.
@@ -901,6 +909,18 @@ def decide_action(
         return Decision(False, action.name, "a Viewer can only watch")
     if action.delegated:
         return Decision(True, action.name)
+    if (
+        action.gateway_claim
+        and principal.kind == "gateway"
+        and getattr(principal, action.gateway_claim, False) is not True
+    ):
+        # Moonraker cannot tell the Owner from an Operator on this path (both
+        # arrive as level admin, role operator); muon-link says which.
+        return Decision(
+            False, action.name,
+            "only the printer's owner may do it, and this connection does "
+            "not carry that claim", ADMIN,
+        )
     required = required_level(action, state)
     if required >= PANEL:
         return Decision(
