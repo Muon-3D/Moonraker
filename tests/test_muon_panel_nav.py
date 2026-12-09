@@ -2144,3 +2144,46 @@ class TestKeyboardOwnerOnly:
         assert got["keyboard"]["length"] == 7
         assert got["keyboard"]["field"] == "secret"
         assert SECRET not in json.dumps(got) + json.dumps(sent)
+
+
+class TestSetupRoleWhileUnowned:
+    """AWAITING COS APPROVAL: the `setup` role may type Wi-Fi details only
+    while muon_setup positively says the printer is still being set up."""
+
+    @staticmethod
+    def attempt(keyboard: Any, source: Any) -> Any:
+        muon_floor.set_setup_incomplete_source(source)
+        try:
+            return TestKeyboardOwnerOnly.attempt(
+                keyboard, "keyboard_text", with_role(MEMBER, "setup"))
+        finally:
+            muon_floor.set_setup_incomplete_source(None)
+
+    @pytest.mark.parametrize("keyboard", [WIFI_SSID, WIFI_PASSWORD])
+    def test_setup_and_unowned_is_allowed(self, keyboard):
+        answer, calls = self.attempt(keyboard, lambda: True)
+        assert answer["ok"] is True and calls[0][1]["role"] == "setup"
+
+    @pytest.mark.parametrize("keyboard", [WIFI_SSID, WIFI_PASSWORD])
+    def test_setup_and_owned_is_refused(self, keyboard):
+        err, calls = self.attempt(keyboard, lambda: False)
+        assert reason(err) == "owner_only" and calls == []
+
+    @pytest.mark.parametrize("source", [
+        None, lambda: None, lambda: "yes", lambda: 1,
+        lambda: (_ for _ in ()).throw(RuntimeError("unknown")),
+    ])
+    def test_unknown_ownership_is_refused(self, source):
+        err, calls = self.attempt(WIFI_PASSWORD, source)
+        assert reason(err) == "owner_only" and calls == []
+
+    def test_unowned_does_not_open_the_fields_to_other_roles(self):
+        muon_floor.set_setup_incomplete_source(lambda: True)
+        try:
+            for who in (MEMBER, with_role(MEMBER, "operator"),
+                        with_role(MEMBER, "viewer")):
+                err, _ = TestKeyboardOwnerOnly.attempt(
+                    WIFI_SSID, "keyboard_text", who)
+                assert reason(err) == "owner_only"
+        finally:
+            muon_floor.set_setup_incomplete_source(None)

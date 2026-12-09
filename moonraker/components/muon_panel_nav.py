@@ -598,7 +598,12 @@ class PanelNav:
         the Owner. Returns the role to forward to the panel."""
         role = self._caller_role(web_request)
         if role != "owner" and self._owner_only(keyboard):
-            raise refusal(403, "owner_only")
+            # AWAITING COS APPROVAL: a phone setting the printer up (role
+            # "setup") may type Wi-Fi details, and only while muon_setup
+            # positively says the printer is still being set up (no owner).
+            # Unknown, migrating or complete is refused.
+            if not (role == "setup" and muon_floor.setup_known_incomplete()):
+                raise refusal(403, "owner_only")
         return role
 
     def _open_keyboard(self, k: Any) -> Tuple[
