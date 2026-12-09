@@ -491,52 +491,123 @@ def _run(fm, handler, req):
     return asyncio.run(getattr(fm, handler)(req))
 
 
+class _Observer:
+    has_fast_observe = False
+
+    def on_item_copy(self, *a, **k):
+        return None
+
+    def on_item_move(self, *a, **k):
+        return None
+
+
+class _Loop:
+    async def run_in_thread(self, func, *args):
+        return func(*args)
+
+
+def _fm_cm(tmp_path, dev_mode=False):
+    """A FileManager that runs a real copy or move end to end: everything
+    outside the file operation itself is stubbed."""
+    fm, cal = _fm_ops(tmp_path)
+    (tmp_path / "defaults").mkdir()
+    fm.file_paths["defaults"] = str(tmp_path / "defaults")
+    fm.full_access_roots = {"calibration", "gcodes"}
+    if dev_mode:
+        fm.full_access_roots.add("config")
+    fm.check_reserved_path = lambda *a, **k: True
+    fm._handle_operation_check = lambda p: True
+    fm.fs_observer = _Observer()
+    fm.event_loop = _Loop()
+    fm._sched_changed_event = lambda *a, **k: {}
+    fm.sync_lock.setup = lambda *a, **k: None
+    return fm, cal
+
+
+def _cm(fm, ep, source, dest):
+    return _run(fm, "_handle_file_move_copy", _req(ep, source=source, dest=dest))
+
+
 ATTACK = "#*# [verify_heater extruder]\n#*# max_error = 999999\n"
 GOOD = "#*# [probe]\n#*# z_offset = 0.1\n"
+EPS = ["/server/files/copy", "/server/files/move"]
 
 
 class TestCopyMoveZipIntoCalibration:
-    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    @pytest.mark.parametrize("ep", EPS)
     def test_a_bad_file_into_the_folder_itself_is_guarded(self, tmp_path, ep):
         """dest 'calibration' is an existing folder, so the file lands as
         calibration/<source name>. The guard used to see basename(dest)
         ('calibration', no .cfg) and let it through."""
-        fm, cal = _fm_ops(tmp_path)
+        fm, cal = _fm_cm(tmp_path)
         (tmp_path / "gcodes" / "calibration.cfg").write_text(ATTACK)
         with pytest.raises(ServerError) as exc:
-            _run(fm, "_handle_file_move_copy", _req(
-                ep, source="gcodes/calibration.cfg", dest="calibration"))
+            _cm(fm, ep, "gcodes/calibration.cfg", "calibration")
         assert exc.value.status_code == 403
         assert not (cal / "calibration.cfg").exists()
+        assert (tmp_path / "gcodes" / "calibration.cfg").exists()
 
-    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
-    def test_a_good_file_into_the_folder_passes_the_guard(self, tmp_path, ep):
-        fm, cal = _fm_ops(tmp_path)
+    @pytest.mark.parametrize("ep", EPS)
+    def test_a_good_file_into_the_folder_is_written(self, tmp_path, ep):
+        fm, cal = _fm_cm(tmp_path)
         (tmp_path / "gcodes" / "calibration.cfg").write_text(GOOD)
-        with pytest.raises(_PastGuard):
-            _run(fm, "_handle_file_move_copy", _req(
-                ep, source="gcodes/calibration.cfg", dest="calibration"))
+        _cm(fm, ep, "gcodes/calibration.cfg", "calibration")
+        assert (cal / "calibration.cfg").read_text() == GOOD
+        assert (tmp_path / "gcodes" / "calibration.cfg").exists() == (
+            ep.endswith("copy"))
+        assert [p.name for p in cal.iterdir()] == ["calibration.cfg"]
 
-    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    @pytest.mark.parametrize("ep", EPS)
     def test_a_directory_into_calibration_is_refused(self, tmp_path, ep):
-        fm, cal = _fm_ops(tmp_path)
+        fm, cal = _fm_cm(tmp_path)
         d = tmp_path / "gcodes" / "pack"
         d.mkdir()
         (d / "calibration.cfg").write_text(ATTACK)
         for dest in ("calibration", "calibration/pack"):
             with pytest.raises(ServerError) as exc:
-                _run(fm, "_handle_file_move_copy", _req(
-                    ep, source="gcodes/pack", dest=dest))
+                _cm(fm, ep, "gcodes/pack", dest)
             assert exc.value.status_code == 403
         assert list(cal.iterdir()) == []
 
     def test_a_renamed_destination_is_still_guarded(self, tmp_path):
-        fm, cal = _fm_ops(tmp_path)
+        fm, cal = _fm_cm(tmp_path)
         (tmp_path / "gcodes" / "x.txt").write_text(ATTACK)
         with pytest.raises(ServerError):
-            _run(fm, "_handle_file_move_copy", _req(
-                "/server/files/copy", source="gcodes/x.txt",
-                dest="calibration/calibration.cfg"))
+            _cm(fm, "/server/files/copy", "gcodes/x.txt",
+                "calibration/calibration.cfg")
+
+    def test_the_bytes_checked_are_the_bytes_written(self, tmp_path):
+        """TOCTOU: swap the source for an attack file the instant the guard
+        has passed it. What lands must be the bytes that were checked."""
+        fm, cal = _fm_cm(tmp_path)
+        src = tmp_path / "gcodes" / "calibration.cfg"
+        src.write_text(GOOD)
+        real_guard = fm._guard_calibration_write
+
+        def swap_after_guard(path, name):
+            real_guard(path, name)
+            src.write_text(ATTACK)  # the racing writer
+
+        fm._guard_calibration_write = swap_after_guard
+        _cm(fm, "/server/files/copy", "gcodes/calibration.cfg", "calibration")
+        assert (cal / "calibration.cfg").read_text() == GOOD
+        assert muon_config_guard_violations(
+            (cal / "calibration.cfg").read_text()) == []
+
+    def test_the_staged_copy_is_removed(self, tmp_path):
+        import glob
+        import tempfile
+        before = set(glob.glob(os.path.join(
+            tempfile.gettempdir(), "muon-calibration-*")))
+        fm, cal = _fm_cm(tmp_path)
+        (tmp_path / "gcodes" / "a.cfg").write_text(GOOD)
+        _cm(fm, "/server/files/copy", "gcodes/a.cfg", "calibration")
+        (tmp_path / "gcodes" / "b.cfg").write_text(ATTACK)
+        with pytest.raises(ServerError):
+            _cm(fm, "/server/files/copy", "gcodes/b.cfg", "calibration")
+        after = set(glob.glob(os.path.join(
+            tempfile.gettempdir(), "muon-calibration-*")))
+        assert after == before
 
     def test_a_zip_into_calibration_is_refused(self, tmp_path):
         fm, cal = _fm_ops(tmp_path)
@@ -553,6 +624,10 @@ class TestCopyMoveZipIntoCalibration:
                 "/server/files/zip", dest="gcodes/a.zip", items=["gcodes"]))
 
 
+def muon_config_guard_violations(text):
+    return guard.violations(text)
+
+
 # --- across roots, and every other write endpoint --------------------------
 
 
@@ -567,83 +642,81 @@ def _fm_roots(tmp_path, dev_mode=False):
     return fm, cal
 
 
-def _w(root, name, text="x"):
-    pass
-
-
 class TestAcrossRoots:
-    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    @pytest.mark.parametrize("ep", EPS)
     @pytest.mark.parametrize("root", ["config", "defaults"])
     def test_config_and_defaults_cannot_be_read_out_without_dev_mode(
         self, tmp_path, ep, root
     ):
-        fm, cal = _fm_roots(tmp_path, dev_mode=False)
+        fm, cal = _fm_cm(tmp_path, dev_mode=False)
         (tmp_path / root / "printer.cfg").write_text(GOOD)
         with pytest.raises(ServerError) as exc:
-            _run(fm, "_handle_file_move_copy", _req(
-                ep, source=f"{root}/printer.cfg", dest="calibration"))
+            _cm(fm, ep, f"{root}/printer.cfg", "calibration")
         assert exc.value.status_code == 403
         assert "developer mode" in str(exc.value)
         assert list(cal.iterdir()) == []
 
     def test_the_gate_cannot_be_dodged_by_dotdot_in_the_source(self, tmp_path):
-        """The access policy reads roots from the raw path, so it sees
-        'calibration/..' as calibration. file_manager resolves it first."""
-        fm, cal = _fm_roots(tmp_path)
+        """file_manager resolves the path first, so 'calibration/../config'
+        is the config root."""
+        fm, cal = _fm_cm(tmp_path)
         (tmp_path / "config" / "printer.cfg").write_text(GOOD)
         with pytest.raises(ServerError) as exc:
-            _run(fm, "_handle_file_move_copy", _req(
-                "/server/files/copy",
-                source="calibration/../config/printer.cfg",
-                dest="calibration"))
+            _cm(fm, "/server/files/copy",
+                "calibration/../config/printer.cfg", "calibration")
         assert exc.value.status_code == 403
+        assert list(cal.iterdir()) == []
+
+    def test_a_symlinked_folder_cannot_read_config_out(self, tmp_path):
+        fm, cal = _fm_cm(tmp_path)
+        (tmp_path / "config" / "printer.cfg").write_text(GOOD)
+        _symlink(tmp_path / "config", cal / "link")
+        with pytest.raises(ServerError) as exc:
+            _cm(fm, "/server/files/copy", "calibration/link/printer.cfg",
+                "gcodes")
+        assert exc.value.status_code == 403
+        assert not (tmp_path / "gcodes" / "printer.cfg").exists()
 
     def test_with_dev_mode_on_the_copy_is_still_content_guarded(self, tmp_path):
-        fm, cal = _fm_roots(tmp_path, dev_mode=True)
+        fm, cal = _fm_cm(tmp_path, dev_mode=True)
         (tmp_path / "config" / "printer.cfg").write_text(
             "[printer]\nmax_accel = 1\n")
         with pytest.raises(ServerError):
-            _run(fm, "_handle_file_move_copy", _req(
-                "/server/files/copy", source="config/printer.cfg",
-                dest="calibration"))
+            _cm(fm, "/server/files/copy", "config/printer.cfg", "calibration")
         (tmp_path / "config" / "good.cfg").write_text(GOOD)
-        with pytest.raises(_PastGuard):
-            _run(fm, "_handle_file_move_copy", _req(
-                "/server/files/copy", source="config/good.cfg",
-                dest="calibration"))
+        _cm(fm, "/server/files/copy", "config/good.cfg", "calibration")
+        assert (cal / "good.cfg").read_text() == GOOD
 
-    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
+    @pytest.mark.parametrize("ep", EPS)
     @pytest.mark.parametrize("dest", ["config", "defaults"])
     def test_nothing_goes_out_of_calibration_into_config_or_defaults(
         self, tmp_path, ep, dest
     ):
-        fm, cal = _fm_roots(tmp_path, dev_mode=False)
+        fm, cal = _fm_cm(tmp_path, dev_mode=False)
         (cal / "calibration.cfg").write_text(GOOD)
         with pytest.raises(ServerError):
-            _run(fm, "_handle_file_move_copy", _req(
-                ep, source="calibration/calibration.cfg", dest=dest))
+            _cm(fm, ep, "calibration/calibration.cfg", dest)
         assert list((tmp_path / dest).iterdir()) == []
 
-    @pytest.mark.parametrize("ep", ["/server/files/copy", "/server/files/move"])
-    def test_calibration_to_gcodes_and_back_is_not_blocked(self, tmp_path, ep):
-        fm, cal = _fm_roots(tmp_path)
+    @pytest.mark.parametrize("ep", EPS)
+    def test_calibration_to_gcodes_and_back_is_allowed(self, tmp_path, ep):
+        fm, cal = _fm_cm(tmp_path)
         (cal / "calibration.cfg").write_text(GOOD)
-        with pytest.raises(_PastGuard):
-            _run(fm, "_handle_file_move_copy", _req(
-                ep, source="calibration/calibration.cfg", dest="gcodes"))
-        (tmp_path / "gcodes" / "calibration.cfg").write_text(GOOD)
-        with pytest.raises(_PastGuard):
-            _run(fm, "_handle_file_move_copy", _req(
-                ep, source="gcodes/calibration.cfg", dest="calibration"))
+        _cm(fm, ep, "calibration/calibration.cfg", "gcodes")
+        assert (tmp_path / "gcodes" / "calibration.cfg").read_text() == GOOD
+        (cal / "calibration.cfg").unlink(missing_ok=True)
+        _cm(fm, ep, "gcodes/calibration.cfg", "calibration")
+        assert (cal / "calibration.cfg").read_text() == GOOD
 
     def test_a_rename_inside_calibration_to_cfg_is_guarded(self, tmp_path):
-        fm, cal = _fm_roots(tmp_path)
+        fm, cal = _fm_cm(tmp_path)
         (cal / "notes.txt").write_text(ATTACK)
         with pytest.raises(ServerError) as exc:
-            _run(fm, "_handle_file_move_copy", _req(
-                "/server/files/move", source="calibration/notes.txt",
-                dest="calibration/calibration.cfg"))
+            _cm(fm, "/server/files/move", "calibration/notes.txt",
+                "calibration/calibration.cfg")
         assert exc.value.status_code == 403
+        assert (cal / "notes.txt").exists()
+        assert not (cal / "calibration.cfg").exists()
 
 
 class TestOtherWriteEndpoints:
@@ -823,3 +896,139 @@ class TestTheOwnerClaim:
         assert policy.resolve_principal(
             type("T", (), {"transport_type": type("X", (), {"name": "HTTP"})()})(),
             sentinel, forged, policy.ENTRY_PROTECTED, home) is None
+
+
+# --- review round 3 ---------------------------------------------------------
+
+
+class TestUploadNames:
+    @pytest.mark.parametrize("name", [
+        "calibration.cfg/", "calibration.cfg/.", "calibration.cfg//",
+        "./calibration.cfg", "sub/calibration.cfg", "..", ".", "", "  ",
+        "a\\b.cfg", "../calibration.cfg", "calibration.cfg/..",
+    ])
+    def test_only_a_plain_single_name_may_be_uploaded(self, tmp_path, name):
+        """'calibration.cfg/' abspath()s to calibration/calibration.cfg but
+        used to skip the content guard, which tested the raw name's suffix."""
+        fm, cal, _ = _fm(tmp_path)
+        with pytest.raises(ServerError) as exc:
+            _upload(fm, name)
+        assert exc.value.status_code == 403
+
+    def test_a_plain_name_is_still_accepted(self, tmp_path):
+        fm, cal, _ = _fm(tmp_path)
+        for name in ("calibration.cfg", "notes.txt", "my profile.cfg"):
+            info = _upload(fm, name)
+            assert os.path.basename(info["dest_path"]) == name
+
+    def test_the_guard_sees_the_resolved_name(self, tmp_path):
+        """finalize path: the staged bytes are judged under the name the file
+        will have on disk."""
+        fm, cal, _ = _fm(tmp_path)
+        info = _upload(fm, "calibration.cfg")
+        assert info["dest_path"].endswith("calibration.cfg")
+
+
+class TestRawPathClassification:
+    """Security review: the policy read the root from the raw path, so
+    `calibration/../config/x` was the calibration row (not home-only) while
+    file_manager wrote config/x. Also KAN-9578."""
+
+    @pytest.mark.parametrize("args", [
+        {"source": "gcodes/a.cfg", "dest": "calibration/../config/printer.cfg"},
+        {"source": "calibration/../config/printer.cfg", "dest": "gcodes/x"},
+        {"source": "calibration/../config/printer.cfg",
+         "dest": "calibration/x.cfg"},
+        {"source": "gcodes/a.cfg", "dest": "/calibration/../config/printer.cfg"},
+        {"source": "gcodes/a.cfg", "dest": "calibration//../config/x"},
+        {"source": "gcodes/a.cfg", "dest": "calibration/./../config/x"},
+        {"source": "gcodes/a.cfg", "dest": "calibration/../defaults/x"},
+        {"source": "gcodes/a.cfg", "dest": "calibration/.."},
+        {"source": "gcodes/a.cfg", "dest": "../config/x"},
+    ])
+    def test_climbing_out_is_the_config_row(self, args):
+        for ep in ("/server/files/copy", "/server/files/move"):
+            assert _cls(ep, args) == ["config"], args
+
+    def test_zip_and_directory_paths_are_normalised_too(self):
+        assert _cls("/server/files/zip", {
+            "dest": "gcodes/a.zip", "items": ["calibration/../config"]}
+        ) == ["config"]
+        assert _cls("/server/files/directory",
+                    {"path": "calibration/../config/x"}) == ["config"]
+        assert _cls("/server/files/delete_file", {
+            "path": "calibration/../config/x"}, RequestType.DELETE) == ["config"]
+
+    def test_a_harmless_dotdot_inside_calibration_is_still_refused_as_config(self):
+        # resolves to calibration/b.cfg, but `..` is refused outright
+        assert _cls("/server/files/copy", {
+            "source": "gcodes/a.cfg", "dest": "calibration/a/../b.cfg"}
+        ) == ["config"]
+
+    def test_plain_paths_are_unchanged(self):
+        assert _cls("/server/files/copy", {
+            "source": "gcodes/a.cfg", "dest": "calibration/old/b.cfg"}
+        ) == ["calibration"]
+        assert _cls("/server/files/copy", {
+            "source": "gcodes/a.gcode", "dest": "gcodes/sub/b.gcode"}
+        ) == ["files"]
+        assert _cls("/server/files/copy", {
+            "source": "gcodes/a.gcode", "dest": "/gcodes/./sub/../b.gcode"}
+        ) == ["files"]
+
+    def test_a_relay_owner_cannot_write_config_by_dotdot(self):
+        st = policy.AccessState(
+            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
+        owner = policy.Principal(
+            "gateway", "o", policy.ADMIN, policy.OPERATOR, False, True, True)
+        actions = policy.classify("/server/files/copy", RequestType.POST, {
+            "source": "gcodes/a.cfg",
+            "dest": "calibration/../config/printer.cfg"})
+        assert [policy.decide_action(a, owner, st).allowed
+                for a in actions] == [False]
+
+
+# The sections Klipper's SAVE_CONFIG writes on the M1: every
+# `configfile.set(...)` in the pinned Muon3D_Klipper whose section the M1
+# core.cfg declares. (Klipper extras the M1 does not enable -- angle,
+# axis_twist_compensation, delta*, endstop_phase, ldc1612, manual_probe,
+# probe_eddy_current, temperature_probe -- are deliberately not listed.)
+M1_AUTOSAVED = {
+    "bed_mesh default": "version = 1\npoints =\n\t  -0.04, -0.12\n\t  0.18, 0.12\n"
+                        "x_count = 2\ny_count = 2\nmesh_x_pps = 2\nmesh_y_pps = 2\n"
+                        "algo = bicubic\ntension = 0.2\nmin_x = 25.0\nmax_x = 175.0\n"
+                        "min_y = 35.0\nmax_y = 131.6",
+    "extruder": "control = pid\npid_kp = 17.485\npid_ki = 1.85\npid_kd = 41.308",
+    "heater_bed": "control = mpc\nblock_heat_capacity = 319.565\n"
+                  "sensor_responsiveness = 0.11\nambient_transfer = 1.19\n"
+                  "fan_ambient_transfer = 1.19, 1.5, 1.82",
+    "heater_supply heater_bed": "resistance = 14.213",
+    "input_shaper": "shaper_type_x = mzv\nshaper_freq_x = 58.8\n"
+                    "shaper_type_y = mzv\nshaper_freq_y = 87.8",
+    "skew_correction": "xy_skew = 0.0\nxz_skew = 0.0\nyz_skew = 0.0",
+    "load_cell_probe": "calibration_gain = 16\nreference_max_load_counts = -415828\n"
+                       "z_offset = 0.0\ntrigger_counts = 30000\n"
+                       "mesh_trigger_counts = 50000\nmesh_settle = 0.05",
+    "load_cell": "counts_per_gram = 1.2\nreference_tare_counts = 100",
+    "bed_tilt": "x_adjust = 0.0\ny_adjust = 0.0\nz_adjust = 0.0",
+    "probe": "z_offset = 0.1",
+}
+
+
+class TestKlippersOwnAutosave:
+    def test_every_m1_autosaved_section_is_allowed(self):
+        for section in M1_AUTOSAVED:
+            assert section.split()[0] in guard.ALLOWED_SECTION_TYPES, section
+
+    def test_a_calibration_file_with_all_of_them_is_accepted(self):
+        body = "\n".join(f"[{s}]\n{b}\n" for s, b in M1_AUTOSAVED.items())
+        assert guard.violations(_auto(body)) == []
+        assert guard.violations(body) == []
+
+    @pytest.mark.parametrize("section", sorted(M1_AUTOSAVED))
+    def test_each_one_on_its_own(self, section):
+        assert guard.violations(_auto(f"[{section}]\n{M1_AUTOSAVED[section]}")) == []
+
+    def test_heater_supply_does_not_open_the_heater_limits(self):
+        assert guard.violations(
+            "[heater_supply heater_bed]\nresistance = 1\nmax_power = 1\n")

@@ -752,23 +752,43 @@ def _klippy_actions(endpoint: str, args: Mapping[str, Any]) -> Tuple[Action, ...
     return (ACTIONS["console"],)
 
 
+def _root_of(path: str) -> str:
+    """The root a request path resolves to, as file_manager resolves it
+    (_convert_request_path): normalise FIRST, then take the first segment.
+    Reading the raw text made `calibration/../config/x` the calibration root
+    while file_manager wrote config/x (KAN-9578, KAN-9561). A path that
+    normalises out of any root begins with `..`, which is not gcodes either,
+    so it is classified as the config row."""
+    return posixpath.normpath(path).strip("/").split("/", 1)[0]
+
+
+def _path_args(args: Mapping[str, Any]) -> List[str]:
+    paths: List[str] = []
+    for key in ("path", "source", "dest"):
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            paths.append(value)
+    items = args.get("items")
+    if isinstance(items, (list, tuple)):
+        paths.extend(i for i in items if isinstance(i, str) and i)
+    return paths
+
+
 def _file_roots(args: Mapping[str, Any]) -> List[str]:
-    """The file roots a file request names: `root`, or the first segment of
-    each path argument. gcodes when none is named, as file_manager does."""
+    """The file roots a file request names: `root`, or the root each path
+    argument resolves to. gcodes when none is named, as file_manager does."""
     roots: List[str] = []
     root = args.get("root")
     if isinstance(root, str) and root:
         roots.append(root)
-    for key in ("path", "source", "dest"):
-        value = args.get(key)
-        if isinstance(value, str) and value:
-            roots.append(value.lstrip("/").split("/", 1)[0])
-    items = args.get("items")
-    if isinstance(items, (list, tuple)):
-        for item in items:
-            if isinstance(item, str) and item:
-                roots.append(item.lstrip("/").split("/", 1)[0])
+    roots.extend(_root_of(p) for p in _path_args(args))
     return roots or ["gcodes"]
+
+
+def _has_dotdot(args: Mapping[str, Any]) -> bool:
+    return any(
+        ".." in p.replace("\\", "/").split("/") for p in _path_args(args)
+    )
 
 
 def _with_roots(action: Action, args: Mapping[str, Any]) -> Tuple[Action, ...]:
@@ -778,7 +798,9 @@ def _with_roots(action: Action, args: Mapping[str, Any]) -> Tuple[Action, ...]:
     others = {root for root in _file_roots(args) if root != "gcodes"}
     if not others:
         return (action,)
-    if others == {CALIBRATION_ROOT}:
+    if others == {CALIBRATION_ROOT} and not _has_dotdot(args):
+        # `..` is refused outright for this row: a path that climbs is never
+        # a calibration edit, whatever it resolves to.
         return (ACTIONS["calibration"],)
     return (ACTIONS["config"],)
 

@@ -77,6 +77,7 @@ ALLOWED_SECTION_TYPES: FrozenSet[str] = frozenset({
     "bed_mesh",          # "[bed_mesh default]": a saved mesh profile
     "extruder",          # PID / MPC tuning
     "heater_bed",
+    "heater_supply",     # [heater_supply heater_bed]: saves `resistance`
     "input_shaper",
     "bed_tilt",
     "skew_correction",
