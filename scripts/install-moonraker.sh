@@ -278,6 +278,13 @@ create_virtualenv()
         rm -rf ${PYTHONDIR}
     fi
 
+    # Pillow 13 (KAN-4797) needs Python 3.11+, and pip ignores requires-python
+    # for a requirements file, so check before building the venv.
+    if ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+        report_status "Moonraker requires Python 3.11 or newer; /usr/bin/python3 is $(/usr/bin/python3 -V 2>&1)"
+        exit -1
+    fi
+
     if [ ! -d ${PYTHONDIR} ]; then
         virtualenv -p /usr/bin/python3 ${PYTHONDIR}
         #GET_PIP="${HOME}/get-pip.py"

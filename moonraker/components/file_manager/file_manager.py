@@ -825,6 +825,140 @@ class FileManager:
                 muon_config_guard.rejection_message(filename, found), 403
             )
 
+    def _effective_move_copy_dest(
+        self, ep: str, source_path: str, dest_path: str
+    ) -> str:
+        """Where shutil will really put the source.
+
+        Given an existing directory, shutil.move and shutil.copy2 place the
+        source INSIDE it under its own name; copytree of a directory source
+        needs the destination not to exist and uses it as is.
+        """
+        if os.path.isdir(dest_path) and (
+            ep == "/server/files/move" or not os.path.isdir(source_path)
+        ):
+            return os.path.join(dest_path, os.path.basename(source_path))
+        return dest_path
+
+    def _lands_in_guarded_root(self, final_dest: str) -> Optional[str]:
+        """The real path `final_dest` resolves to, if that is inside the
+        calibration root; otherwise None.
+
+        Resolved with realpath, so a symlinked destination file or directory
+        in ANY root (gcodes included) is judged by where it really lands, and
+        the guard sees the real file name rather than the requested one.
+        """
+        guarded = self.file_paths.get(muon_config_guard.GUARDED_ROOT)
+        if not guarded:
+            return None
+        guarded_real = os.path.realpath(guarded)
+        real = os.path.realpath(final_dest)
+        if real == guarded_real or real.startswith(guarded_real + os.sep):
+            return real
+        return None
+
+    def _guard_calibration_destination(
+        self, source_path: str, final_dest: str
+    ) -> None:
+        # --- MUON, KAN-9241 --------------------------------------------------
+        # Every write that can put a file into the calibration layer goes
+        # through here with the path it will REALLY be written to. Keying the
+        # guard on the requested name was bypassable two ways: `dest=calibration`
+        # is a directory whose basename is not a .cfg, so a copy or move of
+        # gcodes/calibration.cfg overwrote calibration/calibration.cfg
+        # unchecked; and a symlink in another root can point into this one.
+        # For a directory source every file inside is checked, following links
+        # because copytree does.
+        real = self._lands_in_guarded_root(final_dest)
+        if real is None:
+            return
+        if os.path.isdir(source_path):
+            for dirpath, _dirs, files in os.walk(source_path, followlinks=True):
+                for name in files:
+                    self._guard_calibration_write(
+                        os.path.join(dirpath, name), name
+                    )
+        elif os.path.isfile(source_path):
+            self._guard_calibration_write(source_path, os.path.basename(real))
+
+    def _guard_calibration_move_copy(
+        self, ep: str, source_path: str, dest_path: str
+    ) -> None:
+        self._guard_calibration_destination(
+            source_path, self._effective_move_copy_dest(ep, source_path, dest_path)
+        )
+
+    def _staged_calibration_op(
+        self, ep: str, source_path: str, dest_path: str
+    ) -> str:
+        """Copy or move into the calibration root so the bytes checked are the
+        bytes that land (KAN-9241).
+
+        Reading the source for the allowlist and later letting shutil read it
+        again leaves a window in which another queued request (a move in
+        gcodes, which is itself unguarded) swaps the content. So: copy the
+        source once into a private staging directory on the destination's
+        filesystem, run the allowlist on that copy, and publish it with an
+        atomic rename. A move then removes the source. Runs in a thread, with
+        the file-manager lock held by the caller.
+        """
+        effective = self._effective_move_copy_dest(ep, source_path, dest_path)
+        real = os.path.realpath(effective)
+        name = os.path.basename(real)
+        src_is_dir = os.path.isdir(source_path)
+        is_move = ep == "/server/files/move"
+        into_dir = real != os.path.realpath(dest_path)
+        source_real = os.path.realpath(source_path)
+        if is_move and not into_dir and source_real == real:
+            # Moving a file onto itself (or an alias of itself): os.rename
+            # made that a no-op. Copying, replacing and then deleting the
+            # source would delete the only copy.
+            return effective
+        if src_is_dir and (
+            real == source_real or real.startswith(source_real + os.sep)
+        ):
+            # What shutil.move refused, and staging would recurse into itself.
+            raise self.server.error(
+                f"Cannot {'move' if is_move else 'copy'} '{source_path}' "
+                f"into itself or its own subdirectory '{effective}'"
+            )
+        if os.path.lexists(real) and (src_is_dir or (is_move and into_dir)):
+            # shutil.copytree and shutil.move into a directory both refuse to
+            # overwrite; keep that.
+            raise self.server.error(f"Destination path '{effective}' already exists")
+        if os.path.isdir(real):
+            raise self.server.error(f"Destination path '{effective}' is a directory")
+        # Stage in the nearest existing ancestor (inside the root, which
+        # exists), so a refused copy creates no directories and a directory
+        # copy to a path with missing parents still works as copytree did.
+        ancestor = os.path.dirname(real)
+        while not os.path.isdir(ancestor):
+            ancestor = os.path.dirname(ancestor)
+        stage = tempfile.mkdtemp(prefix=".muon-stage-", dir=ancestor)
+        try:
+            staged = os.path.join(stage, name)
+            if src_is_dir:
+                shutil.copytree(source_path, staged)
+                for dirpath, _dirs, files in os.walk(staged):
+                    for fname in files:
+                        self._guard_calibration_write(
+                            os.path.join(dirpath, fname), fname
+                        )
+            else:
+                shutil.copy2(source_path, staged)
+                self._guard_calibration_write(staged, name)
+            if src_is_dir:
+                os.makedirs(os.path.dirname(real), exist_ok=True)
+            os.replace(staged, real)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        if ep == "/server/files/move":
+            if src_is_dir:
+                shutil.rmtree(source_path)
+            else:
+                os.remove(source_path)
+        return effective
+
     async def _handle_file_move_copy(self,
                                      web_request: WebRequest
                                      ) -> Dict[str, Any]:
@@ -836,10 +970,14 @@ class FileManager:
         if dest_root not in self.full_access_roots:
             raise self.server.error(
                 f"Destination path is read-only: {dest_root}")
-        if dest_root == muon_config_guard.GUARDED_ROOT and os.path.isfile(source_path):
-            # MUON, CFG-2: otherwise the allowlist on upload is bypassed by
-            # uploading to gcodes and moving the file into place.
-            self._guard_calibration_write(source_path, os.path.basename(dest_path))
+        # MUON, CFG-2: otherwise the allowlist on upload is bypassed by
+        # uploading to gcodes and moving the file into place. KAN-9241: judged
+        # on where the file really lands, whatever root the request names.
+        # This early look only refuses an obvious violation before the request
+        # queues on the lock. It is NOT the authority: the source can change
+        # while we wait, so the bytes that land are staged, checked and
+        # published inside the lock by _staged_calibration_op below.
+        self._guard_calibration_move_copy(ep, source_path, dest_path)
         self.check_reserved_path(source_path, False)
         self.check_reserved_path(dest_path, True)
         async with self.sync_lock:
@@ -875,17 +1013,21 @@ class FileManager:
                 raise self.server.error(f"Invalid endpoint {ep}")
             # shutil places a file inside an existing destination directory.
             # Authorize and tag that complete destination before it is visible.
-            effective_dest = dest_path
-            if os.path.isdir(dest_path) and (
-                ep == "/server/files/move" or not os.path.isdir(source_path)
-            ):
-                effective_dest = os.path.join(dest_path, os.path.basename(source_path))
+            effective_dest = self._effective_move_copy_dest(
+                ep, source_path, dest_path
+            )
             source_rel = self.get_relative_path(source_root, source_path)
             dest_rel = self.get_relative_path(dest_root, effective_dest)
             await muon_access_policy.prepare_file_operation(web_request, {
                 "source": f"{source_root}/{source_rel}",
                 "dest": f"{dest_root}/{dest_rel}",
             })
+            if self._lands_in_guarded_root(effective_dest) is not None:
+                # MUON, KAN-9241: check-then-use on the SAME bytes. Decided
+                # here, under the lock, after the in-use checks above.
+                def staged_op(src: str, dst: str, _ep: str = ep) -> str:
+                    return self._staged_calibration_op(_ep, src, dst)
+                op_func = staged_op
             self.sync_lock.setup(action, dest_path, move_copy=True)
             try:
                 full_dest = await self.event_loop.run_in_thread(
@@ -922,6 +1064,15 @@ class FileManager:
                 )
             dest_path = pathlib.Path(dest_str_path)
             self.check_reserved_path(dest_path, True)
+            real_dest = self._lands_in_guarded_root(str(dest_path))
+            if real_dest is not None and real_dest.lower().endswith(".cfg"):
+                # MUON, KAN-9241: an archive is not a calibration result, and
+                # one landing on a *.cfg here would be read by Klipper unchecked.
+                raise self.server.error(
+                    f"'{dest_path.name}' resolves to a configuration file in "
+                    "the calibration layer; an archive cannot be written "
+                    "there.", 403
+                )
             if dest_path.is_dir():
                 raise self.server.error(
                     f"Cannot create archive at '{dest_path}'.  Path exists "
@@ -1096,6 +1247,12 @@ class FileManager:
                 root = upload_info['root']
                 if root not in self.full_access_roots:
                     raise self.server.error(f"Invalid root request: {root}")
+                # MUON, KAN-9241: judged on the real destination, so an upload
+                # with root=gcodes and a path through a link into calibration
+                # meets the same allowlist as root=calibration.
+                self._guard_calibration_destination(
+                    upload_info['tmp_file_path'], upload_info['dest_path']
+                )
                 if root == "gcodes" and upload_info['ext'] in VALID_GCODE_EXTS:
                     result = await self._finish_gcode_upload(upload_info)
                 else:
