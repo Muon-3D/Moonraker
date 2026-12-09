@@ -33,7 +33,7 @@ SECRETS = {
 class TestTheHelper:
     def test_the_fields(self):
         assert redact.SENSITIVE_FIELDS == {
-            "signer_name", "password", "key", "psk", "reentry_token"}
+            "signer_name", "password", "key", "psk", "reentry_token", "text"}
 
     def test_every_field_at_any_depth_and_case(self):
         value = {

@@ -283,6 +283,7 @@ class MuonSetup:
         # KAN-436: muon_floor holds a phone on Bluetooth to the setup routes
         # until setup is complete, and asks this component when it is.
         muon_floor.set_setup_complete_source(self.complete_for_floor)
+        muon_floor.set_setup_incomplete_source(self.incomplete_for_guard)
 
         #: Hooks for the step packages. `hide_when_current[step](doc)` decides
         #: whether a step is hidden at the moment it becomes current (01 §2);
@@ -540,6 +541,8 @@ class MuonSetup:
         self._closed = True
         if muon_floor._setup_complete_source == self.complete_for_floor:
             muon_floor.set_setup_complete_source(None)
+        if muon_floor._setup_incomplete_source == self.incomplete_for_guard:
+            muon_floor.set_setup_incomplete_source(None)
         if self._lapse_timer is not None:
             self._lapse_timer.cancel()
         if self._nearby_timer is not None:
@@ -709,6 +712,16 @@ class MuonSetup:
         known yet" is NOT complete: there the narrower side is the other one,
         a Bluetooth phone held to the setup routes."""
         return self.doc is not None and self.doc["state"] == "complete"
+
+    def incomplete_for_guard(self) -> bool:
+        """KAN-9320: True only when the state is known and first-run setup is
+        still under way ("new" or "in_progress"): the printer has no owner
+        yet. Not known yet, a newer build's state, a pending migration and
+        "complete" are all False."""
+        return (
+            self.doc is not None and self.read_only_version is None
+            and self.doc["state"] in ("new", "in_progress")
+        )
 
     def classify(self, webreq: WebRequest) -> str:
         """The caller's kind (02 §3). A `bluetooth` caller's code also

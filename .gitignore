@@ -12,3 +12,6 @@ start_moonraker
 build
 dist
 share
+
+# KAN-9320: stray test certs
+*.pem

@@ -10,6 +10,7 @@ import asyncio
 import ipaddress
 import itertools
 import json
+import logging
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import pytest
@@ -32,6 +33,27 @@ STATE = {
     "seq": 5, "screen": "home", "params": {}, "modal": None, "busy": False,
     "updated_at": 1700000000.5, "owner_only_routes": OWNER_ONLY,
 }
+K = "AbCdEfGhIjKlMnOpQrStUv"
+# The printer-name field: open to an Operator.
+KEYBOARD_RATE_PLUS = muon_panel_nav.KEYBOARD_RATE + 3
+KEYBOARD = {"k": K, "kind": "text", "field": "text", "label": "Name",
+            "title": "Printer name", "min_len": 1, "max_len": 63, "length": 0}
+# KAN-9320: the fields only the Owner may type into.
+WIFI_PASSWORD = {**KEYBOARD, "kind": "password", "field": "secret",
+                 "label": "Password", "title": "Wi-Fi", "min_len": 8}
+WIFI_SSID = {**KEYBOARD, "field": "network", "label": "Network name",
+             "title": "Wi-Fi"}
+ROLE_HEADER = "X-Muon-Caller-Role"
+
+
+def with_role(who: Who, *roles: str) -> Who:
+    """`who` plus muon-link's header, once per role given."""
+    from tornado.httputil import HTTPHeaders
+    headers = HTTPHeaders()
+    for role in roles:
+        headers.add(ROLE_HEADER, role)
+    return who[0], who[1], who[2], headers  # type: ignore[return-value]
+SECRET = "hunter2-Sup3r$ecret-wifi"
 
 
 def gateway(level: str, role: str) -> Who:
@@ -62,6 +84,9 @@ def _reset():
         policy.set_files(guard)
         policy.set_state(None)
         muon_floor.set_protection_level(muon_floor.LEVEL_OPEN)
+        muon_floor.set_setup_complete_source(None)
+        muon_floor.set_setup_incomplete_source(None)
+        muon_floor.set_setup_complete_source(None)
 
 
 # ---------------------------------------------------------------------------
@@ -215,8 +240,9 @@ class Rig:
                    who: Who = LOCAL_HTTP) -> Any:
         verb = RequestType.GET if name == "state" else RequestType.POST
         api = self.server.endpoints[f"{muon_panel_nav.PREFIX}/{name}"]
-        transport, ip, user = who
-        return await api.request(dict(args or {}), verb, transport, ip, user)
+        transport, ip, user, *rest = who
+        return await api.request(
+            dict(args or {}), verb, transport, ip, user, *rest)
 
     async def publish(self, conn: Conn, **changes: Any) -> Any:
         return await self.call(
@@ -417,6 +443,7 @@ class TestThePublishedState:
             "connected": True, "seq": 5, "screen": "home", "params": {},
             "modal": {"kind": "confirm"}, "busy": False,
             "updated_at": 1700000000.5, "owner_only_routes": OWNER_ONLY,
+            "keyboard": None,
         }
 
 
@@ -1072,7 +1099,8 @@ def test_the_endpoints_are_registered_for_http_and_json_rpc():
     rig = Rig()
     paths = set(rig.server.endpoints)
     assert paths == {f"/server/muon/panel/{n}" for n in (
-        "publish", "state", "navigate", "navigate_result")}
+        "publish", "state", "navigate", "navigate_result", "keyboard_text",
+        "keyboard_submit", "keyboard_result")}
     for path, api in rig.server.endpoints.items():
         assert TransportType.HTTP in api.transports
         assert TransportType.WEBSOCKET in api.transports
@@ -1562,3 +1590,730 @@ class TestServerOwnerOnly:
         async def scenario(rig: Rig) -> Any:
             return await self.go(rig, "files", MEMBER, owner_only_routes=[])
         assert run(scenario) == {"seq": 5}
+
+
+# ---------------------------------------------------------------------------
+# KAN-9320: keyboard_text and keyboard_submit (type on your phone)
+# ---------------------------------------------------------------------------
+
+
+def complete(done: bool = True, known: bool = True) -> None:
+    """Set-up is complete (done) or under way; `known=False` is muon_setup
+    not saying (not loaded, erroring): neither floor source answers."""
+    muon_floor.set_setup_complete_source(lambda: done)
+    muon_floor.set_setup_incomplete_source(
+        (lambda: not done) if known else None)
+
+
+class KB:
+    """Helpers: a panel with a keyboard open, replying through
+    keyboard_result."""
+
+    @staticmethod
+    async def opened(rig: Rig, keyboard: Any = KEYBOARD, **extra: Any) -> Conn:
+        panel = rig.panel()
+        await rig.publish(panel, keyboard=keyboard, **extra)
+        return panel
+
+    @staticmethod
+    def reply(rig: Rig, panel: Conn, **fields: Any) -> None:
+        def on_call(c: Conn, params: Dict[str, Any]) -> None:
+            async def send() -> None:
+                await rig.call("keyboard_result", {
+                    "req_id": params["req_id"], "ok": True, **fields},
+                    c.who())
+            asyncio.get_running_loop().create_task(send())
+        panel.on_call = on_call
+
+
+class TestKeyboardVerbs:
+    def test_text_round_trip(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel, length=5)
+            answer = await rig.call(
+                "keyboard_text", {"k": K, "text": "hello"}, MEMBER)
+            assert not rig.nav._kb_pending and not rig.nav._callers
+            return answer, panel.calls
+        answer, calls = run(scenario)
+        assert answer == {"ok": True, "length": 5}
+        (method, params), = calls
+        assert method == "muon_panel_keyboard"
+        assert set(params) == {"req_id", "k", "op", "text", "role"}
+        assert params["role"] == "none"
+        assert params["op"] == "text" and params["text"] == "hello"
+        assert params["k"] == K and params["req_id"]
+
+    def test_submit_round_trip(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel)
+            answer = await rig.call("keyboard_submit", {"k": K}, MEMBER)
+            return answer, panel.calls
+        answer, calls = run(scenario)
+        assert answer["ok"] is True
+        (_, params), = calls
+        assert set(params) == {"req_id", "k", "op", "role"}
+        assert params["op"] == "submit"
+
+    def test_the_panel_may_refuse(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel, ok=False, error="too_short")
+            err = await rig.refused(rig.call("keyboard_submit", {"k": K}, OWNER))
+            KB.reply(rig, panel, ok=False, error="invalid_text")
+            err2 = await rig.refused(rig.call(
+                "keyboard_text", {"k": K, "text": "x"}, OWNER))
+            KB.reply(rig, panel, ok=False, error="Not A Slug!")
+            err3 = await rig.refused(rig.call("keyboard_submit", {"k": K}, OWNER))
+            return err, err2, err3
+        err, err2, err3 = run(scenario)
+        assert (err.status_code, reason(err)) == (409, "too_short")
+        assert (err2.status_code, reason(err2)) == (400, "invalid_text")
+        assert (err3.status_code, reason(err3)) == (409, "refused")
+
+    def test_the_local_caller_may_type(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel)
+            return await rig.call("keyboard_submit", {"k": K}, LOCAL_HTTP)
+        assert run(scenario)["ok"] is True
+
+    # -- who ------------------------------------------------------------
+
+    def test_a_viewer_is_forbidden(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            err = await rig.refused(rig.call(
+                "keyboard_text", {"k": K, "text": "x"}, VIEWER))
+            return err, panel.calls
+        err, calls = run(scenario)
+        assert err.status_code == 403 and not calls
+
+    def test_an_unadmitted_caller_is_forbidden_on_a_protected_printer(self):
+        complete()
+        policy.set_state(policy.AccessState(
+            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT))
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            err = await rig.refused(rig.call(
+                "keyboard_submit", {"k": K}, (HTTP, LAN, None)))
+            return err, panel.calls
+        err, calls = run(scenario)
+        assert err.status_code == 403 and not calls
+
+    def test_the_handler_checks_the_caller_itself(self):
+        # past the level table (called directly), a Viewer is `forbidden`
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            await KB.opened(rig)
+            from moonraker.common import WebRequest
+            conn = rig.panel(ip="192.168.1.20", name="web")
+            request = WebRequest(
+                "/server/muon/panel/keyboard_submit", {"k": K},
+                RequestType.POST, conn)
+            request.get_current_user = lambda: None  # type: ignore
+            rig.nav._caller = lambda r: None  # type: ignore
+            return await rig.refused(rig.nav._keyboard_submit(request))
+        err = run(scenario)
+        assert err.status_code == 403 and reason(err) == "forbidden"
+
+    def test_anyone_may_type_while_setup_is_incomplete(self):
+        complete(False)
+        policy.set_state(policy.AccessState(
+            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT))
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel, length=2)
+            a = await rig.call(
+                "keyboard_text", {"k": K, "text": "ab"}, (HTTP, LAN, None))
+            b = await rig.call("keyboard_submit", {"k": K}, VIEWER)
+            return a, b
+        a, b = run(scenario)
+        assert a["ok"] and b["ok"]
+
+    def test_unknown_setup_state_does_not_open_the_keyboard(self):
+        from moonraker.common import WebRequest
+        # muon_setup not loaded or erroring: neither the level table (the
+        # access policy bypass) nor the handler's own check lets anyone type.
+        for source in (None, lambda: None,
+                       lambda: (_ for _ in ()).throw(RuntimeError("x"))):
+            complete(False, known=False)
+            muon_floor.set_setup_incomplete_source(source)
+            APIDefinition._cache.clear()
+            policy.set_state(policy.AccessState(
+                entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT))
+
+            async def scenario(rig: Rig) -> Any:
+                await KB.opened(rig)
+                a = await rig.refused(rig.call(      # the level table
+                    "keyboard_text", {"k": K, "text": "ab"},
+                    (HTTP, LAN, None)))
+                b = await rig.refused(rig.call(
+                    "keyboard_submit", {"k": K}, (HTTP, LAN, None)))
+                muon_floor_check = rig.nav._may_type    # the handler's own
+                with pytest.raises(ServerError):
+                    muon_floor_check(WebRequest(
+                        "/server/muon/panel/keyboard_text", {"k": K},
+                        RequestType.POST, HTTP, LAN, None))
+                return a, b
+            a, b = run(scenario)
+            assert a.status_code == 403 and b.status_code == 403
+
+    def test_the_access_policy_bypass_needs_a_known_unfinished_setup(self):
+        for known_incomplete, expect_open in ((True, True), (False, False)):
+            complete(not known_incomplete)
+            APIDefinition._cache.clear()
+            policy.set_state(policy.AccessState(
+                entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT))
+
+            async def scenario(rig: Rig) -> Any:
+                panel = await KB.opened(rig)
+                KB.reply(rig, panel, length=2)
+                try:
+                    return await rig.call(
+                        "keyboard_text", {"k": K, "text": "ab"},
+                        (HTTP, LAN, None))
+                except ServerError as err:
+                    return err
+            result = run(scenario)
+            assert (not isinstance(result, ServerError)) == expect_open
+
+    def test_setup_incomplete_does_not_open_the_other_panel_verbs(self):
+        complete(False)
+
+        async def scenario(rig: Rig) -> Any:
+            await KB.opened(rig)
+            return await rig.refused(rig.call(
+                "keyboard_result", {"req_id": "x", "ok": True},
+                (HTTP, LAN, None)))
+        assert run(scenario).status_code == 403
+
+    def test_keyboard_result_is_the_panels_alone(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            await KB.opened(rig)
+            return await rig.refused(rig.call(
+                "keyboard_result", {"req_id": "x", "ok": True}, OWNER))
+        err = run(scenario)
+        assert err.status_code == 403
+        assert "access-denied:panel_only" in str(err)
+
+    def test_classification(self):
+        for name in ("keyboard_text", "keyboard_submit"):
+            assert actions(f"/server/muon/panel/{name}", POST) == [
+                "ui_settings"]
+        assert actions("/server/muon/panel/keyboard_result", POST) == [
+            "panel_only"]
+
+    # -- the keyboard must be open ---------------------------------------
+
+    def test_keyboard_closed(self):
+        complete()
+        cases = {
+            "null": None,
+            "wrong_k": {**KEYBOARD, "k": "ZyXwVuTsRqPoNmLkJiHgFe"},
+        }
+
+        async def scenario(rig: Rig) -> Any:
+            out = {}
+            for name, keyboard in cases.items():
+                rig.nav._panel = None
+                panel = await KB.opened(rig, keyboard)
+                err = await rig.refused(rig.call(
+                    "keyboard_text", {"k": K, "text": "x"}, MEMBER))
+                err2 = await rig.refused(rig.call(
+                    "keyboard_submit", {"k": K}, MEMBER))
+                assert not panel.calls
+                out[name] = (err.status_code, reason(err), reason(err2))
+            return out
+        out = run(scenario)
+        for value in out.values():
+            assert value == (409, "keyboard_closed", "keyboard_closed")
+
+    def test_keyboard_closed_before_the_panel_has_published(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = rig.panel()
+            err = await rig.refused(rig.call(
+                "keyboard_text", {"k": K, "text": "x"}, MEMBER))
+            return err, panel.calls
+        err, calls = run(scenario)
+        assert (err.status_code, reason(err)) == (409, "keyboard_closed")
+        assert not calls
+
+    def test_a_publish_without_keyboard_closes_it(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            await rig.publish(panel)       # keyboard absent
+            return await rig.refused(rig.call("keyboard_submit", {"k": K},
+                                              MEMBER))
+        assert reason(run(scenario)) == "keyboard_closed"
+
+    def test_no_panel_is_offline(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            return await rig.refused(rig.call("keyboard_submit", {"k": K},
+                                              MEMBER))
+        err = run(scenario)
+        assert (err.status_code, reason(err)) == (503, "panel_offline")
+
+    # -- the timeout and the bookkeeping --------------------------------
+
+    def test_timeout_cleans_up(self, monkeypatch):
+        complete()
+        monkeypatch.setattr(muon_panel_nav, "NAV_TIMEOUT", 0.05)
+
+        async def scenario(rig: Rig) -> Any:
+            await KB.opened(rig)           # never answers
+            err = await rig.refused(rig.call(
+                "keyboard_text", {"k": K, "text": "x"}, MEMBER))
+            return err, dict(rig.nav._kb_pending), dict(rig.nav._callers)
+        err, pending, callers = run(scenario)
+        assert (err.status_code, reason(err)) == (504, "panel_timeout")
+        assert not pending and not callers
+
+    def test_disconnect_fails_the_waiting_call(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            task = asyncio.ensure_future(rig.call(
+                "keyboard_text", {"k": K, "text": "x"}, MEMBER))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            rig.disconnect(panel)
+            err = await rig.refused(task)
+            return err, dict(rig.nav._kb_pending)
+        err, pending = run(scenario)
+        assert (err.status_code, reason(err)) == (503, "panel_offline")
+        assert not pending
+
+    def test_a_reply_from_another_connection_or_a_navigation_id_is_dropped(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            task = asyncio.ensure_future(rig.call(
+                "keyboard_text", {"k": K, "text": "x"}, MEMBER))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            req_id = panel.calls[0][1]["req_id"]
+            # a navigate_result for a keyboard req_id answers nothing
+            stray = await rig.result(panel, req_id)
+            assert stray == {"accepted": False}
+            assert not task.done()
+            ok = await rig.call(
+                "keyboard_result", {"req_id": req_id, "ok": True, "length": 1},
+                panel.who())
+            return ok, await task
+        ok, answer = run(scenario)
+        assert ok == {"accepted": True} and answer["ok"] is True
+
+    def test_a_late_result_is_dropped(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            return await rig.call(
+                "keyboard_result", {"req_id": "nope", "ok": True}, panel.who())
+        assert run(scenario) == {"accepted": False}
+
+    def test_keyboard_calls_have_their_own_rate(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel)
+            for _ in range(5):             # more than navigate's 2 a second
+                await rig.call("keyboard_text", {"k": K, "text": "x"}, MEMBER)
+            return True
+        assert run(scenario)
+
+    # -- parameters --------------------------------------------------------
+
+    @pytest.mark.parametrize("args", [
+        {}, {"text": "x"}, {"k": 5, "text": "x"}, {"k": "short", "text": "x"},
+        {"k": K}, {"k": K, "text": 5}, {"k": K, "text": None},
+        {"k": K, "text": ["x"]}, {"k": "a b" * 8, "text": "x"},
+    ])
+    def test_bad_text_params(self, args):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            err = await rig.refused(rig.call("keyboard_text", args, MEMBER))
+            return err, panel.calls
+        err, calls = run(scenario)
+        assert (err.status_code, reason(err)) == (400, "bad_params")
+        assert not calls
+
+    @pytest.mark.parametrize("args", [{}, {"k": 1}, {"k": "x"}])
+    def test_bad_submit_params(self, args):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            await KB.opened(rig)
+            return await rig.refused(rig.call("keyboard_submit", args, MEMBER))
+        assert reason(run(scenario)) == "bad_params"
+
+    def test_too_long_and_control_characters(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            out = []
+            for text in ("x" * 64, "x" * 5000, "a\nb", "a\x00b", "a\ud800b"):
+                err = await rig.refused(rig.call(
+                    "keyboard_text", {"k": K, "text": text}, MEMBER))
+                out.append((err.status_code, reason(err)))
+            return out, panel.calls
+        out, calls = run(scenario)
+        assert out == [(400, "too_long"), (400, "too_long"),
+                       (400, "invalid_text"), (400, "invalid_text"),
+                       (400, "invalid_text")]
+        assert not calls
+
+    def test_unicode_text_and_the_empty_string_pass(self):
+        complete()
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel)
+            await rig.call("keyboard_text", {"k": K, "text": ""}, MEMBER)
+            await rig.call("keyboard_text", {"k": K, "text": "caf\u00e9 \u2603"},
+                           MEMBER)
+            return [p["text"] for _, p in panel.calls]
+        assert run(scenario) == ["", "caf\u00e9 \u2603"]
+
+    # -- the published keyboard -------------------------------------------
+
+    def test_the_state_carries_the_keyboard_and_nothing_more(self):
+        async def scenario(rig: Rig) -> Any:
+            await KB.opened(rig, {**KEYBOARD, "value": SECRET, "extra": 1})
+            return await rig.call("state", who=MEMBER)
+        got = run(scenario)
+        assert got["keyboard"] == KEYBOARD
+        assert SECRET not in json.dumps(got)
+
+    @pytest.mark.parametrize("keyboard", [
+        "x", [], {"k": K}, {**KEYBOARD, "kind": "pin"},
+        {**KEYBOARD, "k": "short"}, {**KEYBOARD, "length": -1},
+        {**KEYBOARD, "max_len": True}, {**KEYBOARD, "label": 3},
+    ])
+    def test_a_bad_keyboard_is_a_bad_state(self, keyboard):
+        async def scenario(rig: Rig) -> Any:
+            panel = rig.panel()
+            return await rig.refused(rig.publish(panel, keyboard=keyboard))
+        err = run(scenario)
+        assert (err.status_code, reason(err)) == (400, "bad_state")
+
+    def test_a_state_without_keyboard_reads_null(self):
+        async def scenario(rig: Rig) -> Any:
+            await rig.publish(rig.panel())
+            return await rig.call("state", who=MEMBER)
+        assert run(scenario)["keyboard"] is None
+
+    def test_the_method_name_is_reserved(self):
+        base = TestThePanelNameAndMethodAreReserved
+        mgr, _ = base.manager()
+        with pytest.raises(ServerError) as err:
+            base.register(mgr, Conn(), "muon_panel_keyboard")
+        assert err.value.status_code == 403
+
+    # -- the text is never logged ----------------------------------------
+
+    def test_the_text_never_reaches_a_log(self, caplog, monkeypatch):
+        complete()
+        monkeypatch.setattr(muon_panel_nav, "NAV_TIMEOUT", 0.05)
+        caplog.set_level(logging.DEBUG)
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel, length=len(SECRET))
+            await rig.call("keyboard_text", {"k": K, "text": SECRET}, MEMBER)
+            # every refusal and a timeout, with the text in the request
+            for bad in ("x" * 5000 + SECRET, SECRET + "\n"):
+                await rig.refused(rig.call(
+                    "keyboard_text", {"k": K, "text": bad}, MEMBER))
+            await rig.refused(rig.call(
+                "keyboard_text", {"k": "bad", "text": SECRET}, MEMBER))
+            await rig.refused(rig.call(
+                "keyboard_text", {"k": K, "text": SECRET}, VIEWER))
+            panel.on_call = None
+            err = await rig.refused(rig.call(
+                "keyboard_text", {"k": K, "text": SECRET}, MEMBER))
+            assert SECRET not in str(err)
+            rig.nav._panel = None
+            await rig.publish(rig.panel(), keyboard=None)
+            err = await rig.refused(rig.call(
+                "keyboard_text", {"k": K, "text": SECRET}, MEMBER))
+            assert SECRET not in str(err) and SECRET not in repr(err.body)
+        run(scenario)
+        assert SECRET not in caplog.text
+
+    def test_a_verbose_json_rpc_log_redacts_the_text(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        rpc = JsonRPC.__new__(JsonRPC)
+        rpc.verbose = True
+        rpc.sanitize_response = False
+        rpc._log_request({
+            "jsonrpc": "2.0", "id": 1,
+            "method": "server.muon.panel.keyboard_text",
+            "params": {"k": K, "text": SECRET}}, TransportType.WEBSOCKET)
+        assert "Received::" in caplog.text
+        assert SECRET not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# KAN-9320: Wi-Fi and secret fields are Owner-only, enforced here
+# ---------------------------------------------------------------------------
+
+
+class TestKeyboardOwnerOnly:
+    @staticmethod
+    def attempt(keyboard: Any, verb: str, who: Who, **extra: Any) -> Any:
+        source = muon_floor._setup_incomplete_source
+        complete()
+        muon_floor.set_setup_incomplete_source(source)  # a test may set it
+        # one Rig per attempt: the endpoint cache binds a nav to its callbacks
+        APIDefinition._cache.clear()
+        args = {"k": K, **({"text": "abcdefgh"} if verb == "keyboard_text"
+                           else {})}
+        args.update(extra)
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig, keyboard)
+            KB.reply(rig, panel, length=8)
+            try:
+                return await rig.call(verb, args, who), panel.calls
+            except ServerError as err:
+                return err, panel.calls
+        return run(scenario)
+
+    @pytest.mark.parametrize("keyboard", [WIFI_SSID, WIFI_PASSWORD])
+    @pytest.mark.parametrize("verb", ["keyboard_text", "keyboard_submit"])
+    def test_a_remote_operator_is_refused(self, keyboard, verb):
+        for who in (MEMBER, with_role(MEMBER, "operator"),
+                    with_role(OWNER, "viewer")):
+            err, calls = self.attempt(keyboard, verb, who)
+            assert isinstance(err, ServerError)
+            assert (err.status_code, reason(err)) == (403, "owner_only")
+            assert calls == []     # never reached the panel
+
+    @pytest.mark.parametrize("keyboard", [WIFI_SSID, WIFI_PASSWORD])
+    @pytest.mark.parametrize("verb", ["keyboard_text", "keyboard_submit"])
+    def test_the_owner_works_and_the_panel_is_told(self, keyboard, verb):
+        answer, calls = self.attempt(
+            keyboard, verb, with_role(OWNER, "owner"))
+        assert answer["ok"] is True
+        (_, params), = calls
+        assert params["role"] == "owner"
+
+    @pytest.mark.parametrize("verb", ["keyboard_text", "keyboard_submit"])
+    def test_the_printer_name_stays_open_to_an_operator(self, verb):
+        answer, calls = self.attempt(
+            KEYBOARD, verb, with_role(MEMBER, "operator"))
+        assert answer["ok"] is True
+        assert calls[0][1]["role"] == "operator"
+
+    def test_the_local_panel_types_into_anything(self):
+        answer, calls = self.attempt(WIFI_PASSWORD, "keyboard_text",
+                                     LOCAL_HTTP)
+        assert answer["ok"] is True and calls[0][1]["role"] == "owner"
+
+    def test_a_body_supplied_role_is_ignored(self):
+        err, calls = self.attempt(WIFI_PASSWORD, "keyboard_text", MEMBER,
+                                  role="owner")
+        assert reason(err) == "owner_only" and calls == []
+        answer, calls = self.attempt(KEYBOARD, "keyboard_text", MEMBER,
+                                     role="owner")
+        assert answer["ok"] is True and calls[0][1]["role"] == "none"
+
+    def test_a_forged_header_from_a_non_muon_link_caller_is_ignored(self):
+        # a LAN browser, a home-network user, and the gateway's sentinel with
+        # no muon_gateway user: none is muon-link's own connection.
+        from moonraker.common import UserInfo
+        forged = [
+            with_role(HOME, "owner"),
+            with_role((HTTP, LAN, None), "owner"),
+            with_role((HTTP, SENTINEL, None), "owner"),
+            with_role((HTTP, SENTINEL, UserInfo("x", "")), "owner"),
+        ]
+        for who in forged:
+            err, calls = self.attempt(WIFI_PASSWORD, "keyboard_submit", who)
+            # refused by the access table or by the owner_only guard, never
+            # typed: the forged header is not what decides it
+            assert isinstance(err, ServerError), who
+            assert calls == []
+
+    def test_duplicate_or_unknown_role_headers_count_as_non_owner(self):
+        for who in (with_role(MEMBER, "owner", "owner"),
+                    with_role(MEMBER, "owner", "viewer"),
+                    with_role(MEMBER, "root"), with_role(MEMBER, "")):
+            err, _ = self.attempt(WIFI_SSID, "keyboard_text", who)
+            assert reason(err) == "owner_only"
+
+    def test_a_missing_field_fails_closed_when_it_looks_like_wifi(self):
+        legacy = {k: v for k, v in WIFI_PASSWORD.items() if k != "field"}
+        err, _ = self.attempt(legacy, "keyboard_text", MEMBER)
+        assert reason(err) == "owner_only"
+        legacy = {k: v for k, v in WIFI_SSID.items() if k != "field"}
+        err, _ = self.attempt(legacy, "keyboard_submit", MEMBER)
+        assert reason(err) == "owner_only"
+        plain = {k: v for k, v in KEYBOARD.items() if k != "field"}
+        answer, _ = self.attempt(plain, "keyboard_text", MEMBER)
+        assert answer["ok"] is True
+
+    def test_a_mismatched_k_is_refused(self):
+        err, calls = self.attempt(WIFI_PASSWORD, "keyboard_text", MEMBER,
+                                  k="ZyXwVuTsRqPoNmLkJiHgFe")
+        assert isinstance(err, ServerError) and calls == []
+
+    def test_a_typed_value_never_reaches_the_published_state(self):
+        # Redaction: the published keyboard is a whitelist (length only), for
+        # the HTTP read and for the notification every client is sent.
+        async def scenario(rig: Rig) -> Any:
+            await KB.opened(rig, {**WIFI_PASSWORD, "value": SECRET,
+                                  "text": SECRET, "length": 7})
+            return (await rig.call("state", None, VIEWER),
+                    rig.server.wsm.sent)
+        got, sent = run(scenario)
+        assert got["keyboard"]["length"] == 7
+        assert got["keyboard"]["field"] == "secret"
+        assert SECRET not in json.dumps(got) + json.dumps(sent)
+
+
+class TestSetupRoleWhileUnowned:
+    """AWAITING COS APPROVAL: the `setup` role may type Wi-Fi details only
+    while muon_setup positively says the printer is still being set up."""
+
+    @staticmethod
+    def attempt(keyboard: Any, source: Any) -> Any:
+        muon_floor.set_setup_incomplete_source(source)
+        try:
+            return TestKeyboardOwnerOnly.attempt(
+                keyboard, "keyboard_text", with_role(MEMBER, "setup"))
+        finally:
+            muon_floor.set_setup_incomplete_source(None)
+
+    @pytest.mark.parametrize("keyboard", [WIFI_SSID, WIFI_PASSWORD])
+    def test_setup_and_unowned_is_allowed(self, keyboard):
+        answer, calls = self.attempt(keyboard, lambda: True)
+        assert answer["ok"] is True and calls[0][1]["role"] == "setup"
+
+    @pytest.mark.parametrize("keyboard", [WIFI_SSID, WIFI_PASSWORD])
+    def test_setup_and_owned_is_refused(self, keyboard):
+        err, calls = self.attempt(keyboard, lambda: False)
+        assert reason(err) == "owner_only" and calls == []
+
+    @pytest.mark.parametrize("source", [
+        None, lambda: None, lambda: "yes", lambda: 1,
+        lambda: (_ for _ in ()).throw(RuntimeError("unknown")),
+    ])
+    def test_unknown_ownership_is_refused(self, source):
+        err, calls = self.attempt(WIFI_PASSWORD, source)
+        assert reason(err) == "owner_only" and calls == []
+
+    def test_unowned_does_not_open_the_fields_to_other_roles(self):
+        muon_floor.set_setup_incomplete_source(lambda: True)
+        try:
+            for who in (MEMBER, with_role(MEMBER, "operator"),
+                        with_role(MEMBER, "viewer")):
+                err, _ = TestKeyboardOwnerOnly.attempt(
+                    WIFI_SSID, "keyboard_text", who)
+                assert reason(err) == "owner_only"
+        finally:
+            muon_floor.set_setup_incomplete_source(None)
+
+
+class TestSetupOwnershipFlipsMidSession:
+    def test_the_next_write_is_refused_once_setup_completes(self):
+        # The state is read on every request: nothing is cached.
+        complete()
+        state = {"incomplete": True}
+        muon_floor.set_setup_incomplete_source(lambda: state["incomplete"])
+        reads = []
+        muon_floor.set_setup_incomplete_source(
+            lambda: reads.append(1) or state["incomplete"])
+        APIDefinition._cache.clear()
+        who = with_role(MEMBER, "setup")
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig, WIFI_PASSWORD)
+            KB.reply(rig, panel, length=8)
+            args = {"k": K, "text": "abcdefgh"}
+            first = await rig.call("keyboard_text", args, who)
+            state["incomplete"] = False          # the printer is now owned
+            err = await rig.refused(rig.call("keyboard_text", args, who))
+            second_read = len(reads)
+            state["incomplete"] = True           # and unknown or back again
+            third = await rig.call("keyboard_text", args, who)
+            return first, err, second_read, third, panel.calls
+        try:
+            first, err, second_read, third, calls = run(scenario)
+        finally:
+            muon_floor.set_setup_incomplete_source(None)
+        assert first["ok"] is True
+        assert (err.status_code, reason(err)) == (403, "owner_only")
+        assert third["ok"] is True
+        # read afresh on every request, never cached
+        assert 0 < second_read < len(reads)
+        assert len(calls) == 2                       # the refused one never typed
+
+
+class TestNoTrackedKeyFiles:
+    def test_no_key_or_certificate_file_is_tracked(self):
+        import pathlib
+        import re
+        import shutil
+        import subprocess
+        root = pathlib.Path(__file__).resolve().parent.parent
+        if shutil.which("git") is None or not (root / ".git").exists():
+            pytest.skip("not a git checkout")
+        out = subprocess.run(
+            ["git", "ls-files"], cwd=root, check=True,
+            capture_output=True, text=True).stdout.splitlines()
+        bad = [f for f in out if re.search(r"\.(pem|key|crt)$", f, re.I)]
+        assert bad == [], f"tracked key or certificate files: {bad}"
+
+
+class TestIdentityLessCallersAreRateLimited:
+    @pytest.mark.parametrize("who", [
+        (HTTP, LAN, None),                  # a set-up phone, nobody
+        (HTTP, None, None),                 # no address at all
+    ])
+    def test_keyboard_calls_from_nobody_hit_the_limit(self, who):
+        complete(False)                     # set-up under way: anyone may type
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel, length=1)
+            outcomes = []
+            for _ in range(KEYBOARD_RATE_PLUS):
+                try:
+                    await rig.call("keyboard_text", {"k": K, "text": "a"}, who)
+                    outcomes.append(200)
+                except ServerError as err:
+                    outcomes.append(err.status_code)
+            return outcomes
+        outcomes = run(scenario)
+        assert 429 in outcomes and outcomes.count(200) <= 12
