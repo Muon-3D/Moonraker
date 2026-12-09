@@ -1255,3 +1255,146 @@ class TestTheSettings:
             asyncio.run(api.request({"entry": "protected"}, RequestType.POST,
                                     HTTP, LAN, TRUSTED_USER))
         assert str(err.value).startswith("access-denied:protection:")
+
+
+# ---------------------------------------------------------------------------
+# KAN-9580 (D-307): a gateway Operator is never admin
+# ---------------------------------------------------------------------------
+
+ADMIN_ROWS = (
+    "system", "updates", "console", "protection", "wifi", "hotspot",
+    "files_others", "rename", "timezone", "dev_mode_request", "calibration",
+    "config",
+)
+
+
+def _claims(level: str = "admin", role: str = "operator",
+            muon_role: Any = None, may_edit: bool = False,
+            home: bool = True) -> policy.Principal:
+    user = GatewayUser(
+        "muon-link:0123456789abcdef", "", source="muon_gateway",
+        principal="acct:sam", access_level=level, access_role=role,
+        access_home=home, may_edit_calibration=may_edit, muon_role=muon_role,
+    )
+    return policy._gateway_principal(user)
+
+
+class TestTheOperatorClamp:
+    """Owner and Operator both arrive as level admin, role operator. Only the
+    owner evidence (muon_role=owner, or the legacy may_edit_calibration)
+    keeps admin; any other admin-level Operator is capped at MEMBER."""
+
+    def test_owner_new_form_is_admin(self):
+        who = _claims(muon_role="owner", may_edit=True)
+        assert who.level == policy.ADMIN
+
+    def test_owner_new_form_without_the_legacy_claim_is_still_admin(self):
+        assert _claims(muon_role="owner").level == policy.ADMIN
+
+    def test_skew_old_muon_link_new_moonraker_owner_is_not_clamped(self):
+        # legacy owner: level admin, role operator, may_edit_calibration,
+        # no muon_role
+        assert _claims(may_edit=True).level == policy.ADMIN
+
+    def test_skew_old_muon_link_new_moonraker_operator_is_member(self):
+        who = _claims()
+        assert who.level == policy.MEMBER and who.role == policy.OPERATOR
+
+    def test_skew_new_muon_link_operator_is_member(self):
+        assert _claims(muon_role="operator").level == policy.MEMBER
+
+    def test_skew_new_muon_link_operator_with_the_legacy_claim_is_member(self):
+        who = _claims(muon_role="operator", may_edit=True)
+        assert who.level == policy.MEMBER and not who.may_edit_calibration
+
+    @pytest.mark.parametrize("muon_role", ["viewer", "support"])
+    def test_other_known_roles_are_never_above_member(self, muon_role):
+        who = _claims(muon_role=muon_role, may_edit=True)
+        assert who.level == policy.MEMBER and not who.may_edit_calibration
+
+    def test_a_muon_viewer_is_a_viewer(self):
+        assert _claims(muon_role="viewer").role == policy.VIEWER
+
+    @pytest.mark.parametrize("muon_role", ["root", "", "OWNER", "admin"])
+    def test_skew_unknown_muon_role_is_the_least(self, muon_role):
+        who = _claims(muon_role=muon_role, may_edit=True)
+        assert who.level == policy.SIGNED_OUT_GUEST
+        assert who.role == policy.VIEWER and not who.may_edit_calibration
+
+    def test_a_non_string_muon_role_is_the_least(self):
+        from moonraker.components.muon_gateway import parse_principal
+        for bad in ("1", "null", "true", '["owner"]', '{"a":1}'):
+            fields = parse_principal((
+                '{"client":"ab","level":"admin","role":"operator",'
+                '"may_edit_calibration":true,"muon_role":%s}' % bad).encode())
+            user = GatewayUser("muon-link:ab", "", source="muon_gateway",
+                               **fields)
+            who = policy._gateway_principal(user)
+            assert who.level == policy.SIGNED_OUT_GUEST, bad
+
+    def test_the_clamp_never_raises_a_lower_level(self):
+        assert _claims(level="signed_in_guest").level == policy.SIGNED_IN_GUEST
+        assert _claims(level="member").level == policy.MEMBER
+
+    def test_a_viewer_role_without_muon_role_is_untouched(self):
+        who = _claims(role="viewer")
+        assert who.level == policy.ADMIN and who.role == policy.VIEWER
+
+    def test_muon_role_is_carried_through_the_gateway_parse(self):
+        from moonraker.components.muon_gateway import parse_principal
+        fields = parse_principal(
+            b'{"client":"ab","level":"admin","role":"operator",'
+            b'"muon_role":"owner"}')
+        assert fields["muon_role"] == "owner"
+        assert "muon_role" not in parse_principal(
+            b'{"client":"ab","level":"admin","role":"operator"}')
+
+    def test_muon_role_needs_a_level_and_a_role(self):
+        from moonraker.components.muon_gateway import parse_principal
+        with pytest.raises(ValueError):
+            parse_principal(b'{"client":"ab","muon_role":"owner"}')
+
+    @pytest.mark.parametrize("owner", [policy.OWNER_ACCOUNT,
+                                       policy.OWNER_ORGANISATION])
+    @pytest.mark.parametrize("preset", ["relaxed", "standard", "strict"])
+    @pytest.mark.parametrize("who", [
+        _claims(), _claims(muon_role="operator"),
+        _claims(muon_role="operator", may_edit=True),
+        _claims(muon_role="viewer"), _claims(muon_role="support"),
+    ], ids=["legacy-operator", "new-operator", "operator+claim", "viewer",
+            "support"])
+    def test_a_clamped_operator_is_refused_every_admin_row(
+        self, who, owner, preset
+    ):
+        # OWNER_ACCOUNT lifts a MEMBER row to ADMIN as the *requirement*;
+        # a MEMBER principal is below it, so the promotion cannot lift them.
+        st = state(owner=owner, preset=preset)
+        for row in ADMIN_ROWS:
+            action = policy.ACTIONS[row]
+            required = policy.required_level(action, st)
+            if required < policy.ADMIN:
+                # not an admin row here (e.g. wifi is a MEMBER row under an
+                # organisation owner): MEMBER may do it by the table
+                # (or relaxed lowers it further, for everyone)
+                assert required <= policy.MEMBER, row
+                continue
+            assert not policy.decide_action(action, who, st).allowed, (
+                row, owner, preset)
+
+    def test_the_admin_rows_are_admin_in_standard_and_control_owner_passes(
+        self
+    ):
+        st = state(owner=policy.OWNER_ACCOUNT, preset="standard")
+        owner = _claims(muon_role="owner", may_edit=True)
+        for row in ADMIN_ROWS:
+            action = policy.ACTIONS[row]
+            assert policy.required_level(action, st) == policy.ADMIN, row
+            assert policy.decide_action(action, owner, st).allowed, row
+
+    def test_an_account_owned_member_row_is_admin_for_a_clamped_operator(self):
+        # files_others is MEMBER under relaxed; with an account owner the
+        # requirement becomes ADMIN, which a clamped Operator does not meet.
+        st = state(owner=policy.OWNER_ACCOUNT, preset="relaxed")
+        action = policy.ACTIONS["files_others"]
+        assert policy.required_level(action, st) == policy.ADMIN
+        assert not policy.decide_action(action, _claims(), st).allowed

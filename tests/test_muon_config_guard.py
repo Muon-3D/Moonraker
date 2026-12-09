@@ -821,7 +821,9 @@ class TestTheOwnerClaim:
         user = GatewayUser("muon-link:ab", "", source="muon_gateway", **fields)
         assert user.may_edit_calibration is False
         who = policy._gateway_principal(user)
-        assert who.level == policy.ADMIN and not who.may_edit_calibration
+        # KAN-9580: no owner evidence, so the admin-level Operator is
+        # clamped to MEMBER as well
+        assert who.level == policy.MEMBER and not who.may_edit_calibration
         assert self._allowed(who) == [False]
 
     def test_a_new_muon_link_claim_is_carried_through(self):

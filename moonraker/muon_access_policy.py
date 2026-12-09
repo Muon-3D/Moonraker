@@ -100,6 +100,11 @@ OPERATOR = "operator"
 VIEWER = "viewer"
 ROLES = (OPERATOR, VIEWER)
 
+#: KAN-9580: the muon-link account roles a gateway token's `muon_role` claim
+#: may name. Only the owner may be admin over a relay.
+MUON_ROLE_OWNER = "owner"
+MUON_ROLES_BELOW_OWNER = ("operator", "viewer", "support")
+
 ENTRY_OPEN = "open"
 ENTRY_PROTECTED = "protected"
 ENTRIES = (ENTRY_OPEN, ENTRY_PROTECTED)
@@ -500,6 +505,7 @@ def _gateway_principal(user: Any) -> Principal:
     )
     home = getattr(user, "access_home", False) is True
     may_edit = getattr(user, "may_edit_calibration", False) is True
+    muon_role = getattr(user, "muon_role", None)
     if level_name is None and role is None:
         # KAN-877: a muon-link that sends no principal is nobody in
         # particular, so it fails closed to the least there is: a signed-out
@@ -512,6 +518,26 @@ def _gateway_principal(user: Any) -> Principal:
     level = PRINCIPAL_LEVELS.get(level_name or "", SIGNED_OUT_GUEST)
     if role not in ROLES:
         role = VIEWER
+    # KAN-9580 (D-307): muon-link forwards an Owner and an Operator both as
+    # level admin, role operator. Only an Owner may be admin over a relay.
+    if muon_role is not None:
+        # New muon-link: the `muon_role` claim says who this is.
+        if muon_role == MUON_ROLE_OWNER:
+            pass
+        elif muon_role in MUON_ROLES_BELOW_OWNER:
+            # operator, viewer, support: never above MEMBER, and never the
+            # calibration claim, whatever else the token carries.
+            level = min(level, MEMBER)
+            may_edit = False
+            if muon_role == "viewer":
+                role = VIEWER
+        else:
+            # Unknown value (a newer muon-link): the least there is.
+            level, role, may_edit = SIGNED_OUT_GUEST, VIEWER, False
+    elif role == OPERATOR and not may_edit:
+        # Old muon-link: no `muon_role`, and no owner evidence
+        # (`may_edit_calibration`), so an admin-level Operator is clamped.
+        level = min(level, MEMBER)
     return Principal("gateway", name, level, role, home, True, may_edit)
 
 
