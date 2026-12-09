@@ -357,7 +357,10 @@ class TestStrictCalibrationPaths:
 
     def test_an_absolute_filename_cannot_leave_the_root(self, tmp_path):
         fm, cal, cfg = _fm(tmp_path)
-        info = _upload(fm, str(cfg / "printer.cfg"))
+        try:
+            info = _upload(fm, str(cfg / "printer.cfg"))
+        except ServerError:
+            return  # refused outright (a drive-letter path on Windows)
         assert os.path.realpath(info["dest_path"]).startswith(
             os.path.realpath(str(cal)))
 
