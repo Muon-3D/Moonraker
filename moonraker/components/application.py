@@ -170,8 +170,12 @@ class PrimaryRouter(MutableRouter):
         username = "No User"
         if user is not None:
             username = user.username
+        # MUON: query values of passwords, keys and typed text never reach
+        # the log (utils/redact.py, KAN-9410)
+        req = handler.request
+        summary = f"{req.method} {redact.redact_uri(req.uri)} ({req.remote_ip})"
         log_method(
-            f"{status_code} {handler._request_summary()} "
+            f"{status_code} {summary} "
             f"[{username}] {request_time:.2f}ms"
         )
 
@@ -545,7 +549,9 @@ def _set_cors_headers(req_hdlr: tornado.web.RequestHandler) -> None:
             req_hdlr.set_header("Access-Control-Allow-Private-Network", "true")
 
 
-class AuthorizedRequestHandler(tornado.web.RequestHandler):
+class AuthorizedRequestHandler(
+    redact.RedactedRequestLog, tornado.web.RequestHandler
+):
     def initialize(self) -> None:
         self.server: Server = self.settings['server']
         self.auth_required: bool = True
@@ -595,7 +601,9 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
 
 # Due to the way Python treats multiple inheritance its best
 # to create a separate authorized handler for serving files
-class AuthorizedFileHandler(tornado.web.StaticFileHandler):
+class AuthorizedFileHandler(
+    redact.RedactedRequestLog, tornado.web.StaticFileHandler
+):
     def initialize(self,
                    path: str,
                    default_filename: Optional[str] = None
@@ -1223,7 +1231,7 @@ class RedirectHandler(AuthorizedRequestHandler):
                 400, f"Unauthorized URL redirect: {url}")
         self.redirect(url)
 
-class WelcomeHandler(tornado.web.RequestHandler):
+class WelcomeHandler(redact.RedactedRequestLog, tornado.web.RequestHandler):
     def initialize(self) -> None:
         self.server: Server = self.settings['server']
 
