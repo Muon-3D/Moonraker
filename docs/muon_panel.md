@@ -34,8 +34,8 @@ non-local connection, whatever its type, so a guest cannot be taken for the
 panel or lock it out. A navigation is sent to the panel connection directly,
 as the JSON-RPC notification `muon_panel_navigate`, and never through
 Klippy's remote methods, where a G-code macro could call it with a forged
-`caller_is_owner`. So `connection.register_remote_method` refuses the name
-`muon_panel_navigate` (403, reserved) from every connection.
+`caller_is_owner`. So `connection.register_remote_method` refuses the names
+`muon_panel_navigate` and `muon_panel_keyboard` (403, reserved) from every connection.
 
 | Method | HTTP | Who |
 | --- | --- | --- |
@@ -49,7 +49,10 @@ the owner included: the level table's `panel_only` row (fixed, above every
 level) refuses them, and the component checks the connection again.
 
 **State.** `state = {seq, screen, params, modal, busy, updated_at,
-owner_only_routes}`. Moonraker assigns its own `seq` (last + 1) when the
+owner_only_routes, keyboard}`. `keyboard` is `null` or `{k, kind, label,
+title, min_len, max_len, length}` (`kind` is `text` or `password`), and
+never the typed value; it is validated, and only those fields are kept (an
+invalid one is a 400 `bad_state`). A state that omits it reads `null`. Moonraker assigns its own `seq` (last + 1) when the
 panel's is not greater than the last one; `publish` answers `{seq}`.
 `GET state` answers `{connected: true, ...state}`, `{connected: true}`
 before the first publish, or `{connected: false}`. The notification
@@ -96,3 +99,34 @@ back, across panel reconnects too.
 connections whose principal may read the state by GET (the `read` row). That
 is every admitted client, so the panel must never put secrets in `params`
 or `modal`.
+
+## Typing on a phone (KAN-9320)
+
+`server.muon.panel.keyboard_text {k, text}` and
+`server.muon.panel.keyboard_submit {k}` (POST `/server/muon/panel/<name>`)
+let a phone fill the field of the keyboard that is open on the panel.
+`k` is 22 base64url characters, minted by the panel per keyboard open.
+
+- Who: the level table's `ui_settings` row, as for `navigate`, and the
+  handler checks it again (403 `forbidden`); anyone at all while first-run
+  set-up is not complete (the phone is on the set-up hotspot).
+- The keyboard must be open: the last published `state.keyboard` must be
+  non-null with the same `k`, else 409 `keyboard_closed` (also before the
+  panel has published). No panel: 503 `panel_offline`.
+- `text` replaces the whole field. 400 `bad_params` (`k` or `text` of the
+  wrong type or form), 400 `too_long` (more than the keyboard's `max_len`,
+  or 1024 characters), 400 `invalid_text` (control characters, including
+  newline, or a lone surrogate).
+- Forwarded as the notification `muon_panel_keyboard {req_id, k, op:
+  "text"|"submit", text?}`; the panel has 2.0 s to answer
+  `server.muon.panel.keyboard_result {req_id, ok, error?, length?}` (panel
+  connection only; `publish`'s level row `panel_only`). `ok` gives 200
+  `{ok: true, length}`; not `ok` gives 409 (400 for `too_long` and
+  `invalid_text`) with `{reason: error}`, the panel's slug (a lower case
+  word, else `refused`); no answer gives 504 `panel_timeout`. A panel that
+  disconnects fails waiting calls with 503.
+- Limits: one caller may have 4 waiting and start 12 a second (429
+  `rate_limited`; local callers exempt); 8 waiting in all (429).
+- The typed text is never logged, on any path: not at debug, not in an
+  error. `text` is a redacted field in verbose request logs
+  (`utils/redact.py`), and no log line or error carries it.
