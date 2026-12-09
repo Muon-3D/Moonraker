@@ -977,10 +977,12 @@ def check_access(
         if muon_floor.is_bluetooth_setup_endpoint(endpoint):
             return
         raise refusal(Decision(False, actions[0].name, BLUETOOTH_REASON))
-    if endpoint in KEYBOARD_ENDPOINTS and not muon_floor.setup_complete():
+    if endpoint in KEYBOARD_ENDPOINTS and muon_floor.setup_known_incomplete():
         # KAN-9320: anyone may type into the panel's keyboard during
         # first-run set-up (the phone is on the set-up hotspot, not yet
-        # admitted). The panel enforces that a keyboard is open.
+        # admitted). The panel enforces that a keyboard is open. Only when
+        # muon_setup POSITIVELY says set-up is under way: an unknown state
+        # (not loaded, erroring, migrating) is not "incomplete" here.
         return
     if principal is None and at_home_unadmitted(actions, ip_addr, current):
         return

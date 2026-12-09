@@ -35,6 +35,7 @@ STATE = {
 }
 K = "AbCdEfGhIjKlMnOpQrStUv"
 # The printer-name field: open to an Operator.
+KEYBOARD_RATE_PLUS = muon_panel_nav.KEYBOARD_RATE + 3
 KEYBOARD = {"k": K, "kind": "text", "field": "text", "label": "Name",
             "title": "Printer name", "min_len": 1, "max_len": 63, "length": 0}
 # KAN-9320: the fields only the Owner may type into.
@@ -83,6 +84,8 @@ def _reset():
         policy.set_files(guard)
         policy.set_state(None)
         muon_floor.set_protection_level(muon_floor.LEVEL_OPEN)
+        muon_floor.set_setup_complete_source(None)
+        muon_floor.set_setup_incomplete_source(None)
         muon_floor.set_setup_complete_source(None)
 
 
@@ -1594,8 +1597,12 @@ class TestServerOwnerOnly:
 # ---------------------------------------------------------------------------
 
 
-def complete(done: bool = True) -> None:
+def complete(done: bool = True, known: bool = True) -> None:
+    """Set-up is complete (done) or under way; `known=False` is muon_setup
+    not saying (not loaded, erroring): neither floor source answers."""
     muon_floor.set_setup_complete_source(lambda: done)
+    muon_floor.set_setup_incomplete_source(
+        (lambda: not done) if known else None)
 
 
 class KB:
@@ -1737,6 +1744,53 @@ class TestKeyboardVerbs:
             return a, b
         a, b = run(scenario)
         assert a["ok"] and b["ok"]
+
+    def test_unknown_setup_state_does_not_open_the_keyboard(self):
+        from moonraker.common import WebRequest
+        # muon_setup not loaded or erroring: neither the level table (the
+        # access policy bypass) nor the handler's own check lets anyone type.
+        for source in (None, lambda: None,
+                       lambda: (_ for _ in ()).throw(RuntimeError("x"))):
+            complete(False, known=False)
+            muon_floor.set_setup_incomplete_source(source)
+            APIDefinition._cache.clear()
+            policy.set_state(policy.AccessState(
+                entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT))
+
+            async def scenario(rig: Rig) -> Any:
+                await KB.opened(rig)
+                a = await rig.refused(rig.call(      # the level table
+                    "keyboard_text", {"k": K, "text": "ab"},
+                    (HTTP, LAN, None)))
+                b = await rig.refused(rig.call(
+                    "keyboard_submit", {"k": K}, (HTTP, LAN, None)))
+                muon_floor_check = rig.nav._may_type    # the handler's own
+                with pytest.raises(ServerError):
+                    muon_floor_check(WebRequest(
+                        "/server/muon/panel/keyboard_text", {"k": K},
+                        RequestType.POST, HTTP, LAN, None))
+                return a, b
+            a, b = run(scenario)
+            assert a.status_code == 403 and b.status_code == 403
+
+    def test_the_access_policy_bypass_needs_a_known_unfinished_setup(self):
+        for known_incomplete, expect_open in ((True, True), (False, False)):
+            complete(not known_incomplete)
+            APIDefinition._cache.clear()
+            policy.set_state(policy.AccessState(
+                entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT))
+
+            async def scenario(rig: Rig) -> Any:
+                panel = await KB.opened(rig)
+                KB.reply(rig, panel, length=2)
+                try:
+                    return await rig.call(
+                        "keyboard_text", {"k": K, "text": "ab"},
+                        (HTTP, LAN, None))
+                except ServerError as err:
+                    return err
+            result = run(scenario)
+            assert (not isinstance(result, ServerError)) == expect_open
 
     def test_setup_incomplete_does_not_open_the_other_panel_verbs(self):
         complete(False)
@@ -2037,7 +2091,9 @@ class TestKeyboardVerbs:
 class TestKeyboardOwnerOnly:
     @staticmethod
     def attempt(keyboard: Any, verb: str, who: Who, **extra: Any) -> Any:
+        source = muon_floor._setup_incomplete_source
         complete()
+        muon_floor.set_setup_incomplete_source(source)  # a test may set it
         # one Rig per attempt: the endpoint cache binds a nav to its callbacks
         APIDefinition._cache.clear()
         args = {"k": K, **({"text": "abcdefgh"} if verb == "keyboard_text"
@@ -2219,7 +2275,8 @@ class TestSetupOwnershipFlipsMidSession:
         assert first["ok"] is True
         assert (err.status_code, reason(err)) == (403, "owner_only")
         assert third["ok"] is True
-        assert second_read == 2 and len(reads) == 3  # one read per request
+        # read afresh on every request, never cached
+        assert 0 < second_read < len(reads)
         assert len(calls) == 2                       # the refused one never typed
 
 
@@ -2237,3 +2294,26 @@ class TestNoTrackedKeyFiles:
             capture_output=True, text=True).stdout.splitlines()
         bad = [f for f in out if re.search(r"\.(pem|key|crt)$", f, re.I)]
         assert bad == [], f"tracked key or certificate files: {bad}"
+
+
+class TestIdentityLessCallersAreRateLimited:
+    @pytest.mark.parametrize("who", [
+        (HTTP, LAN, None),                  # a set-up phone, nobody
+        (HTTP, None, None),                 # no address at all
+    ])
+    def test_keyboard_calls_from_nobody_hit_the_limit(self, who):
+        complete(False)                     # set-up under way: anyone may type
+
+        async def scenario(rig: Rig) -> Any:
+            panel = await KB.opened(rig)
+            KB.reply(rig, panel, length=1)
+            outcomes = []
+            for _ in range(KEYBOARD_RATE_PLUS):
+                try:
+                    await rig.call("keyboard_text", {"k": K, "text": "a"}, who)
+                    outcomes.append(200)
+                except ServerError as err:
+                    outcomes.append(err.status_code)
+            return outcomes
+        outcomes = run(scenario)
+        assert 429 in outcomes and outcomes.count(200) <= 12

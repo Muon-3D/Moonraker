@@ -372,10 +372,21 @@ class PanelNav:
         # Only these keys are copied, so a typed value in the raw state never
         # reaches the published state or any client (the redaction, KAN-9320).
         # A missing or unknown field stays None: fail closed in _owner_only.
-        return {"k": k, "kind": kind,
-                "field": field if field in FIELDS else None,
-                "label": label, "title": title,
-                "min_len": min_len, "max_len": max_len, "length": length}
+        published = {"k": k, "kind": kind,
+                     "field": field if field in FIELDS else None,
+                     "label": label, "title": title,
+                     "min_len": min_len, "max_len": max_len, "length": length}
+        if PanelNav._owner_only(published):
+            if published["field"] is None:
+                # No field published but it looks like Wi-Fi: fail closed,
+                # and keep saying so after the text is blanked below.
+                published["field"] = "secret"
+            # A label or title can carry the SSID (a panel without the
+            # blank-it change publishes it there): no remote consumer reads
+            # text from an owner-only field.
+            published["label"] = ""
+            published["title"] = ""
+        return published
 
     async def _publish(self, web_request: WebRequest) -> Dict[str, Any]:
         self._require_panel(web_request)
@@ -535,11 +546,12 @@ class PanelNav:
     def _may_type(self, web_request: WebRequest) -> None:
         """403 `forbidden` unless the caller may navigate (the `ui_settings`
         row under the printer's current openness, muon_access's own reading
-        of the request) or first-run set-up is not complete, when anyone may
-        type. The level table applies the same rule before the handler; it
+        of the request) or first-run set-up is positively known to be under
+        way (muon_setup said new or in_progress; an unknown state does not
+        count), when anyone may type. The level table applies the same rule before the handler; it
         is checked again here, so the handler never relies on the table
         alone."""
-        if not muon_floor.setup_complete():
+        if muon_floor.setup_known_incomplete():
             return
         principal = self._caller(web_request)
         access: Any = self.server.lookup_component("muon_access", None)
