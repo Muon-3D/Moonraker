@@ -15,7 +15,7 @@ from ..common import (
     BaseRemoteConnection,
     TransportType,
 )
-from ..utils import ServerError, parse_ip_address
+from ..utils import ServerError, parse_ip_address, redact
 from ..utils.real_ip import validate_real_ip_header
 from .. import muon_access_policy
 from .. import muon_floor
@@ -291,7 +291,9 @@ class WebsocketManager:
             pass
         self.closed_event = None
 
-class WebSocket(WebSocketHandler, BaseRemoteConnection):
+class WebSocket(
+    redact.RedactedRequestLog, WebSocketHandler, BaseRemoteConnection
+):
     connection_count: int = 0
 
     def initialize(self) -> None:
@@ -412,7 +414,7 @@ class WebSocket(WebSocketHandler, BaseRemoteConnection):
     def close_socket(self, code: int, reason: str) -> None:
         self.close(code, reason)
 
-class BridgeSocket(WebSocketHandler):
+class BridgeSocket(redact.RedactedRequestLog, WebSocketHandler):
     current_user: Optional[UserInfo]
 
     def initialize(self) -> None:

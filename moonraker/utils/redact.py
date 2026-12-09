@@ -24,9 +24,24 @@ SENSITIVE_FIELDS = frozenset(
     ("signer_name", "password", "key", "psk", "reentry_token"))
 REDACTED = "<redacted>"
 
+# Query-string parameters (HTTP access log, Aux API proxy URL, KAN-9410). A
+# URL is logged whole, so this list is wider than the body fields above: a
+# name is sensitive when it is one of these, or ends in "_" plus one of
+# these (api_key, access_token, keyboard_text), in any case.
+QUERY_FIELDS = SENSITIVE_FIELDS | frozenset(
+    ("password", "psk", "passphrase", "secret", "token", "key", "text"))
+
 
 def is_sensitive(name: Any) -> bool:
     return isinstance(name, str) and name.lower() in SENSITIVE_FIELDS
+
+
+def is_sensitive_query_name(name: Any) -> bool:
+    if not isinstance(name, str):
+        return False
+    lowered = name.lower()
+    return lowered in QUERY_FIELDS or any(
+        lowered.endswith("_" + field) for field in QUERY_FIELDS)
 
 
 def redact(value: Any) -> Any:
@@ -65,7 +80,38 @@ def redact_url(url: str) -> str:
     if not parts.query:
         return url
     query = [
-        (name, REDACTED if is_sensitive(name) else value)
+        (name, REDACTED if is_sensitive_query_name(name) else value)
         for name, value in parse_qsl(parts.query, keep_blank_values=True)
     ]
     return urlunsplit(parts._replace(query=urlencode(query, safe="<>")))
+
+
+def redact_uri(uri: str) -> str:
+    """A request URI (path and query) with sensitive query values replaced.
+    A query that cannot be parsed is dropped whole."""
+    try:
+        return redact_url(uri)
+    except ValueError:
+        return uri.split("?", 1)[0] + "?" + REDACTED
+
+
+class RedactedRequestLog:
+    """Mixin for tornado handlers (listed before the tornado base class).
+    tornado logs the request summary, query string included, on HTTP errors
+    and uncaught exceptions, on websocket upgrades too. Mask it (KAN-9410).
+    """
+
+    def _request_summary(self) -> str:
+        request = self.request  # type: ignore[attr-defined]
+        return (f"{request.method} {redact_uri(request.uri)} "
+                f"({request.remote_ip})")
+
+    def log_exception(self, typ: Any, value: Any, tb: Any) -> None:
+        # tornado's default also logs repr(request): full URI and headers
+        from tornado.web import HTTPError
+        if isinstance(value, HTTPError):
+            super().log_exception(typ, value, tb)  # type: ignore[misc]
+            return
+        from tornado.log import app_log
+        app_log.error("Uncaught exception %s", self._request_summary(),
+                      exc_info=(typ, value, tb))
