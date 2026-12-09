@@ -169,6 +169,9 @@ class Action:
                 STRICT: self.strict}[preset]
 
 
+#: The file_manager root Klipper's writable overlay lives in.
+CALIBRATION_ROOT = "calibration"
+
 _A = Action
 _ROWS = (
     # Connect, see status, camera
@@ -206,6 +209,12 @@ _ROWS = (
     _A("rename", SIGNED_OUT_GUEST, ADMIN, ADMIN),
     # printer.cfg (config root)
     _A("config", ADMIN, ADMIN, ADMIN, home_only=True),
+    # The calibration root (KAN-9561, Jack): editable whether or not
+    # developer mode is on, and not the `config` row, which is the developer
+    # tree. Same levels as `console`, because a caller who may run raw G-code
+    # (SAVE_CONFIG included) can already write this file, and the content
+    # guard (muon_config_guard) bounds what a write may contain.
+    _A("calibration", MEMBER, ADMIN, ADMIN),
     # Protection: entry, ways in, people, levels, data, private uploads
     _A("protection", ADMIN, ADMIN, ADMIN, fixed=True),
     # The owner: changes only by linking, which LINK-3 confirms at the panel
@@ -750,10 +759,15 @@ def _file_roots(args: Mapping[str, Any]) -> List[str]:
 
 
 def _with_roots(action: Action, args: Mapping[str, Any]) -> Tuple[Action, ...]:
-    """A write outside the gcodes root is the config row."""
-    if any(root != "gcodes" for root in _file_roots(args)):
-        return (ACTIONS["config"],)
-    return (action,)
+    """A write outside the gcodes root is the config row, except one that
+    touches only the calibration root (and gcodes), which is its own row:
+    KAN-9561. Any other root in the request makes it a config write."""
+    others = {root for root in _file_roots(args) if root != "gcodes"}
+    if not others:
+        return (action,)
+    if others == {CALIBRATION_ROOT}:
+        return (ACTIONS["calibration"],)
+    return (ACTIONS["config"],)
 
 
 def classify(
