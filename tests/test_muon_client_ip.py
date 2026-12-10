@@ -78,3 +78,75 @@ def test_the_header_never_changes_an_address_that_is_not_the_gate():
 
 def test_the_bluetooth_sentinel_is_never_reclassified():
     assert kind_for("127.0.0.1", "10.42.0.37", remote="192.0.2.2") == caller.BLUETOOTH
+
+
+# --- (B) the printer's own on-link IPv6 prefixes classify as LAN -------------
+
+
+def test_a_global_ipv6_client_on_the_printers_own_prefix_is_lan(monkeypatch):
+    from moonraker import muon_onlink
+
+    class Fake:
+        def contains(self, ip):
+            return ip in ipaddress.ip_network("2606:4700:1234:5678::/64")
+
+    monkeypatch.setattr(muon_onlink, "shared", lambda: Fake())
+    assert kind_for("127.0.0.1", "2606:4700:1234:5678::42") == caller.LAN
+    assert kind_for("127.0.0.1", "2606:4700:9999::42") == caller.REMOTE
+
+
+def test_onlink_classification_grants_no_trust_by_address():
+    import configparser
+    c = configparser.ConfigParser(interpolation=None)
+    c.read("core/M1/moonraker.core.conf.template", encoding="utf-8")
+    assert not c.getboolean("authorization", "trust_onlink_ipv6")
+
+
+# --- (A) one central place: limits and keys see the real client --------------
+
+SENTINEL = ipaddress.ip_address("192.0.2.1")
+
+
+def _headers(peer, value):
+    r = req(peer, value)
+    muon_floor.sanitize_client_header(r)
+    return r.headers
+
+
+def test_effective_client_is_the_real_client_behind_the_gate():
+    h = _headers("127.0.0.1", "192.168.1.50")
+    assert muon_floor.effective_client(SENTINEL, h) == ipaddress.ip_address("192.168.1.50")
+
+
+def test_effective_client_ignores_the_header_from_a_non_gate_peer():
+    h = _headers("192.168.1.50", "10.0.0.9")
+    assert muon_floor.effective_client(SENTINEL, h) == SENTINEL
+
+
+def test_effective_client_only_replaces_the_sentinel():
+    h = _headers("127.0.0.1", "192.168.1.50")
+    other = ipaddress.ip_address("10.1.1.1")
+    assert muon_floor.effective_client(other, h) == other
+    assert muon_floor.effective_client(ipaddress.ip_address("192.0.2.2"), h) == ipaddress.ip_address("192.0.2.2")
+
+
+def test_missing_header_keeps_the_shared_sentinel_bucket():
+    assert muon_floor.effective_client(SENTINEL, _headers("127.0.0.1", None)) == SENTINEL
+
+
+def test_trust_by_address_never_uses_the_forwarded_client():
+    """role_for_address and the floor see the address Moonraker was given."""
+    assert muon_floor.role_for_address(SENTINEL) == muon_floor.NETWORK_ROLE
+    h = _headers("127.0.0.1", "192.168.1.50")
+    assert muon_floor.effective_client(SENTINEL, h) != ipaddress.ip_address("127.0.0.1")
+    assert not muon_floor.local_address(muon_floor.effective_client(SENTINEL, h))
+
+
+def test_webrequest_get_client_address():
+    from moonraker.common import WebRequest
+    h = _headers("127.0.0.1", "10.42.0.37")
+    wr = WebRequest("/x", {}, ip_addr=SENTINEL, http_headers=h)
+    assert wr.get_client_address() == ipaddress.ip_address("10.42.0.37")
+    assert wr.get_ip_address() == SENTINEL
+    wr2 = WebRequest("/x", {}, ip_addr=ipaddress.ip_address("10.1.1.1"), http_headers=h)
+    assert wr2.get_client_address() == ipaddress.ip_address("10.1.1.1")

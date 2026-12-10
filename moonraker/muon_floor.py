@@ -333,6 +333,22 @@ def forwarded_client_address(headers: Optional[Any]) -> Optional[Any]:
     return _canonical_ip(value) if value else None
 
 
+def effective_client(ip_addr: Optional[Any], headers: Optional[Any]) -> Optional[Any]:
+    """The address to KEY limits and logs on: for a request the muon-link gate
+    forwarded (peer loopback, remote_ip the paired-session sentinel, sanitised
+    header present) the real client; otherwise ``ip_addr`` unchanged.
+
+    NEVER use this to grant trust. ``trusted_clients``, ``role_for_address``,
+    the floor and ``resolve_principal`` keep the address Moonraker was given:
+    a LAN caller must not become loopback, and gate traffic gets its role from
+    the gateway principal.
+    """
+    if ip_addr is None or _canonical_ip(ip_addr) != GATEWAY_SENTINEL:
+        return ip_addr
+    client = forwarded_client_address(headers)
+    return client if client is not None else ip_addr
+
+
 def role_for_address(ip_addr: Optional[Any]) -> str:
     """The role this caller gets, from where it came from."""
     return PANEL_ROLE if local_address(ip_addr) else NETWORK_ROLE

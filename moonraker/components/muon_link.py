@@ -161,7 +161,7 @@ class MuonLink:
                 recent.popleft()
             if not recent:
                 del self._starts[key]
-        key = str(web_request.get_ip_address())
+        key = str(web_request.get_client_address())
         recent = self._starts.setdefault(key, collections.deque())
         if len(recent) >= START_LIMIT:
             raise ServerError(

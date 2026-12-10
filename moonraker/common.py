@@ -608,6 +608,14 @@ class WebRequest:
     def get_ip_address(self) -> Optional[IPAddress]:
         return self.ip_addr
 
+    def get_client_address(self) -> Optional[IPAddress]:
+        """The real caller behind the muon-link gate, else get_ip_address().
+
+        For keying rate limits and login counters ONLY; never for trust
+        (see muon_floor.effective_client)."""
+        return muon_floor.effective_client(  # type: ignore
+            self.ip_addr, self.get_http_headers())
+
     def get_current_user(self) -> Optional[UserInfo]:
         return self.current_user
 

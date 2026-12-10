@@ -353,13 +353,17 @@ class Authorization:
         return self.api_key
 
     async def _handle_oneshot_request(self, web_request: WebRequest) -> str:
-        ip = web_request.get_ip_address()
+        # KAN-9774: bound to the real client behind the gate, so one caller's
+        # ticket is not another's; the check below derives it the same way.
+        ip = web_request.get_client_address()
         assert ip is not None
         user_info = web_request.get_current_user()
         return self.get_oneshot_token(ip, user_info)
 
     async def _handle_login(self, web_request: WebRequest) -> Dict[str, Any]:
-        ip = web_request.get_ip_address()
+        # KAN-9774: the counter is keyed on the real client behind the gate,
+        # not on the one sentinel every gate caller shares.
+        ip = web_request.get_client_address()
         if ip is not None and self.check_logins_maxed(ip):
             raise HTTPError(
                 401, "Unauthorized, Maximum Login Attempts Reached"
@@ -1067,7 +1071,9 @@ class Authorization:
         # Check oneshot access token
         ost: Optional[List[bytes]] = request.arguments.get('token', None)
         if ost is not None:
-            ost_user = self._check_oneshot_token(ost[-1].decode(), ip)
+            ost_user = self._check_oneshot_token(
+                ost[-1].decode(),
+                muon_floor.effective_client(ip, request.headers))
             if ost_user is not None:
                 return ost_user
 

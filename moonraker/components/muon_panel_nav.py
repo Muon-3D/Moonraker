@@ -319,7 +319,7 @@ class PanelNav:
         """Whose navigations are counted together: the muon access
         principal. None for the panel and local callers, who are exempt."""
         if principal is None:
-            return f"ip:{web_request.get_ip_address()}"
+            return f"ip:{web_request.get_client_address()}"
         if principal.level >= policy.PANEL:
             return None
         return f"{principal.kind}:{principal.name}"

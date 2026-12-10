@@ -21,7 +21,7 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
-from ... import muon_floor
+from ... import muon_floor, muon_onlink
 from ...common import TransportType
 from ...utils.exceptions import ServerError
 
@@ -105,8 +105,13 @@ def _kind(transport: Any, user: Any, ip: Any, client: Any = None) -> str:
             # sanitize_client_header). No header is `remote`, never hotspot.
             if _in_network(client, HOTSPOT_NET):
                 return HOTSPOT
-            if getattr(client, "is_private", False) or getattr(
-                    client, "is_link_local", False):
+            if (
+                getattr(client, "is_private", False)
+                or getattr(client, "is_link_local", False)
+                # The printer's own on-link IPv6 prefixes (classification
+                # only; trust_onlink_ipv6 stays off).
+                or muon_onlink.shared().contains(client)
+            ):
                 return LAN
         return REMOTE
     if ip is None:
