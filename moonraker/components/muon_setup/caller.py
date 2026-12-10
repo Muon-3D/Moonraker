@@ -47,6 +47,12 @@ GATEWAY_USER_SOURCE = muon_floor.GATEWAY_USER_SOURCE
 #: The hotspot's subnet: NetworkManager's shared mode on ap0.
 HOTSPOT_NET = ipaddress.ip_network("10.42.0.0/24")
 HOTSPOT_ADDRESS = "10.42.0.1"
+#: What counts as LAN for a gate-forwarded caller (the LAN gate contract): the
+#: private and link-local ranges only. Not ULA outside the printer's own
+#: prefixes, not TEST-NET, not 100.64/10 (CGNAT is remote).
+LAN_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "fe80::/10"))
 
 # What each kind of caller may do (02 §3). `internal` is another component in
 # this process, so it is treated as the panel.
@@ -106,8 +112,7 @@ def _kind(transport: Any, user: Any, ip: Any, client: Any = None) -> str:
             if _in_network(client, HOTSPOT_NET):
                 return HOTSPOT
             if (
-                getattr(client, "is_private", False)
-                or getattr(client, "is_link_local", False)
+                any(_in_network(client, net) for net in LAN_NETS)
                 # The printer's own on-link IPv6 prefixes (classification
                 # only; trust_onlink_ipv6 stays off).
                 or muon_onlink.shared().contains(client)

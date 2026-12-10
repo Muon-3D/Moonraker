@@ -17,12 +17,13 @@ from moonraker.components.muon_setup import caller
 from moonraker.common import UserInfo
 
 
-def req(peer: str, value=None):
+def req(peer: str, value=None, remote_ip="192.0.2.1"):
     headers = HTTPHeaders()
     if value is not None:
         headers[muon_floor.CLIENT_HEADER] = value
     ctx = SimpleNamespace(address=(peer, 54321))
-    return SimpleNamespace(headers=headers, connection=SimpleNamespace(context=ctx))
+    return SimpleNamespace(headers=headers, remote_ip=remote_ip,
+                           connection=SimpleNamespace(context=ctx))
 
 
 def gate_user():
@@ -42,7 +43,6 @@ def test_gate_forwarded_hotspot_address_is_hotspot():
 
 def test_gate_forwarded_lan_address_is_lan():
     assert kind_for("127.0.0.1", "192.168.1.50") == caller.LAN
-    assert kind_for("::1", "fd00::5") == caller.LAN
 
 
 def test_header_from_a_non_loopback_peer_is_ignored():
@@ -150,3 +150,25 @@ def test_webrequest_get_client_address():
     assert wr.get_ip_address() == SENTINEL
     wr2 = WebRequest("/x", {}, ip_addr=ipaddress.ip_address("10.1.1.1"), http_headers=h)
     assert wr2.get_client_address() == ipaddress.ip_address("10.1.1.1")
+
+
+# --- review fixes (L2, L3) -----------------------------------------------------
+
+
+def test_header_is_dropped_unless_remote_ip_is_the_sentinel():
+    r = req("127.0.0.1", "192.168.1.50", remote_ip="127.0.0.1")
+    muon_floor.sanitize_client_header(r)
+    assert muon_floor.CLIENT_HEADER not in r.headers
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("10.1.2.3", caller.LAN), ("172.16.9.9", caller.LAN),
+    ("192.168.0.7", caller.LAN), ("169.254.1.1", caller.LAN),
+    ("fe80::1", caller.LAN),
+    ("100.64.0.5", caller.REMOTE),        # CGNAT
+    ("198.51.100.7", caller.REMOTE),      # TEST-NET-2
+    ("2001:1::1", caller.REMOTE),         # 2001::/23 special-purpose
+    ("fd00::5", caller.REMOTE),           # ULA outside the printer's prefixes
+])
+def test_lan_is_the_contract_list_only(value, expected):
+    assert kind_for("127.0.0.1", value) == expected

@@ -204,6 +204,15 @@ def _shipped_authorization_section() -> Dict[str, str]:
     # Read from the kernel every 30 s on a device. Off here so the test does
     # not depend on this machine's routes; none of the callers below needs it.
     section["trust_onlink_ipv6"] = "false"
+    # KAN-9774 (NAMED CHANGE): the SHIPPED list is loopback only since the LAN
+    # gate. The floor is defence in depth for ANY non-loopback caller that is
+    # authenticated (a gateway user is one), so this suite keeps proving it by
+    # modelling the list as it was opened before the gate. The assertions below
+    # are unchanged; only the precondition is stated here instead of inherited.
+    section["trusted_clients"] = "\n".join([
+        "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
+        "192.168.0.0/16", "10.42.0.0/24", "169.254.0.0/16", "fe80::/10",
+        "fc00::/7"])
     return section
 
 

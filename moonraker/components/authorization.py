@@ -353,9 +353,7 @@ class Authorization:
         return self.api_key
 
     async def _handle_oneshot_request(self, web_request: WebRequest) -> str:
-        # KAN-9774: bound to the real client behind the gate, so one caller's
-        # ticket is not another's; the check below derives it the same way.
-        ip = web_request.get_client_address()
+        ip = web_request.get_ip_address()
         assert ip is not None
         user_info = web_request.get_current_user()
         return self.get_oneshot_token(ip, user_info)
@@ -1049,6 +1047,9 @@ class Authorization:
     async def authenticate_request(
         self, request: HTTPServerRequest, auth_required: bool = True
     ) -> Optional[UserInfo]:
+        # KAN-9774: every handler reaches here, so the client-address header is
+        # sanitised for all of them (files, welcome, bridge socket included).
+        muon_floor.sanitize_client_header(request)
         if request.method == "OPTIONS":
             return None
 
@@ -1071,9 +1072,7 @@ class Authorization:
         # Check oneshot access token
         ost: Optional[List[bytes]] = request.arguments.get('token', None)
         if ost is not None:
-            ost_user = self._check_oneshot_token(
-                ost[-1].decode(),
-                muon_floor.effective_client(ip, request.headers))
+            ost_user = self._check_oneshot_token(ost[-1].decode(), ip)
             if ost_user is not None:
                 return ost_user
 

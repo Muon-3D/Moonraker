@@ -313,6 +313,11 @@ def sanitize_client_header(request: Any) -> None:
     del headers[CLIENT_HEADER]
     if not local_address(peer_address(request)):
         return
+    # Only the gate's own forwards: remote_ip (from X-Real-IP, via xheaders) is
+    # the paired-session sentinel. Anything else (the panel via nginx :100, a
+    # local process) keeps no client address.
+    if _canonical_ip(getattr(request, "remote_ip", None)) != GATEWAY_SENTINEL:
+        return
     ip = _canonical_ip(value)
     if (
         ip is None or ip.is_loopback or ip.is_unspecified or ip.is_multicast
