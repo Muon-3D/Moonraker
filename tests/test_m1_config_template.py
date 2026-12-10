@@ -30,11 +30,12 @@ def test_m1_image_runs_first_run_setup_with_the_spec_settings():
         "join_timeout": "45",
         "ready_manifest": "/usr/share/muon/setup/ready.json",
     }
-    # muon_setup classifies hotspot callers by this subnet, and they only get
-    # that far if trusted_clients lets them in without a sign-in.
+    # KAN-9774 (NAMED CHANGE of an existing assertion): trusted_clients is now
+    # loopback only, so a hotspot phone is NOT trusted by address any more; it
+    # reaches Moonraker through the muon-link gate.
     trusted = config.get("authorization", "trusted_clients").split()
     phone = ipaddress.ip_address("10.42.0.37")
-    assert any(
+    assert not any(
         phone in ipaddress.ip_network(entry, strict=False)
         for entry in trusted if "." in entry
     )
@@ -62,19 +63,18 @@ def test_m1_image_lets_the_lan_start_an_account_link_through_loopback():
     assert config.get("muon_link", "admin_address") == "127.0.0.1:7131"
 
 
-def test_m1_image_trusts_the_lan_it_is_on_over_ipv6():
-    """SEC-1: `.local` resolves to the printer's global IPv6 address, so without
-    this a browser on the LAN gets 401 and a sign-in page on an open printer."""
+def test_m1_image_trusts_loopback_only():
+    """KAN-9771 phase 1 / KAN-9774 (NAMED CHANGE of the SEC-1 test that trusted
+    the LAN over IPv6): LAN browsers go through the muon-link gate, so nothing
+    but loopback is trusted by address and trust_onlink_ipv6 is off."""
     config = configparser.ConfigParser(interpolation=None)
     config.read(TEMPLATE, encoding="utf-8")
 
-    assert config.getboolean("authorization", "trust_onlink_ipv6")
-    # And no global range stands in for it in the static list.
+    assert not config.getboolean("authorization", "trust_onlink_ipv6")
     trusted = config.get("authorization", "trusted_clients").split()
+    assert sorted(trusted) == ["127.0.0.0/8", "::1/128"]
     for entry in trusted:
-        if ":" in entry:
-            net = ipaddress.ip_network(entry, strict=False)
-            assert net.is_private or net.is_link_local or net.is_loopback, entry
+        assert ipaddress.ip_network(entry, strict=False).is_loopback, entry
 
 
 def test_neither_of_muon_links_addresses_is_a_trusted_client():
