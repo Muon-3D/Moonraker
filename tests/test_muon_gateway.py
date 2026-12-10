@@ -266,7 +266,8 @@ class TokenHandlerTests(unittest.IsolatedAsyncioTestCase):
         # to start sending it.
         answer, server = await self._ask(
             b'{"client":"ab12","principal":"device:abcd",'
-            b'"level":"admin","role":"operator"}\n')
+            b'"level":"admin","role":"operator",'
+            b'"may_edit_calibration":true}\n')
         self.assertIn("token", answer)
         ((ip, user),) = server.authorization.issued
         self.assertEqual(ip, SENTINEL)
@@ -274,6 +275,31 @@ class TokenHandlerTests(unittest.IsolatedAsyncioTestCase):
         assert p is not None
         self.assertEqual((p.kind, p.level, p.role, p.identified),
                          ("gateway", muon_access_policy.ADMIN, "operator", True))
+
+    async def test_skew_old_link_admin_operator_without_owner_evidence_is_member(
+        self,
+    ) -> None:
+        # KAN-9580: level admin, role operator, no may_edit_calibration and
+        # no muon_role is an Operator, clamped to MEMBER.
+        answer, server = await self._ask(
+            b'{"client":"ab12","principal":"device:abcd",'
+            b'"level":"admin","role":"operator"}\n')
+        self.assertIn("token", answer)
+        ((ip, user),) = server.authorization.issued
+        p = muon_access_policy.resolve_principal(None, ip, user, "open")
+        assert p is not None
+        self.assertEqual(p.level, muon_access_policy.MEMBER)
+
+    async def test_new_link_owner_muon_role_is_stored_and_admin(self) -> None:
+        answer, server = await self._ask(
+            b'{"client":"ab12","principal":"acct:sam","level":"admin",'
+            b'"role":"operator","muon_role":"owner"}\n')
+        self.assertIn("token", answer)
+        ((ip, user),) = server.authorization.issued
+        self.assertEqual(user.muon_role, "owner")
+        p = muon_access_policy.resolve_principal(None, ip, user, "open")
+        assert p is not None
+        self.assertEqual(p.level, muon_access_policy.ADMIN)
 
     async def test_a_network_request_naming_nobody_is_the_least_there_is(
         self,

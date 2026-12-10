@@ -693,8 +693,7 @@ class TestTheHeatRow:
                        "TEMPERATURE_WAIT SENSOR=extruder MINIMUM=190"):
             assert [a.name for a in policy.gcode_actions(script)] == [
                 "heat"], script
-        for script in ("G28", "G1 X10", "M106 S255", "TURN_OFF_HEATERS",
-                       "LOAD_FILAMENT"):
+        for script in ("G28", "G1 X10", "M106 S255", "TURN_OFF_HEATERS"):
             assert [a.name for a in policy.gcode_actions(script)] == [
                 "motion"], script
 
@@ -751,7 +750,7 @@ class TestClassification:
     def test_an_unknown_macro_is_the_console(self):
         assert [a.name for a in policy.gcode_actions("MY_MACRO")] == ["console"]
         assert [a.name for a in policy.gcode_actions("LOAD_FILAMENT")] == [
-            "motion"]
+            "filament"]
 
     def test_gcode_parsing(self):
         assert policy.gcode_commands(
@@ -1255,3 +1254,620 @@ class TestTheSettings:
             asyncio.run(api.request({"entry": "protected"}, RequestType.POST,
                                     HTTP, LAN, TRUSTED_USER))
         assert str(err.value).startswith("access-denied:protection:")
+
+
+# ---------------------------------------------------------------------------
+# KAN-9580 (D-307): a gateway Operator is never admin
+# ---------------------------------------------------------------------------
+
+ADMIN_ROWS = (
+    "system", "updates", "console", "protection", "wifi", "hotspot",
+    "files_others", "rename", "timezone", "dev_mode_request", "calibration",
+    "config",
+)
+
+
+def _claims(level: str = "admin", role: str = "operator",
+            muon_role: Any = None, may_edit: bool = False,
+            home: bool = True) -> policy.Principal:
+    user = GatewayUser(
+        "muon-link:0123456789abcdef", "", source="muon_gateway",
+        principal="acct:sam", access_level=level, access_role=role,
+        access_home=home, may_edit_calibration=may_edit, muon_role=muon_role,
+    )
+    return policy._gateway_principal(user)
+
+
+class TestTheOperatorClamp:
+    """Owner and Operator both arrive as level admin, role operator. Only the
+    owner evidence (muon_role=owner, or the legacy may_edit_calibration)
+    keeps admin; any other admin-level Operator is capped at MEMBER."""
+
+    def test_owner_new_form_is_admin(self):
+        who = _claims(muon_role="owner", may_edit=True)
+        assert who.level == policy.ADMIN
+
+    def test_owner_new_form_without_the_legacy_claim_is_still_admin(self):
+        assert _claims(muon_role="owner").level == policy.ADMIN
+
+    def test_skew_old_muon_link_new_moonraker_owner_is_not_clamped(self):
+        # legacy owner: level admin, role operator, may_edit_calibration,
+        # no muon_role
+        assert _claims(may_edit=True).level == policy.ADMIN
+
+    def test_skew_old_muon_link_new_moonraker_operator_is_member(self):
+        who = _claims()
+        assert who.level == policy.MEMBER and who.role == policy.OPERATOR
+
+    def test_skew_new_muon_link_operator_is_member(self):
+        assert _claims(muon_role="operator").level == policy.MEMBER
+
+    def test_skew_new_muon_link_operator_with_the_legacy_claim_is_member(self):
+        who = _claims(muon_role="operator", may_edit=True)
+        assert who.level == policy.MEMBER and not who.may_edit_calibration
+
+    @pytest.mark.parametrize("muon_role", ["viewer", "support"])
+    def test_other_known_roles_are_never_above_member(self, muon_role):
+        who = _claims(muon_role=muon_role, may_edit=True)
+        assert who.level == policy.MEMBER and not who.may_edit_calibration
+
+    def test_a_muon_viewer_is_a_viewer(self):
+        assert _claims(muon_role="viewer").role == policy.VIEWER
+
+    @pytest.mark.parametrize("muon_role", ["root", "", "OWNER", "admin"])
+    def test_skew_unknown_muon_role_is_the_least(self, muon_role):
+        who = _claims(muon_role=muon_role, may_edit=True)
+        assert who.level == policy.SIGNED_OUT_GUEST
+        assert who.role == policy.VIEWER and not who.may_edit_calibration
+
+    def test_a_non_string_muon_role_is_the_least(self):
+        from moonraker.components.muon_gateway import parse_principal
+        for bad in ("1", "null", "true", '["owner"]', '{"a":1}'):
+            fields = parse_principal((
+                '{"client":"ab","level":"admin","role":"operator",'
+                '"may_edit_calibration":true,"muon_role":%s}' % bad).encode())
+            user = GatewayUser("muon-link:ab", "", source="muon_gateway",
+                               **fields)
+            who = policy._gateway_principal(user)
+            assert who.level == policy.SIGNED_OUT_GUEST, bad
+
+    def test_the_clamp_never_raises_a_lower_level(self):
+        assert _claims(level="signed_in_guest").level == policy.SIGNED_IN_GUEST
+        assert _claims(level="member").level == policy.MEMBER
+
+    def test_a_viewer_role_without_muon_role_is_untouched(self):
+        who = _claims(role="viewer")
+        assert who.level == policy.ADMIN and who.role == policy.VIEWER
+
+    def test_muon_role_is_carried_through_the_gateway_parse(self):
+        from moonraker.components.muon_gateway import parse_principal
+        fields = parse_principal(
+            b'{"client":"ab","level":"admin","role":"operator",'
+            b'"muon_role":"owner"}')
+        assert fields["muon_role"] == "owner"
+        assert "muon_role" not in parse_principal(
+            b'{"client":"ab","level":"admin","role":"operator"}')
+
+    def test_muon_role_needs_a_level_and_a_role(self):
+        from moonraker.components.muon_gateway import parse_principal
+        with pytest.raises(ValueError):
+            parse_principal(b'{"client":"ab","muon_role":"owner"}')
+
+    @pytest.mark.parametrize("owner", [policy.OWNER_ACCOUNT,
+                                       policy.OWNER_ORGANISATION])
+    @pytest.mark.parametrize("preset", ["relaxed", "standard", "strict"])
+    @pytest.mark.parametrize("who", [
+        _claims(), _claims(muon_role="operator"),
+        _claims(muon_role="operator", may_edit=True),
+        _claims(muon_role="viewer"), _claims(muon_role="support"),
+    ], ids=["legacy-operator", "new-operator", "operator+claim", "viewer",
+            "support"])
+    def test_a_clamped_operator_is_refused_every_admin_row(
+        self, who, owner, preset
+    ):
+        # OWNER_ACCOUNT lifts a MEMBER row to ADMIN as the *requirement*;
+        # a MEMBER principal is below it, so the promotion cannot lift them.
+        st = state(owner=owner, preset=preset)
+        for row in ADMIN_ROWS:
+            action = policy.ACTIONS[row]
+            required = policy.required_level(action, st)
+            if required < policy.ADMIN:
+                # not an admin row here (e.g. wifi is a MEMBER row under an
+                # organisation owner): MEMBER may do it by the table
+                # (or relaxed lowers it further, for everyone)
+                assert required <= policy.MEMBER, row
+                continue
+            assert not policy.decide_action(action, who, st).allowed, (
+                row, owner, preset)
+
+    def test_the_admin_rows_are_admin_in_standard_and_control_owner_passes(
+        self
+    ):
+        st = state(owner=policy.OWNER_ACCOUNT, preset="standard")
+        owner = _claims(muon_role="owner", may_edit=True)
+        for row in ADMIN_ROWS:
+            action = policy.ACTIONS[row]
+            assert policy.required_level(action, st) == policy.ADMIN, row
+            assert policy.decide_action(action, owner, st).allowed, row
+
+    def test_an_account_owned_member_row_is_admin_for_a_clamped_operator(self):
+        # files_others is MEMBER under relaxed; with an account owner the
+        # requirement becomes ADMIN, which a clamped Operator does not meet.
+        st = state(owner=policy.OWNER_ACCOUNT, preset="relaxed")
+        action = policy.ACTIONS["files_others"]
+        assert policy.required_level(action, st) == policy.ADMIN
+        assert not policy.decide_action(action, _claims(), st).allowed
+
+
+class TestTheOperatorKeepsItsRows:
+    """KAN-9580 option (a): a clamped gateway Operator keeps print, files,
+    motion and heat under every preset and owner type (including the account
+    owner's MEMBER-to-ADMIN reading) and gets no admin row anywhere."""
+
+    KEPT = ("print", "files", "motion", "heat", "filament")
+    OWNERS = (policy.OWNER_ACCOUNT, policy.OWNER_ORGANISATION,
+              policy.OWNER_NONE)
+    PRESETS = ("relaxed", "standard", "strict")
+
+    def _allowed(self, who, row, owner, preset, entry="protected"):
+        st = state(owner=owner, preset=preset, entry=entry)
+        return policy.decide_action(policy.ACTIONS[row], who, st).allowed
+
+    @pytest.mark.parametrize("owner", OWNERS)
+    @pytest.mark.parametrize("preset", PRESETS)
+    @pytest.mark.parametrize("entry", ["open", "protected"])
+    @pytest.mark.parametrize("form", ["legacy", "new"])
+    def test_operator_keeps_its_rows_and_gets_no_admin_row(
+        self, owner, preset, entry, form
+    ):
+        who = _claims() if form == "legacy" else _claims(muon_role="operator")
+        assert who.clamped_operator and who.level == policy.MEMBER
+        for row in self.KEPT:
+            assert self._allowed(who, row, owner, preset, entry), (row,)
+        for row in policy.OPERATOR_DENIED:
+            assert not self._allowed(who, row, owner, preset, entry), (row,)
+        # Filament has no row of its own: LOAD_FILAMENT and UNLOAD_FILAMENT
+        # are classified as `motion` (GCODE_MOTION), so the Operator keeps
+        # them with it.
+        st = state(owner=owner, preset=preset, entry=entry)
+        for script in ("LOAD_FILAMENT", "UNLOAD_FILAMENT", "M104 S200"):
+            for action in policy.gcode_actions(script):
+                assert action.name in policy.OPERATOR_ROWS, script
+                assert policy.decide_action(action, who, st).allowed, script
+
+    def test_the_denied_rows_are_the_admin_rows(self):
+        assert set(policy.OPERATOR_DENIED) == set(ADMIN_ROWS)
+
+    @pytest.mark.parametrize("owner", OWNERS)
+    @pytest.mark.parametrize("preset", PRESETS)
+    def test_owner_is_unaffected(self, owner, preset):
+        who = _claims(muon_role="owner", may_edit=True)
+        assert not who.clamped_operator
+        st = state(owner=owner, preset=preset)
+        for row in self.KEPT + ADMIN_ROWS:
+            action = policy.ACTIONS[row]
+            if row == "dev_mode_request" or action.panel_only:
+                continue
+            assert policy.decide_action(action, who, st).allowed == (
+                policy.required_level(action, st) <= policy.ADMIN), row
+
+    @pytest.mark.parametrize("owner", OWNERS)
+    @pytest.mark.parametrize("preset", PRESETS)
+    def test_viewer_does_none_of_them(self, owner, preset):
+        for who in (_claims(muon_role="viewer"),
+                    _claims(level="admin", role="viewer", may_edit=True)):
+            for row in self.KEPT + ADMIN_ROWS:
+                assert not self._allowed(who, row, owner, preset), row
+
+    def test_the_operator_rows_are_not_a_gateway_claim_for_others(self):
+        # a non-gateway MEMBER keeps the table, account promotion included
+        st = state(owner=policy.OWNER_ACCOUNT, preset="standard")
+        member = policy.Principal(
+            "home", "h", policy.MEMBER, policy.OPERATOR, True, True)
+        assert not policy.decide_action(
+            policy.ACTIONS["motion"], member, st).allowed
+
+
+class TestTheRealOwnerIsNeverClamped:
+    """KAN-9580: the clamp is for Operators only. Both forms of the Owner
+    reach the same rows as any ADMIN principal, under every preset and owner
+    type."""
+
+    OWNERS = (policy.OWNER_ACCOUNT, policy.OWNER_ORGANISATION,
+              policy.OWNER_NONE)
+
+    @pytest.mark.parametrize("who", [
+        _claims(may_edit=True),
+        _claims(muon_role="owner", may_edit=True),
+        _claims(muon_role="owner"),
+    ], ids=["legacy-owner", "new-owner", "new-owner-no-legacy-claim"])
+    def test_the_owner_holds_admin_and_is_not_clamped(self, who):
+        assert who.level == policy.ADMIN and not who.clamped_operator
+
+    @pytest.mark.parametrize("owner", OWNERS)
+    @pytest.mark.parametrize("preset", ["relaxed", "standard", "strict"])
+    @pytest.mark.parametrize("who", [
+        _claims(may_edit=True),
+        _claims(muon_role="owner", may_edit=True),
+    ], ids=["legacy-owner", "new-owner"])
+    def test_the_owner_is_allowed_every_row_an_admin_is(
+        self, who, owner, preset
+    ):
+        admin = policy.Principal(
+            "gateway", "a", policy.ADMIN, policy.OPERATOR, True, True, True)
+        st = state(owner=owner, preset=preset)
+        for name, action in policy.ACTIONS.items():
+            if action.panel_only:
+                continue
+            assert (policy.decide_action(action, who, st).allowed
+                    == policy.decide_action(action, admin, st).allowed), name
+        for name in ADMIN_ROWS + ("print", "files", "motion", "heat"):
+            action = policy.ACTIONS[name]
+            if policy.required_level(action, st) <= policy.ADMIN:
+                assert policy.decide_action(action, who, st).allowed, name
+
+
+def _plain(level: int, home: bool = True) -> policy.Principal:
+    """What the base (#108) makes of a role-operator gateway principal: the
+    level as sent, no clamp."""
+    return policy.Principal(
+        "gateway", "acct:sam", level, policy.OPERATOR, home, True, False)
+
+
+ALL_OWNERS = (policy.OWNER_ACCOUNT, policy.OWNER_ORGANISATION,
+              policy.OWNER_NONE, policy.OWNER_UNKNOWN)
+ALL_PRESETS = ("relaxed", "standard", "strict")
+ALL_ENTRIES = ("open", "protected")
+
+
+class TestOnlyALoweredOperatorIsClamped:
+    """muon-link also sends role operator at MEMBER and guest levels. The
+    clamp must not touch them: they decide exactly as at base on every row."""
+
+    @pytest.mark.parametrize("level", ["member", "signed_in_guest",
+                                       "signed_out_guest"])
+    @pytest.mark.parametrize("form", [None, "operator"])
+    @pytest.mark.parametrize("home", [True, False])
+    def test_a_member_or_guest_operator_is_unchanged_on_every_row(
+        self, level, form, home
+    ):
+        who = _claims(level=level, muon_role=form, home=home)
+        assert not who.clamped_operator
+        base = _plain(policy.PRINCIPAL_LEVELS[level], home)
+        for owner in ALL_OWNERS:
+            for preset in ALL_PRESETS:
+                for entry in ALL_ENTRIES:
+                    st = state(owner=owner, preset=preset, entry=entry)
+                    for name, action in policy.ACTIONS.items():
+                        got = policy.decide_action(action, who, st)
+                        want = policy.decide_action(action, base, st)
+                        assert (got.allowed, got.required) == (
+                            want.allowed, want.required), (
+                            name, level, owner, preset, entry)
+
+    def test_only_an_admin_level_operator_is_flagged(self):
+        assert _claims().clamped_operator
+        assert _claims(muon_role="operator").clamped_operator
+        assert not _claims(muon_role="owner").clamped_operator
+        assert not _claims(may_edit=True).clamped_operator
+
+
+class TestTheClampNeverEasesWhatTheOwnerHas:
+    @pytest.mark.parametrize("preset", ALL_PRESETS)
+    @pytest.mark.parametrize("entry", ALL_ENTRIES)
+    def test_with_the_owner_unknown_the_operator_is_never_above_the_owner(
+        self, preset, entry
+    ):
+        st = state(owner=policy.OWNER_UNKNOWN, preset=preset, entry=entry)
+        owner = _claims(muon_role="owner", may_edit=True)
+        operator = _claims()
+        for name, action in policy.ACTIONS.items():
+            if policy.decide_action(action, operator, st).allowed:
+                assert policy.decide_action(action, owner, st).allowed, name
+
+    @pytest.mark.parametrize("owner", [policy.OWNER_ACCOUNT,
+                                       policy.OWNER_ORGANISATION])
+    def test_a_member_override_keeps_the_operator_a_row(self, owner):
+        st = state(owner=owner, overrides={"motion": policy.MEMBER})
+        for row in ("motion", "heat"):
+            assert policy.decide_action(
+                policy.ACTIONS[row], _claims(), st).allowed, row
+
+    @pytest.mark.parametrize("owner", [policy.OWNER_ACCOUNT,
+                                       policy.OWNER_ORGANISATION])
+    def test_an_admin_override_still_refuses_the_operator(self, owner):
+        st = state(owner=owner, overrides={"motion": policy.ADMIN})
+        for row in ("motion", "heat"):
+            assert not policy.decide_action(
+                policy.ACTIONS[row], _claims(), st).allowed, row
+        assert policy.decide_action(
+            policy.ACTIONS["motion"], _claims(muon_role="owner"), st).allowed
+
+    @pytest.mark.parametrize("entry", ALL_ENTRIES)
+    @pytest.mark.parametrize("preset", ALL_PRESETS)
+    @pytest.mark.parametrize("owner", [policy.OWNER_ACCOUNT,
+                                       policy.OWNER_ORGANISATION,
+                                       policy.OWNER_NONE])
+    def test_the_operator_can_always_watch(self, owner, preset, entry):
+        st = state(owner=owner, preset=preset, entry=entry)
+        for row in ("read", "ui_settings"):
+            assert policy.decide_action(
+                policy.ACTIONS[row], _claims(), st).allowed, row
+
+
+class TestTheFilamentRow:
+    #: The exact lines MuonUI sends (screens/filament.ts, #234/#242).
+    SETUP_FLOW = (
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA\"'\n"
+        "SAVE_VARIABLE VARIABLE=muon_material_colour VALUE='\"2F63C6\"'\n"
+        "FILAMENT_INSERT_FLOW")
+    UNLOAD_THEN_INSERT = "UNLOAD_FILAMENT TEMP=215\nFILAMENT_INSERT_FLOW"
+    MACROS = (
+        "LOAD_FILAMENT", "UNLOAD_FILAMENT", "M600", "CUT_FILAMENT",
+        "FILAMENT_INSERT_FLOW", "FILAMENT_INSERT_CANCEL",
+        "FILAMENT_INSERT_FULL_PURGE", "FILAMENT_INSERT_FULL_PURGE_GATE",
+        "FILAMENT_INSERT_GRAB_MORE", "FILAMENT_INSERT_LOAD_FAILED_PROMPT",
+        "FILAMENT_INSERT_MODE_PROMPT", "FILAMENT_INSERT_QUICK_LOAD",
+        "FILAMENT_INSERT_SENSORLESS_LOAD", "FILAMENT_INSERT_SENSORLESS_RESULT")
+
+    def _ok(self, script, who, st):
+        return all(policy.decide_action(a, who, st).allowed
+                   for a in policy.gcode_actions(script))
+
+    @pytest.mark.parametrize("macro", MACROS)
+    def test_each_filament_macro_is_the_filament_row(self, macro):
+        assert [a.name for a in policy.gcode_actions(macro)] == ["filament"]
+
+    def test_m600_and_cut_filament_are_no_longer_console(self):
+        for macro in ("M600", "CUT_FILAMENT"):
+            assert [a.name for a in policy.gcode_actions(macro)] == [
+                "filament"]
+
+    def test_the_levels_per_preset(self):
+        row = policy.ACTIONS["filament"]
+        assert [policy.LEVEL_NAMES[row.level_for(p)] for p in ALL_PRESETS] == [
+            "signed_out_guest", "admin", "admin"]
+
+    def test_the_material_variables_are_filament_any_other_is_console(self):
+        assert [a.name for a in policy.gcode_actions(
+            "SAVE_VARIABLE VARIABLE=other VALUE=1")] == ["console"]
+        assert [a.name for a in policy.gcode_actions(
+            "SAVE_VARIABLE VARIABLE=muon_material VALUE=1 X=2")] == ["console"]
+
+    @pytest.mark.parametrize("script", [SETUP_FLOW, UNLOAD_THEN_INSERT])
+    @pytest.mark.parametrize("owner", [policy.OWNER_ACCOUNT,
+                                       policy.OWNER_ORGANISATION,
+                                       policy.OWNER_NONE])
+    @pytest.mark.parametrize("preset", ALL_PRESETS)
+    @pytest.mark.parametrize("entry", ALL_ENTRIES)
+    def test_the_set_up_flow_is_the_operators_and_the_owners(
+        self, script, owner, preset, entry
+    ):
+        st = state(owner=owner, preset=preset, entry=entry)
+        assert self._ok(script, _claims(), st)
+        assert self._ok(script, _claims(muon_role="operator"), st)
+        owner_p = _claims(muon_role="owner", may_edit=True)
+        legacy_owner = _claims(may_edit=True)
+        if all(policy.required_level(a, st) <= policy.ADMIN
+               for a in policy.gcode_actions(script)):
+            assert self._ok(script, owner_p, st)
+            assert self._ok(script, legacy_owner, st)
+
+    @pytest.mark.parametrize("script", [SETUP_FLOW, UNLOAD_THEN_INSERT,
+                                        "FILAMENT_INSERT_FLOW"])
+    @pytest.mark.parametrize("owner", [policy.OWNER_ACCOUNT,
+                                       policy.OWNER_ORGANISATION])
+    def test_a_member_is_refused_the_flow_under_the_default_preset(
+        self, script, owner
+    ):
+        st = state(owner=owner, entry="protected")  # Standard by default
+        assert policy.effective_preset(st) == "standard"
+        member = _plain(policy.MEMBER)
+        assert not self._ok(script, member, st)
+
+    def test_a_filament_line_cannot_smuggle_a_console_command(self):
+        # every line is classified and every action must be allowed
+        script = "FILAMENT_INSERT_FLOW\nSET_KINEMATIC_POSITION Z=0"
+        names = [a.name for a in policy.gcode_actions(script)]
+        assert names == ["filament", "console"]
+        st = state(owner=policy.OWNER_ORGANISATION)
+        assert not self._ok(script, _claims(), st)
+        assert not self._ok("M600\nFIRMWARE_RESTART_X\nCUT_FILAMENT",
+                            _claims(), st)
+        # ';' starts a comment in G-code, so what follows is not a command
+        assert [a.name for a in policy.gcode_actions(
+            "M600 ; SET_KINEMATIC_POSITION Z=0")] == ["filament"]
+
+
+class TestKlipperLineSplitting:
+    """Klipper splits a script on newline only. A line with a control or
+    non-ASCII character is not read as filament (or anything else): it is the
+    console's, so the first command word cannot hide a second."""
+
+    SEP = ["\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029", "\x00"]
+
+    @pytest.mark.parametrize("sep", SEP)
+    def test_an_injected_line_is_console_for_a_guest_and_an_operator(self, sep):
+        script = ("SAVE_VARIABLE VARIABLE=muon_material VALUE=" + sep
+                  + "G4=x VARIABLE=evil VALUE=1")
+        assert [a.name for a in policy.gcode_actions(script)] == ["console"]
+        for who in (_claims(level="signed_out_guest", role="operator"),
+                    _claims()):
+            for owner in (policy.OWNER_ACCOUNT, policy.OWNER_ORGANISATION):
+                st = state(owner=owner, entry="protected", preset="relaxed")
+                assert not all(
+                    policy.decide_action(a, who, st).allowed
+                    for a in policy.gcode_actions(script))
+
+    @pytest.mark.parametrize("sep", SEP)
+    def test_a_filament_line_with_a_separator_is_console(self, sep):
+        for script in ("M600" + sep + "SET_KINEMATIC_POSITION Z=0",
+                       "G1 X1" + sep + "SET_KINEMATIC_POSITION Z=0"):
+            assert [a.name for a in policy.gcode_actions(script)] == [
+                "console"], repr(script)
+
+    def test_a_trailing_cr_and_a_tab_are_fine(self):
+        assert [a.name for a in policy.gcode_actions(
+            "G28\r\nM600\r\n")] == ["motion", "filament"]
+        assert [a.name for a in policy.gcode_actions("M600\t")] == ["filament"]
+
+    def test_a_control_character_in_a_comment_is_only_a_comment(self):
+        assert [a.name for a in policy.gcode_actions(
+            "M600 ; caf\u00e9\x85")] == ["filament"]
+
+    def test_non_ascii_before_the_comment_is_console(self):
+        assert [a.name for a in policy.gcode_actions("M117 caf\u00e9")] == [
+            "console"]
+
+    @pytest.mark.parametrize("script", [
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA\"' VARIABLE=evil "
+        "VALUE=1",
+        "SAVE_VARIABLE VARIABLE=muon_material VARIABLE=evil VALUE='\"PLA\"'",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA\"' VALUE='\"X\"'",
+        "SAVE_VARIABLE variable=evil VALUE='\"PLA\"'",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA\"' EXTRA=1",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA PRO\"'",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"\"'",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE=PLA",
+        "SAVE_VARIABLE VARIABLE=muon_material_colour VALUE='\"12345\"'",
+        "SAVE_VARIABLE VARIABLE=mesh_valid VALUE='\"PLA\"'",
+        "SAVE_VARIABLE  VARIABLE=muon_material VALUE='\"PLA\"'",
+    ])
+    def test_save_variable_must_be_exactly_the_one_the_panel_sends(self, script):
+        assert [a.name for a in policy.gcode_actions(script)] == ["console"]
+
+    def test_the_forms_the_panel_sends_are_filament(self):
+        for script in (
+            "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA\"'",
+            "SAVE_VARIABLE VARIABLE=muon_material_colour VALUE='\"2F63C6\"'",
+            "SAVE_VARIABLE VARIABLE=muon_material_colour "
+            "VALUE='\"#2F63C6\"'",
+        ):
+            assert [a.name for a in policy.gcode_actions(script)] == [
+                "filament"], script
+
+
+class TestMuonSetFilament:
+    OK = [
+        'MUON_SET_FILAMENT MATERIAL=PETG SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA COLOUR="#E8A53B" SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA COLOUR="#E8A53B" NAME="Prusament '
+        'PLA (Galaxy)" SOURCE=user',
+        "MUON_CLEAR_FILAMENT",
+        "LOAD_FILAMENT_PROMPT",
+    ]
+    BAD = [
+        'MUON_SET_FILAMENT MATERIAL=PLA SOURCE=user EVIL=1',
+        'MUON_SET_FILAMENT MATERIAL=PLA MATERIAL=PETG SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA SOURCE=spool',
+        'MUON_SET_FILAMENT MATERIAL=PLA PRO SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLAPLAPLAPLAPLAPLA SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA COLOUR="red" SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA NAME="a" SOURCE="user" X="1',
+        'MUON_SET_FILAMENT MATERIAL=PLA NAME="a\'b" SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA NAME="x" NAME="y" SOURCE=user',
+        'MUON_CLEAR_FILAMENT ALL=1',
+        'MUON_SET_FILAMENT MATERIAL=PLA\rSET_KINEMATIC_POSITION Z=0',
+    ]
+
+    @pytest.mark.parametrize("script", OK)
+    def test_what_the_panel_sends_is_filament(self, script):
+        assert [a.name for a in policy.gcode_actions(script)] == ["filament"]
+
+    @pytest.mark.parametrize("script", BAD)
+    def test_anything_else_is_the_console(self, script):
+        assert [a.name for a in policy.gcode_actions(script)] == ["console"]
+
+    def test_the_operator_may_set_filament_a_member_may_not(self):
+        st = state(owner=policy.OWNER_ACCOUNT)
+        script = self.OK[1]
+        assert all(policy.decide_action(a, _claims(), st).allowed
+                   for a in policy.gcode_actions(script))
+        assert not all(policy.decide_action(a, _plain(policy.MEMBER), st).allowed
+                       for a in policy.gcode_actions(script))
+
+
+class TestTheFilamentRowFollowsMotionAndConsole:
+    @pytest.mark.parametrize("overrides,level", [
+        ({"motion": policy.ADMIN}, policy.ADMIN),
+        ({"console": policy.ADMIN}, policy.ADMIN),
+        ({"motion": policy.MEMBER, "console": policy.ADMIN}, policy.ADMIN),
+        ({"motion": policy.MEMBER}, policy.MEMBER),
+        ({"console": policy.MEMBER}, policy.MEMBER),
+        ({"motion": policy.ADMIN, "filament": policy.MEMBER}, policy.MEMBER),
+    ])
+    def test_the_override_fallback(self, overrides, level):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="relaxed",
+                   overrides=overrides)
+        assert policy.required_level(policy.ACTIONS["filament"], st) == level
+
+    def test_a_stricter_override_refuses_the_operator_too(self):
+        st = state(owner=policy.OWNER_ORGANISATION,
+                   overrides={"console": policy.ADMIN})
+        assert not policy.decide_action(
+            policy.ACTIONS["filament"], _claims(), st).allowed
+
+
+class TestAPartlyOverriddenFilamentRowIsNotOpened:
+    """An override on one source row must not read the other, unset, source
+    as open: its preset default still counts."""
+
+    @pytest.mark.parametrize("preset", ["standard", "strict"])
+    @pytest.mark.parametrize("owner", [policy.OWNER_ORGANISATION,
+                                       policy.OWNER_ACCOUNT])
+    @pytest.mark.parametrize("level", [policy.MEMBER, policy.SIGNED_OUT_GUEST])
+    @pytest.mark.parametrize("source", ["motion", "console"])
+    def test_a_member_is_refused_filament(self, preset, owner, level, source):
+        st = state(owner=owner, preset=preset, overrides={source: level})
+        assert policy.required_level(
+            policy.ACTIONS["filament"], st) == policy.ADMIN
+        for script in ("M600", "CUT_FILAMENT", "FILAMENT_INSERT_FLOW"):
+            assert not all(
+                policy.decide_action(a, _plain(policy.MEMBER), st).allowed
+                for a in policy.gcode_actions(script)), script
+
+    def test_relaxed_follows_the_overridden_row(self):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="relaxed",
+                   overrides={"motion": policy.MEMBER})
+        assert policy.required_level(
+            policy.ACTIONS["filament"], st) == policy.MEMBER
+
+    def test_an_explicit_filament_override_still_wins(self):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="standard",
+                   overrides={"motion": policy.MEMBER,
+                              "filament": policy.MEMBER})
+        assert policy.required_level(
+            policy.ACTIONS["filament"], st) == policy.MEMBER
+
+
+class TestTheOperatorKeepsFilamentUnderLooseOverrides:
+    @pytest.mark.parametrize("preset", ["standard", "strict"])
+    @pytest.mark.parametrize("owner", [policy.OWNER_ORGANISATION,
+                                       policy.OWNER_ACCOUNT])
+    @pytest.mark.parametrize("overrides", [
+        {"motion": policy.SIGNED_OUT_GUEST}, {"motion": policy.MEMBER},
+        {"console": policy.MEMBER},
+    ])
+    def test_kept_when_the_owner_loosens_a_source_row(
+        self, preset, owner, overrides
+    ):
+        st = state(owner=owner, preset=preset, overrides=overrides)
+        assert policy.decide_action(
+            policy.ACTIONS["filament"], _claims(), st).allowed
+
+    @pytest.mark.parametrize("preset", ["relaxed", "standard", "strict"])
+    @pytest.mark.parametrize("overrides", [
+        {"motion": policy.ADMIN}, {"console": policy.ADMIN},
+        {"filament": policy.ADMIN},
+    ])
+    def test_refused_when_the_owner_sets_admin(self, preset, overrides):
+        st = state(owner=policy.OWNER_ORGANISATION, preset=preset,
+                   overrides=overrides)
+        assert not policy.decide_action(
+            policy.ACTIONS["filament"], _claims(), st).allowed
+
+    def test_a_member_is_still_refused_with_a_loosened_source(self):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="standard",
+                   overrides={"motion": policy.SIGNED_OUT_GUEST})
+        assert not policy.decide_action(
+            policy.ACTIONS["filament"], _plain(policy.MEMBER), st).allowed

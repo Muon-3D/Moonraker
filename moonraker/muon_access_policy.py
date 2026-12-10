@@ -100,6 +100,11 @@ OPERATOR = "operator"
 VIEWER = "viewer"
 ROLES = (OPERATOR, VIEWER)
 
+#: KAN-9580: the muon-link account roles a gateway token's `muon_role` claim
+#: may name. Only the owner may be admin over a relay.
+MUON_ROLE_OWNER = "owner"
+MUON_ROLES_BELOW_OWNER = ("operator", "viewer", "support")
+
 ENTRY_OPEN = "open"
 ENTRY_PROTECTED = "protected"
 ENTRIES = (ENTRY_OPEN, ENTRY_PROTECTED)
@@ -163,6 +168,9 @@ class Action:
     #: it follows that row's, so a setting made before the split still
     #: covers everything it covered (KAN-878).
     inherits: Optional[str] = None
+    #: Rows this one was split from, when more than one: until it has an
+    #: override of its own it takes the STRICTER of theirs (KAN-9580).
+    inherits_max: Tuple[str, ...] = ()
     #: A gateway principal (muon-link) may do it only if its token carries
     #: this claim as True. A missing claim is False. Callers that are not
     #: gateway principals follow the level alone (KAN-9561).
@@ -200,6 +208,16 @@ _ROWS = (
     # Gate 3 has to be able to tell the two apart. Turning heaters off stays
     # in motion, and macros that heat (LOAD_FILAMENT) are motion too.
     _A("heat", SIGNED_OUT_GUEST, MEMBER, MEMBER, inherits="motion"),
+    # Loading, unloading and changing filament, and the set-up insert flow
+    # (KAN-9580, cos 793). Split out of motion and console. Open to anyone
+    # admitted under Relaxed (as motion is); under Standard and Strict only
+    # the owner and an admin, so that no Member gains the insert flow under
+    # the default preset. A gateway Operator keeps it (OPERATOR_ROWS).
+    # Split from motion and console: with no override of its own it takes the
+    # stricter of theirs, so an owner's setting on either still covers the
+    # commands that moved here.
+    _A("filament", SIGNED_OUT_GUEST, ADMIN, ADMIN,
+       inherits_max=("motion", "console")),
     # Delete or reprint others' files
     _A("files_others", MEMBER, ADMIN, ADMIN),
     # Raw G-code console
@@ -399,6 +417,15 @@ def _override(action: Action, state: AccessState) -> Optional[int]:
         return state.overrides[action.name]
     if action.inherits is not None:
         return state.overrides.get(action.inherits)
+    if any(name in state.overrides for name in action.inherits_max):
+        # The owner has changed a row this one was split from. Take the
+        # stricter of every source row as it stands now (its override, else
+        # its preset default) and of this row's own default, so a source
+        # that is merely unset is not read as open.
+        preset = effective_preset(state)
+        return max(
+            [state.overrides.get(name, ACTIONS[name].level_for(preset))
+             for name in action.inherits_max] + [action.level_for(preset)])
     return None
 
 
@@ -475,6 +502,9 @@ class Principal:
     identified: bool
     #: Gateway only: the token's `may_edit_calibration` claim (KAN-9561).
     may_edit_calibration: bool = False
+    #: Gateway only (KAN-9580): an Operator, clamped to MEMBER, who gets the
+    #: Operator's rows (OPERATOR_ROWS) and none of OPERATOR_DENIED.
+    clamped_operator: bool = False
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -492,6 +522,49 @@ INTERNAL_PRINCIPAL = Principal(
 )
 
 
+#: KAN-9580: what a clamped gateway Operator may do: print, heat and move,
+#: filament, its own files, and watch (read, ui_settings). Kept under every
+#: preset and owner type, including the account owner's MEMBER-to-ADMIN
+#: reading in required_level.
+OPERATOR_ROWS = frozenset((
+    "print", "files", "motion", "heat", "filament", "read", "ui_settings",
+))
+#: What it may never do (D-307: no admin rows over any transport), under every
+#: preset and owner type, however low a preset puts the row.
+OPERATOR_DENIED = frozenset((
+    "system", "updates", "console", "protection", "wifi", "hotspot",
+    "files_others", "rename", "timezone", "dev_mode_request", "calibration",
+    "config",
+))
+
+
+def _explicit_override(action: Action, state: AccessState) -> Optional[int]:
+    """Only what the owner actually set for the row: its own override, else
+    its parent's, else the highest override set on a row it was split from.
+    Unlike _override, a source row's preset default never counts."""
+    if action.name in state.overrides:
+        return state.overrides[action.name]
+    if action.inherits is not None:
+        return state.overrides.get(action.inherits)
+    set_on_sources = [state.overrides[name] for name in action.inherits_max
+                      if name in state.overrides]
+    return max(set_on_sources) if set_on_sources else None
+
+
+def _operator_required(action: Action, required: int, state: AccessState) -> int:
+    """`required` as a clamped Operator meets it. Never easier than the Owner
+    has it in the same state: a row that is the panel's (owner not known yet)
+    stays the panel's, and an override above MEMBER that the owner set on the
+    row itself still refuses the Operator."""
+    if action.name in OPERATOR_DENIED:
+        return max(required, ADMIN)
+    if action.name in OPERATOR_ROWS and required < PANEL:
+        override = _explicit_override(action, state)
+        if override is None or override <= MEMBER:
+            return min(required, MEMBER)
+    return required
+
+
 def _gateway_principal(user: Any) -> Principal:
     level_name = getattr(user, "access_level", None)
     role = getattr(user, "access_role", None)
@@ -500,6 +573,8 @@ def _gateway_principal(user: Any) -> Principal:
     )
     home = getattr(user, "access_home", False) is True
     may_edit = getattr(user, "may_edit_calibration", False) is True
+    muon_role = getattr(user, "muon_role", None)
+    clamped_operator = False
     if level_name is None and role is None:
         # KAN-877: a muon-link that sends no principal is nobody in
         # particular, so it fails closed to the least there is: a signed-out
@@ -512,7 +587,32 @@ def _gateway_principal(user: Any) -> Principal:
     level = PRINCIPAL_LEVELS.get(level_name or "", SIGNED_OUT_GUEST)
     if role not in ROLES:
         role = VIEWER
-    return Principal("gateway", name, level, role, home, True, may_edit)
+    # KAN-9580 (D-307): muon-link forwards an Owner and an Operator both as
+    # level admin, role operator. Only an Owner may be admin over a relay.
+    if muon_role is not None:
+        # New muon-link: the `muon_role` claim says who this is.
+        if muon_role == MUON_ROLE_OWNER:
+            pass
+        elif muon_role in MUON_ROLES_BELOW_OWNER:
+            # operator, viewer, support: never above MEMBER, and never the
+            # calibration claim, whatever else the token carries.
+            # Only an Operator the clamp actually lowered is a clamped
+            # Operator; one that arrived at MEMBER or below is as before.
+            clamped_operator = muon_role == "operator" and level >= ADMIN
+            level = min(level, MEMBER)
+            may_edit = False
+            if muon_role == "viewer":
+                role = VIEWER
+        else:
+            # Unknown value (a newer muon-link): the least there is.
+            level, role, may_edit = SIGNED_OUT_GUEST, VIEWER, False
+    elif role == OPERATOR and not may_edit:
+        # Old muon-link: no `muon_role`, and no owner evidence
+        # (`may_edit_calibration`), so an admin-level Operator is clamped.
+        clamped_operator = level >= ADMIN
+        level = min(level, MEMBER)
+    return Principal(
+        "gateway", name, level, role, home, True, may_edit, clamped_operator)
 
 
 #: KAN-436: the principal of a phone setting the printer up over Bluetooth.
@@ -688,9 +788,41 @@ GCODE_MOTION = frozenset((
     "SET_FAN_SPEED", "SAVE_GCODE_STATE", "RESTORE_GCODE_STATE",
     "BED_MESH_CALIBRATE", "BED_MESH_CLEAR", "BED_MESH_PROFILE",
     # The M1's own operator macros (core/M1/macros in Muon3D_Klipper)
-    "CHOME", "LOAD_FILAMENT", "UNLOAD_FILAMENT", "NOZZLE_WIPE_SMART",
-    "NOZZLE_WIPE_SMART_STOP",
+    "CHOME", "NOZZLE_WIPE_SMART", "NOZZLE_WIPE_SMART_STOP",
 ))
+#: Filament commands (KAN-9580): load, unload, change (M600), cut, and every
+#: step of the insert flow MuonUI sends (core/M1/macros/filament.cfg).
+GCODE_FILAMENT = frozenset((
+    "LOAD_FILAMENT", "UNLOAD_FILAMENT", "M600", "CUT_FILAMENT",
+    "LOAD_FILAMENT_PROMPT",
+    "FILAMENT_INSERT_FLOW", "FILAMENT_INSERT_CANCEL",
+    "FILAMENT_INSERT_FULL_PURGE", "FILAMENT_INSERT_FULL_PURGE_GATE",
+    "FILAMENT_INSERT_GRAB_MORE", "FILAMENT_INSERT_LOAD_FAILED_PROMPT",
+    "FILAMENT_INSERT_MODE_PROMPT", "FILAMENT_INSERT_QUICK_LOAD",
+    "FILAMENT_INSERT_SENSORLESS_LOAD", "FILAMENT_INSERT_SENSORLESS_RESULT",
+))
+#: Lines that are filament although their command word is not on the list
+#: above, in exactly the forms MuonUI sends (src/panel/filamentRecord.ts and
+#: screens/filament.ts), single-spaced, nothing else on the line. Anything
+#: that differs in any way (another parameter, a repeat, a space in the
+#: material, a different case) is not matched, and so is the console's.
+_MATERIAL = r"[A-Za-z0-9_+.-]{1,16}"
+_COLOUR = r"[0-9A-Fa-f]{6}"
+_NAME = r"[A-Za-z0-9 _+.(),/&:-]{1,40}"
+_FILAMENT_LINES = tuple(re.compile(pattern) for pattern in (
+    # the legacy material and colour variables (colour with or without '#')
+    r"SAVE_VARIABLE VARIABLE=muon_material VALUE='\"%s\"'" % _MATERIAL,
+    r"SAVE_VARIABLE VARIABLE=muon_material_colour VALUE='\"#?%s\"'" % _COLOUR,
+    # the record: material, optional colour, optional name, source user
+    r"MUON_SET_FILAMENT MATERIAL=%s( COLOUR=\"#%s\")?( NAME=\"%s\")?"
+    r" SOURCE=user" % (_MATERIAL, _COLOUR, _NAME),
+    r"MUON_CLEAR_FILAMENT",
+))
+
+
+def _is_filament_line(line: str) -> bool:
+    return any(pattern.fullmatch(line) for pattern in _FILAMENT_LINES)
+
 
 _TRADITIONAL = re.compile(r"[GMT]\d+(\.\d+)?", re.IGNORECASE)
 _EXTENDED = re.compile(r"[A-Z_][A-Z0-9_]*", re.IGNORECASE)
@@ -701,24 +833,52 @@ def _matches(endpoint: str, prefix: str) -> bool:
     return endpoint == prefix or endpoint.startswith(prefix + "/")
 
 
-def gcode_commands(script: Any) -> List[str]:
-    """The command word of each line of a G-code script, upper case."""
-    commands: List[str] = []
-    for line in str(script or "").splitlines():
-        line = _LINE_NUMBER.sub("", line.split(";", 1)[0].strip())
+#: The command word of a line Moonraker will not classify by its words.
+UNSAFE_LINE = "\0UNSAFE"
+
+
+def _gcode_lines(script: Any) -> List[Tuple[str, str]]:
+    """(command word upper case, the line) for each line of a script.
+
+    Klipper splits a script on newline and nothing else, and drops a ";"
+    comment. So does this: str.splitlines also breaks on CR, VT, FF, NEL,
+    U+2028 and others, which would make one Klipper line look like several
+    here. A line with any control character (a trailing CR and a tab aside)
+    or any non-ASCII character before its comment is not one this module can
+    read as Klipper does: it gets UNSAFE_LINE, which is the console's.
+    """
+    lines: List[Tuple[str, str]] = []
+    for raw in str(script or "").split("\n"):
+        if raw.endswith("\r"):
+            raw = raw[:-1]
+        code = raw.split(";", 1)[0]
+        if any((ord(c) < 32 and c != "\t") or ord(c) > 126 for c in code):
+            lines.append((UNSAFE_LINE, raw))
+            continue
+        line = _LINE_NUMBER.sub("", code.strip())
         if not line or line.startswith("#"):
             continue
         match = _TRADITIONAL.match(line)
         if match is None:
             match = _EXTENDED.match(line)
-        commands.append((match.group(0) if match else line.split()[0]).upper())
-    return commands
+        lines.append(
+            ((match.group(0) if match else line.split()[0]).upper(), line))
+    return lines
+
+
+def gcode_commands(script: Any) -> List[str]:
+    """The command word of each line of a G-code script, upper case."""
+    return [command for command, _line in _gcode_lines(script)]
 
 
 def gcode_actions(script: Any) -> Tuple[Action, ...]:
     actions: List[Action] = []
-    for command in gcode_commands(script):
-        if command in GCODE_READ:
+    for command, line in _gcode_lines(script):
+        if command == UNSAFE_LINE:
+            name = "console"
+        elif command in GCODE_FILAMENT or _is_filament_line(line):
+            name = "filament"
+        elif command in GCODE_READ:
             name = "read"
         elif command in GCODE_ESTOP:
             name = "emergency_stop"
@@ -944,6 +1104,8 @@ def decide_action(
             "not carry that claim", ADMIN,
         )
     required = required_level(action, state)
+    if principal.clamped_operator:
+        required = _operator_required(action, required, state)
     if required >= PANEL:
         return Decision(
             False, action.name, "it can be done only at the printer's panel",

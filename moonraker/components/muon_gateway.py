@@ -125,6 +125,10 @@ class GatewayUser(UserInfo):
     #: folder (the Owner only). Absent means False, so a Moonraker newer than
     #: its muon-link fails closed.
     may_edit_calibration: bool = False
+    #: KAN-9580: muon-link's account role claim ("owner", "operator", ...).
+    #: None means an older muon-link that sends none; any value the policy
+    #: does not know is treated as the least privilege.
+    muon_role: Optional[str] = None
 
 
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
@@ -184,12 +188,14 @@ def parse_principal(line: bytes) -> Dict[str, Any]:
     principal = request.get("principal")
     home = request.get("home", False)
     may_edit = request.get("may_edit_calibration", False)
+    muon_role = request.get("muon_role")
     if level is None and role is None:
         if (principal is not None or "home" in request
-                or "may_edit_calibration" in request):
+                or "may_edit_calibration" in request
+                or "muon_role" in request):
             raise ValueError(
-                "principal, home and may_edit_calibration need a level "
-                "and a role")
+                "principal, home, may_edit_calibration and muon_role need a "
+                "level and a role")
         return {}
     if level not in muon_access_policy.PRINCIPAL_LEVELS:
         raise ValueError(
@@ -210,6 +216,12 @@ def parse_principal(line: bytes) -> Dict[str, Any]:
     }
     if "may_edit_calibration" in request:
         fields["may_edit_calibration"] = may_edit
+    if "muon_role" in request:
+        # Kept as sent when it is a short string; anything else is stored as
+        # a value the policy does not know, which is the least privilege.
+        fields["muon_role"] = (
+            muon_role if isinstance(muon_role, str) and len(muon_role) <= 32
+            else "invalid")
     if principal is not None:
         fields["principal"] = principal
     return fields
