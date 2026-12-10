@@ -417,9 +417,16 @@ def _override(action: Action, state: AccessState) -> Optional[int]:
         return state.overrides[action.name]
     if action.inherits is not None:
         return state.overrides.get(action.inherits)
-    inherited = [state.overrides[name] for name in action.inherits_max
-                 if name in state.overrides]
-    return max(inherited) if inherited else None
+    if any(name in state.overrides for name in action.inherits_max):
+        # The owner has changed a row this one was split from. Take the
+        # stricter of every source row as it stands now (its override, else
+        # its preset default) and of this row's own default, so a source
+        # that is merely unset is not read as open.
+        preset = effective_preset(state)
+        return max(
+            [state.overrides.get(name, ACTIONS[name].level_for(preset))
+             for name in action.inherits_max] + [action.level_for(preset)])
+    return None
 
 
 def required_level(action: Action, state: AccessState) -> int:

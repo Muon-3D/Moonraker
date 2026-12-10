@@ -1806,3 +1806,35 @@ class TestTheFilamentRowFollowsMotionAndConsole:
                    overrides={"console": policy.ADMIN})
         assert not policy.decide_action(
             policy.ACTIONS["filament"], _claims(), st).allowed
+
+
+class TestAPartlyOverriddenFilamentRowIsNotOpened:
+    """An override on one source row must not read the other, unset, source
+    as open: its preset default still counts."""
+
+    @pytest.mark.parametrize("preset", ["standard", "strict"])
+    @pytest.mark.parametrize("owner", [policy.OWNER_ORGANISATION,
+                                       policy.OWNER_ACCOUNT])
+    @pytest.mark.parametrize("level", [policy.MEMBER, policy.SIGNED_OUT_GUEST])
+    @pytest.mark.parametrize("source", ["motion", "console"])
+    def test_a_member_is_refused_filament(self, preset, owner, level, source):
+        st = state(owner=owner, preset=preset, overrides={source: level})
+        assert policy.required_level(
+            policy.ACTIONS["filament"], st) == policy.ADMIN
+        for script in ("M600", "CUT_FILAMENT", "FILAMENT_INSERT_FLOW"):
+            assert not all(
+                policy.decide_action(a, _plain(policy.MEMBER), st).allowed
+                for a in policy.gcode_actions(script)), script
+
+    def test_relaxed_follows_the_overridden_row(self):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="relaxed",
+                   overrides={"motion": policy.MEMBER})
+        assert policy.required_level(
+            policy.ACTIONS["filament"], st) == policy.MEMBER
+
+    def test_an_explicit_filament_override_still_wins(self):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="standard",
+                   overrides={"motion": policy.MEMBER,
+                              "filament": policy.MEMBER})
+        assert policy.required_level(
+            policy.ACTIONS["filament"], st) == policy.MEMBER
