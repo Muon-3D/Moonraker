@@ -1787,6 +1787,198 @@ class TestMuonSetFilament:
                        for a in policy.gcode_actions(script))
 
 
+class TestHomingGate:
+    """HOMING_GATE (KAN-9647, Klipper #198): the motion row, but only in the
+    exact forms the homing-blocked prompt's CONTINUE button sends."""
+    NUMS = "PARK=1 STOW=1 X_OFFSET=-5.000 TOLERANCE=0.500 NOZZLE_CHECK=0"
+    OK = [
+        # M1 button: Z, optional AXES, then the numbers
+        "HOMING_GATE Z=1 " + NUMS,
+        "HOMING_GATE Z=0 AXES=XY " + NUMS,
+        "HOMING_GATE Z=1 AXES=XYZ " + NUMS,
+        "HOMING_GATE Z=0 AXES=O PARK=0 STOW=0 X_OFFSET=0.000 "
+        "TOLERANCE=0.000 NOZZLE_CHECK=1",
+        "HOMING_GATE Z=0 AXES=ZXO PARK=1 STOW=0 X_OFFSET=10.000 "
+        "TOLERANCE=10.000 NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=-10 TOLERANCE=0 "
+        "NOZZLE_CHECK=1",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=-0.000 TOLERANCE=0.000 "
+        "NOZZLE_CHECK=0",
+        # M1-B0 button: AXES (if any), PARK, STOW
+        "HOMING_GATE AXES=XY PARK=1 STOW=1",
+        "HOMING_GATE AXES=XYZO PARK=0 STOW=0",
+        "HOMING_GATE PARK=1 STOW=1",
+        # what G28 itself sends (no Z on the second call)
+        "HOMING_GATE AXES=Y " + NUMS,
+        "HOMING_GATE " + NUMS,
+        # a comment and a line number are dropped as Klipper drops them
+        "HOMING_GATE PARK=1 STOW=1 ; continue",
+        "N12 HOMING_GATE PARK=1 STOW=1",
+    ]
+    BAD = [
+        'HOMING_GATE CALLBACK="G28"',
+        'HOMING_GATE PARK=1 STOW=1 CALLBACK="G28 X"',
+        "HOMING_GATE PARK=1 STOW=1 CALLBACK=G28",
+        "HOMING_GATE",
+        "HOMING_GATE Z=1",
+        "HOMING_GATE AXES=XY",
+        "HOMING_GATE PARK=1",
+        "HOMING_GATE PARK=1 STOW=1 EVIL=1",
+        "HOMING_GATE PARK=1 STOW=1 Z=1",
+        "HOMING_GATE PARK=1 STOW=1 AXES=X",
+        "HOMING_GATE PARK=1 STOW=1 PARK=1",
+        "HOMING_GATE Z=1 Z=1 PARK=1 STOW=1",
+        "HOMING_GATE AXES=X AXES=Y PARK=1 STOW=1",
+        "HOMING_GATE STOW=1 PARK=1",
+        "HOMING_GATE PARK=1 STOW=1 X_OFFSET=1.000",
+        "HOMING_GATE PARK=1 STOW=1 TOLERANCE=1.000 X_OFFSET=1.000 "
+        "NOZZLE_CHECK=0",
+        # quotes, comment and separator characters
+        'HOMING_GATE PARK="1" STOW=1',
+        "HOMING_GATE PARK='1' STOW=1",
+        'HOMING_GATE PARK=1 STOW=1 "',
+        "HOMING_GATE PARK=1 STOW=1 #",
+        "HOMING_GATE PARK=1 STOW=1 # x",
+        "HOMING_GATE PARK=1# STOW=1",
+        "HOMING_GATE AXES=X# PARK=1 STOW=1",
+        "HOMING_GATE PARK=1 STOW=1 {x}",
+        "HOMING_GATE PARK=1 STOW=1 %",
+        # axes
+        "HOMING_GATE AXES= PARK=1 STOW=1",
+        "HOMING_GATE AXES=XX PARK=1 STOW=1",
+        "HOMING_GATE AXES=XYX PARK=1 STOW=1",
+        "HOMING_GATE AXES=OO PARK=1 STOW=1",
+        "HOMING_GATE AXES=OX PARK=1 STOW=1",
+        "HOMING_GATE AXES=XYZOX PARK=1 STOW=1",
+        "HOMING_GATE AXES=A PARK=1 STOW=1",
+        "HOMING_GATE AXES=X,Y PARK=1 STOW=1",
+        "HOMING_GATE AXES=xy PARK=1 STOW=1",
+        "HOMING_GATE AXES=Xy PARK=1 STOW=1",
+        'HOMING_GATE AXES="XY" PARK=1 STOW=1',
+        # numbers out of range or in odd formats
+        "HOMING_GATE PARK=2 STOW=1",
+        "HOMING_GATE PARK=-1 STOW=1",
+        "HOMING_GATE PARK=01 STOW=1",
+        "HOMING_GATE PARK= STOW=1",
+        "HOMING_GATE PARK=1.0 STOW=1",
+        "HOMING_GATE Z=2 PARK=1 STOW=1",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=10.001 TOLERANCE=0 "
+        "NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=-10.001 TOLERANCE=0 "
+        "NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=11 TOLERANCE=0 NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=1000 TOLERANCE=0 "
+        "NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=0 TOLERANCE=10.5 "
+        "NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=0 TOLERANCE=-1 "
+        "NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=0 TOLERANCE=0 NOZZLE_CHECK=2",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=1.2345 TOLERANCE=0 "
+        "NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=+1 TOLERANCE=0 NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=1e1 TOLERANCE=0 NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=inf TOLERANCE=0 NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=nan TOLERANCE=0 NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=.5 TOLERANCE=0 NOZZLE_CHECK=0",
+        "HOMING_GATE Z=1 PARK=1 STOW=1 X_OFFSET=5. TOLERANCE=0 NOZZLE_CHECK=0",
+        # case
+        "homing_gate PARK=1 STOW=1",
+        "Homing_Gate PARK=1 STOW=1",
+        "HOMING_GATE park=1 STOW=1",
+        "HOMING_GATE PARK=1 stow=1",
+        "HOMING_GATE z=1 PARK=1 STOW=1",
+        # whitespace forms
+        "HOMING_GATE  PARK=1 STOW=1",
+        "HOMING_GATE PARK=1  STOW=1",
+        "HOMING_GATE\tPARK=1 STOW=1",
+        "HOMING_GATE PARK=1\tSTOW=1",
+        "HOMING_GATE PARK = 1 STOW=1",
+        "HOMING_GATE PARK=1 STOW=1 ,",
+        "HOMING_GATE Z=1  AXES=X PARK=1 STOW=1",
+        # a longer or different command word
+        "HOMING_GATE2 PARK=1 STOW=1",
+        "HOMING_GATE_X PARK=1 STOW=1",
+        "XHOMING_GATE PARK=1 STOW=1",
+        "HOMING_GATEPARK=1 STOW=1",
+        # non-ASCII and control characters
+        "HOMING_GATE PARK=1 STOW=1 caf\u00e9",
+        "HOMING_GATE PARK=\uff11 STOW=1",
+        "HOMING_GATE AXES=\u0425 PARK=1 STOW=1",
+        "HOMING_GATE PARK=1 STOW=1\x00",
+        "HOMING_GATE PARK=1 STOW=1\x0b",
+        "HOMING_GATE PARK=1\rSTOW=1",
+        "HOMING_GATE PARK=1 STOW=1\r\rG0 X1",
+    ]
+
+    @pytest.mark.parametrize("script", OK)
+    def test_what_the_button_and_g28_send_is_motion(self, script):
+        assert [a.name for a in policy.gcode_actions(script)] == ["motion"]
+
+    @pytest.mark.parametrize("script", BAD)
+    def test_anything_else_is_the_console(self, script):
+        assert [a.name for a in policy.gcode_actions(script)] == ["console"]
+
+    def test_a_trailing_cr_is_fine_as_for_every_line(self):
+        assert [a.name for a in policy.gcode_actions(
+            "HOMING_GATE PARK=1 STOW=1\r\n")] == ["motion"]
+
+    @pytest.mark.parametrize("sep", [
+        "\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029", "\x00"])
+    def test_a_separator_makes_it_console(self, sep):
+        for script in ("HOMING_GATE PARK=1 STOW=1" + sep + "G0 X1",
+                       "G0 X1" + sep + "HOMING_GATE PARK=1 STOW=1"):
+            assert "console" in [
+                a.name for a in policy.gcode_actions(script)], repr(script)
+
+    def test_a_script_with_a_console_line_is_refused_whole(self):
+        st = state(owner=policy.OWNER_ORGANISATION)
+        for script in (
+            "HOMING_GATE PARK=1 STOW=1\nSET_KINEMATIC_POSITION Z=0",
+            "SET_KINEMATIC_POSITION Z=0\nHOMING_GATE PARK=1 STOW=1",
+            "HOMING_GATE PARK=1 STOW=1\nHOMING_GATE CALLBACK=G28",
+            "HOMING_GATE PARK=1 STOW=1\nHOMING_GATE PARK=1 STOW=1\nM999",
+        ):
+            actions = policy.gcode_actions(script)
+            assert "console" in [a.name for a in actions], script
+            for who in (_plain(policy.MEMBER), _claims()):
+                assert not all(
+                    policy.decide_action(a, who, st).allowed
+                    for a in actions), script
+
+    def test_two_valid_lines_are_both_motion(self):
+        script = "HOMING_GATE PARK=1 STOW=1\nHOMING_GATE AXES=XY PARK=0 STOW=0"
+        assert [a.name for a in policy.gcode_actions(script)] == [
+            "motion", "motion"]
+
+    @pytest.mark.parametrize("preset", ALL_PRESETS)
+    @pytest.mark.parametrize("owner", ALL_OWNERS)
+    @pytest.mark.parametrize("script", OK[:3])
+    def test_it_is_exactly_as_allowed_as_a_g28(self, preset, owner, script):
+        st = state(owner=owner, preset=preset)
+        for who in (_plain(policy.MEMBER), _plain(policy.SIGNED_OUT_GUEST),
+                    _plain(policy.ADMIN), _claims()):
+            assert all(policy.decide_action(a, who, st).allowed
+                       for a in policy.gcode_actions(script)) == all(
+                policy.decide_action(a, who, st).allowed
+                for a in policy.gcode_actions("G28")), (preset, owner)
+
+    def test_a_member_and_a_clamped_operator_may_continue_under_standard(self):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="standard")
+        for script in self.OK:
+            for who in (_plain(policy.MEMBER), _claims()):
+                assert all(policy.decide_action(a, who, st).allowed
+                           for a in policy.gcode_actions(script)), script
+
+    def test_a_member_may_not_send_the_callback_form(self):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="standard")
+        for script in ('HOMING_GATE CALLBACK="G28"',
+                       'HOMING_GATE PARK=1 STOW=1 CALLBACK="G1 X1"'):
+            assert not all(
+                policy.decide_action(a, _plain(policy.MEMBER), st).allowed
+                for a in policy.gcode_actions(script)), script
+
+
 class TestTheFilamentRowFollowsMotionAndConsole:
     @pytest.mark.parametrize("overrides,level", [
         ({"motion": policy.ADMIN}, policy.ADMIN),

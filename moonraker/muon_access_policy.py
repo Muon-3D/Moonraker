@@ -824,6 +824,42 @@ def _is_filament_line(line: str) -> bool:
     return any(pattern.fullmatch(line) for pattern in _FILAMENT_LINES)
 
 
+#: HOMING_GATE (KAN-9647), the macro behind the homing-blocked prompt's
+#: CONTINUE button (Muon3D_Klipper #198, core/M1 and core/M1-B0 homing.cfg).
+#: It has no CALLBACK: it rebuilds the G28 itself from the values below, so
+#: it is a homing move, the motion row's, but only in the exact forms the
+#: button sends: upper case, single spaces, each parameter once and in this
+#: order, nothing else on the line. Anything that differs in any way is the
+#: console's, as for _FILAMENT_LINES. M1 sends Z AXES PARK STOW X_OFFSET
+#: TOLERANCE NOZZLE_CHECK (AXES only when axes were named); M1-B0 sends AXES
+#: (if any) PARK STOW. AXES holds each of X, Y, Z once, then O at most once.
+#: The numbers are held to the ranges #198's core.cfg allowlist gives.
+_GATE_FLAG = r"[01]"
+_GATE_AXES = r"(?![XYZO]*(?P<dup>[XYZO])[XYZO]*(?P=dup))[XYZ]{0,3}O?(?= |$)"
+_GATE_DECIMAL = r"-?[0-9]{1,2}(?:\.[0-9]{1,3})?"
+_HOMING_GATE_LINE = re.compile(
+    r"HOMING_GATE"
+    r"(?: Z=(?P<Z>%(flag)s))?"
+    r"(?: AXES=(?=[XYZO])(?P<AXES>%(axes)s))?"
+    r" PARK=(?P<PARK>%(flag)s) STOW=(?P<STOW>%(flag)s)"
+    r"(?: X_OFFSET=(?P<XO>%(dec)s) TOLERANCE=(?P<TOL>%(dec)s)"
+    r" NOZZLE_CHECK=(?P<NC>%(flag)s))?"
+    % {"flag": _GATE_FLAG, "axes": _GATE_AXES, "dec": _GATE_DECIMAL},
+    re.ASCII)
+
+
+def _is_homing_gate_line(line: str) -> bool:
+    match = _HOMING_GATE_LINE.fullmatch(line)
+    if match is None:
+        return False
+    if match.group("XO") is not None:
+        if not -10 <= float(match.group("XO")) <= 10:
+            return False
+        if not 0 <= float(match.group("TOL")) <= 10:
+            return False
+    return True
+
+
 _TRADITIONAL = re.compile(r"[GMT]\d+(\.\d+)?", re.IGNORECASE)
 _EXTENDED = re.compile(r"[A-Z_][A-Z0-9_]*", re.IGNORECASE)
 _LINE_NUMBER = re.compile(r"^N\d+\s*", re.IGNORECASE)
@@ -887,6 +923,8 @@ def gcode_actions(script: Any) -> Tuple[Action, ...]:
         elif command in GCODE_HEAT:
             name = "heat"
         elif command in GCODE_MOTION:
+            name = "motion"
+        elif command == "HOMING_GATE" and _is_homing_gate_line(line):
             name = "motion"
         else:
             name = "console"
