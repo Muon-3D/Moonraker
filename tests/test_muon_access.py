@@ -1677,3 +1677,132 @@ class TestTheFilamentRow:
         # ';' starts a comment in G-code, so what follows is not a command
         assert [a.name for a in policy.gcode_actions(
             "M600 ; SET_KINEMATIC_POSITION Z=0")] == ["filament"]
+
+
+class TestKlipperLineSplitting:
+    """Klipper splits a script on newline only. A line with a control or
+    non-ASCII character is not read as filament (or anything else): it is the
+    console's, so the first command word cannot hide a second."""
+
+    SEP = ["\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029", "\x00"]
+
+    @pytest.mark.parametrize("sep", SEP)
+    def test_an_injected_line_is_console_for_a_guest_and_an_operator(self, sep):
+        script = ("SAVE_VARIABLE VARIABLE=muon_material VALUE=" + sep
+                  + "G4=x VARIABLE=evil VALUE=1")
+        assert [a.name for a in policy.gcode_actions(script)] == ["console"]
+        for who in (_claims(level="signed_out_guest", role="operator"),
+                    _claims()):
+            for owner in (policy.OWNER_ACCOUNT, policy.OWNER_ORGANISATION):
+                st = state(owner=owner, entry="protected", preset="relaxed")
+                assert not all(
+                    policy.decide_action(a, who, st).allowed
+                    for a in policy.gcode_actions(script))
+
+    @pytest.mark.parametrize("sep", SEP)
+    def test_a_filament_line_with_a_separator_is_console(self, sep):
+        for script in ("M600" + sep + "SET_KINEMATIC_POSITION Z=0",
+                       "G1 X1" + sep + "SET_KINEMATIC_POSITION Z=0"):
+            assert [a.name for a in policy.gcode_actions(script)] == [
+                "console"], repr(script)
+
+    def test_a_trailing_cr_and_a_tab_are_fine(self):
+        assert [a.name for a in policy.gcode_actions(
+            "G28\r\nM600\r\n")] == ["motion", "filament"]
+        assert [a.name for a in policy.gcode_actions("M600\t")] == ["filament"]
+
+    def test_a_control_character_in_a_comment_is_only_a_comment(self):
+        assert [a.name for a in policy.gcode_actions(
+            "M600 ; caf\u00e9\x85")] == ["filament"]
+
+    def test_non_ascii_before_the_comment_is_console(self):
+        assert [a.name for a in policy.gcode_actions("M117 caf\u00e9")] == [
+            "console"]
+
+    @pytest.mark.parametrize("script", [
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA\"' VARIABLE=evil "
+        "VALUE=1",
+        "SAVE_VARIABLE VARIABLE=muon_material VARIABLE=evil VALUE='\"PLA\"'",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA\"' VALUE='\"X\"'",
+        "SAVE_VARIABLE variable=evil VALUE='\"PLA\"'",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA\"' EXTRA=1",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA PRO\"'",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"\"'",
+        "SAVE_VARIABLE VARIABLE=muon_material VALUE=PLA",
+        "SAVE_VARIABLE VARIABLE=muon_material_colour VALUE='\"12345\"'",
+        "SAVE_VARIABLE VARIABLE=mesh_valid VALUE='\"PLA\"'",
+        "SAVE_VARIABLE  VARIABLE=muon_material VALUE='\"PLA\"'",
+    ])
+    def test_save_variable_must_be_exactly_the_one_the_panel_sends(self, script):
+        assert [a.name for a in policy.gcode_actions(script)] == ["console"]
+
+    def test_the_forms_the_panel_sends_are_filament(self):
+        for script in (
+            "SAVE_VARIABLE VARIABLE=muon_material VALUE='\"PLA\"'",
+            "SAVE_VARIABLE VARIABLE=muon_material_colour VALUE='\"2F63C6\"'",
+            "SAVE_VARIABLE VARIABLE=muon_material_colour "
+            "VALUE='\"#2F63C6\"'",
+        ):
+            assert [a.name for a in policy.gcode_actions(script)] == [
+                "filament"], script
+
+
+class TestMuonSetFilament:
+    OK = [
+        'MUON_SET_FILAMENT MATERIAL=PETG SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA COLOUR="#E8A53B" SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA COLOUR="#E8A53B" NAME="Prusament '
+        'PLA (Galaxy)" SOURCE=user',
+        "MUON_CLEAR_FILAMENT",
+        "LOAD_FILAMENT_PROMPT",
+    ]
+    BAD = [
+        'MUON_SET_FILAMENT MATERIAL=PLA SOURCE=user EVIL=1',
+        'MUON_SET_FILAMENT MATERIAL=PLA MATERIAL=PETG SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA SOURCE=spool',
+        'MUON_SET_FILAMENT MATERIAL=PLA PRO SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLAPLAPLAPLAPLAPLA SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA COLOUR="red" SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA NAME="a" SOURCE="user" X="1',
+        'MUON_SET_FILAMENT MATERIAL=PLA NAME="a\'b" SOURCE=user',
+        'MUON_SET_FILAMENT MATERIAL=PLA NAME="x" NAME="y" SOURCE=user',
+        'MUON_CLEAR_FILAMENT ALL=1',
+        'MUON_SET_FILAMENT MATERIAL=PLA\rSET_KINEMATIC_POSITION Z=0',
+    ]
+
+    @pytest.mark.parametrize("script", OK)
+    def test_what_the_panel_sends_is_filament(self, script):
+        assert [a.name for a in policy.gcode_actions(script)] == ["filament"]
+
+    @pytest.mark.parametrize("script", BAD)
+    def test_anything_else_is_the_console(self, script):
+        assert [a.name for a in policy.gcode_actions(script)] == ["console"]
+
+    def test_the_operator_may_set_filament_a_member_may_not(self):
+        st = state(owner=policy.OWNER_ACCOUNT)
+        script = self.OK[1]
+        assert all(policy.decide_action(a, _claims(), st).allowed
+                   for a in policy.gcode_actions(script))
+        assert not all(policy.decide_action(a, _plain(policy.MEMBER), st).allowed
+                       for a in policy.gcode_actions(script))
+
+
+class TestTheFilamentRowFollowsMotionAndConsole:
+    @pytest.mark.parametrize("overrides,level", [
+        ({"motion": policy.ADMIN}, policy.ADMIN),
+        ({"console": policy.ADMIN}, policy.ADMIN),
+        ({"motion": policy.MEMBER, "console": policy.ADMIN}, policy.ADMIN),
+        ({"motion": policy.MEMBER}, policy.MEMBER),
+        ({"console": policy.MEMBER}, policy.MEMBER),
+        ({"motion": policy.ADMIN, "filament": policy.MEMBER}, policy.MEMBER),
+    ])
+    def test_the_override_fallback(self, overrides, level):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="relaxed",
+                   overrides=overrides)
+        assert policy.required_level(policy.ACTIONS["filament"], st) == level
+
+    def test_a_stricter_override_refuses_the_operator_too(self):
+        st = state(owner=policy.OWNER_ORGANISATION,
+                   overrides={"console": policy.ADMIN})
+        assert not policy.decide_action(
+            policy.ACTIONS["filament"], _claims(), st).allowed

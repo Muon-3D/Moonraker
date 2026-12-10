@@ -168,6 +168,9 @@ class Action:
     #: it follows that row's, so a setting made before the split still
     #: covers everything it covered (KAN-878).
     inherits: Optional[str] = None
+    #: Rows this one was split from, when more than one: until it has an
+    #: override of its own it takes the STRICTER of theirs (KAN-9580).
+    inherits_max: Tuple[str, ...] = ()
     #: A gateway principal (muon-link) may do it only if its token carries
     #: this claim as True. A missing claim is False. Callers that are not
     #: gateway principals follow the level alone (KAN-9561).
@@ -210,7 +213,11 @@ _ROWS = (
     # admitted under Relaxed (as motion is); under Standard and Strict only
     # the owner and an admin, so that no Member gains the insert flow under
     # the default preset. A gateway Operator keeps it (OPERATOR_ROWS).
-    _A("filament", SIGNED_OUT_GUEST, ADMIN, ADMIN),
+    # Split from motion and console: with no override of its own it takes the
+    # stricter of theirs, so an owner's setting on either still covers the
+    # commands that moved here.
+    _A("filament", SIGNED_OUT_GUEST, ADMIN, ADMIN,
+       inherits_max=("motion", "console")),
     # Delete or reprint others' files
     _A("files_others", MEMBER, ADMIN, ADMIN),
     # Raw G-code console
@@ -410,7 +417,9 @@ def _override(action: Action, state: AccessState) -> Optional[int]:
         return state.overrides[action.name]
     if action.inherits is not None:
         return state.overrides.get(action.inherits)
-    return None
+    inherited = [state.overrides[name] for name in action.inherits_max
+                 if name in state.overrides]
+    return max(inherited) if inherited else None
 
 
 def required_level(action: Action, state: AccessState) -> int:
@@ -765,17 +774,35 @@ GCODE_MOTION = frozenset((
 #: step of the insert flow MuonUI sends (core/M1/macros/filament.cfg).
 GCODE_FILAMENT = frozenset((
     "LOAD_FILAMENT", "UNLOAD_FILAMENT", "M600", "CUT_FILAMENT",
+    "LOAD_FILAMENT_PROMPT",
     "FILAMENT_INSERT_FLOW", "FILAMENT_INSERT_CANCEL",
     "FILAMENT_INSERT_FULL_PURGE", "FILAMENT_INSERT_FULL_PURGE_GATE",
     "FILAMENT_INSERT_GRAB_MORE", "FILAMENT_INSERT_LOAD_FAILED_PROMPT",
     "FILAMENT_INSERT_MODE_PROMPT", "FILAMENT_INSERT_QUICK_LOAD",
     "FILAMENT_INSERT_SENSORLESS_LOAD", "FILAMENT_INSERT_SENSORLESS_RESULT",
 ))
-#: SAVE_VARIABLE of only these names is the filament screen's own record of
-#: the material; any other SAVE_VARIABLE is the console's.
-FILAMENT_VARIABLES = frozenset(("muon_material", "muon_material_colour"))
-_SAVE_VARIABLE_NAME = re.compile(
-    r"^SAVE_VARIABLE\s+VARIABLE=([A-Za-z0-9_]+)\s+VALUE=\S*$", re.IGNORECASE)
+#: Lines that are filament although their command word is not on the list
+#: above, in exactly the forms MuonUI sends (src/panel/filamentRecord.ts and
+#: screens/filament.ts), single-spaced, nothing else on the line. Anything
+#: that differs in any way (another parameter, a repeat, a space in the
+#: material, a different case) is not matched, and so is the console's.
+_MATERIAL = r"[A-Za-z0-9_+.-]{1,16}"
+_COLOUR = r"[0-9A-Fa-f]{6}"
+_NAME = r"[A-Za-z0-9 _+.(),/&:-]{1,40}"
+_FILAMENT_LINES = tuple(re.compile(pattern) for pattern in (
+    # the legacy material and colour variables (colour with or without '#')
+    r"SAVE_VARIABLE VARIABLE=muon_material VALUE='\"%s\"'" % _MATERIAL,
+    r"SAVE_VARIABLE VARIABLE=muon_material_colour VALUE='\"#?%s\"'" % _COLOUR,
+    # the record: material, optional colour, optional name, source user
+    r"MUON_SET_FILAMENT MATERIAL=%s( COLOUR=\"#%s\")?( NAME=\"%s\")?"
+    r" SOURCE=user" % (_MATERIAL, _COLOUR, _NAME),
+    r"MUON_CLEAR_FILAMENT",
+))
+
+
+def _is_filament_line(line: str) -> bool:
+    return any(pattern.fullmatch(line) for pattern in _FILAMENT_LINES)
+
 
 _TRADITIONAL = re.compile(r"[GMT]\d+(\.\d+)?", re.IGNORECASE)
 _EXTENDED = re.compile(r"[A-Z_][A-Z0-9_]*", re.IGNORECASE)
@@ -786,11 +813,29 @@ def _matches(endpoint: str, prefix: str) -> bool:
     return endpoint == prefix or endpoint.startswith(prefix + "/")
 
 
+#: The command word of a line Moonraker will not classify by its words.
+UNSAFE_LINE = "\0UNSAFE"
+
+
 def _gcode_lines(script: Any) -> List[Tuple[str, str]]:
-    """(command word upper case, the whole line) for each line of a script."""
+    """(command word upper case, the line) for each line of a script.
+
+    Klipper splits a script on newline and nothing else, and drops a ";"
+    comment. So does this: str.splitlines also breaks on CR, VT, FF, NEL,
+    U+2028 and others, which would make one Klipper line look like several
+    here. A line with any control character (a trailing CR and a tab aside)
+    or any non-ASCII character before its comment is not one this module can
+    read as Klipper does: it gets UNSAFE_LINE, which is the console's.
+    """
     lines: List[Tuple[str, str]] = []
-    for line in str(script or "").splitlines():
-        line = _LINE_NUMBER.sub("", line.split(";", 1)[0].strip())
+    for raw in str(script or "").split("\n"):
+        if raw.endswith("\r"):
+            raw = raw[:-1]
+        code = raw.split(";", 1)[0]
+        if any((ord(c) < 32 and c != "\t") or ord(c) > 126 for c in code):
+            lines.append((UNSAFE_LINE, raw))
+            continue
+        line = _LINE_NUMBER.sub("", code.strip())
         if not line or line.startswith("#"):
             continue
         match = _TRADITIONAL.match(line)
@@ -806,17 +851,12 @@ def gcode_commands(script: Any) -> List[str]:
     return [command for command, _line in _gcode_lines(script)]
 
 
-def _is_filament_variable(line: str) -> bool:
-    match = _SAVE_VARIABLE_NAME.match(line)
-    return match is not None and match.group(1).lower() in FILAMENT_VARIABLES
-
-
 def gcode_actions(script: Any) -> Tuple[Action, ...]:
     actions: List[Action] = []
     for command, line in _gcode_lines(script):
-        if command in GCODE_FILAMENT or (
-            command == "SAVE_VARIABLE" and _is_filament_variable(line)
-        ):
+        if command == UNSAFE_LINE:
+            name = "console"
+        elif command in GCODE_FILAMENT or _is_filament_line(line):
             name = "filament"
         elif command in GCODE_READ:
             name = "read"
