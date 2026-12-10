@@ -480,6 +480,9 @@ class Principal:
     identified: bool
     #: Gateway only: the token's `may_edit_calibration` claim (KAN-9561).
     may_edit_calibration: bool = False
+    #: Gateway only (KAN-9580): an Operator, clamped to MEMBER, who gets the
+    #: Operator's rows (OPERATOR_ROWS) and none of OPERATOR_DENIED.
+    clamped_operator: bool = False
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -497,6 +500,29 @@ INTERNAL_PRINCIPAL = Principal(
 )
 
 
+#: KAN-9580: what a clamped gateway Operator may do: print, heat and move,
+#: and its own files. Kept under every preset and owner type, including the
+#: account owner's MEMBER-to-ADMIN reading in required_level.
+OPERATOR_ROWS = frozenset(("print", "files", "motion", "heat"))
+#: What it may never do (D-307: no admin rows over any transport), under every
+#: preset and owner type, however low a preset puts the row.
+OPERATOR_DENIED = frozenset((
+    "system", "updates", "console", "protection", "wifi", "hotspot",
+    "files_others", "rename", "timezone", "dev_mode_request", "calibration",
+    "config",
+))
+
+
+def _operator_required(action: Action, required: int, state: AccessState) -> int:
+    """`required` as a clamped Operator meets it. An override the owner set on
+    the row itself still wins."""
+    if action.name in OPERATOR_DENIED:
+        return max(required, ADMIN)
+    if action.name in OPERATOR_ROWS and _override(action, state) is None:
+        return min(required, MEMBER)
+    return required
+
+
 def _gateway_principal(user: Any) -> Principal:
     level_name = getattr(user, "access_level", None)
     role = getattr(user, "access_role", None)
@@ -506,6 +532,7 @@ def _gateway_principal(user: Any) -> Principal:
     home = getattr(user, "access_home", False) is True
     may_edit = getattr(user, "may_edit_calibration", False) is True
     muon_role = getattr(user, "muon_role", None)
+    clamped_operator = False
     if level_name is None and role is None:
         # KAN-877: a muon-link that sends no principal is nobody in
         # particular, so it fails closed to the least there is: a signed-out
@@ -529,6 +556,7 @@ def _gateway_principal(user: Any) -> Principal:
             # calibration claim, whatever else the token carries.
             level = min(level, MEMBER)
             may_edit = False
+            clamped_operator = muon_role == "operator"
             if muon_role == "viewer":
                 role = VIEWER
         else:
@@ -538,7 +566,9 @@ def _gateway_principal(user: Any) -> Principal:
         # Old muon-link: no `muon_role`, and no owner evidence
         # (`may_edit_calibration`), so an admin-level Operator is clamped.
         level = min(level, MEMBER)
-    return Principal("gateway", name, level, role, home, True, may_edit)
+        clamped_operator = True
+    return Principal(
+        "gateway", name, level, role, home, True, may_edit, clamped_operator)
 
 
 #: KAN-436: the principal of a phone setting the printer up over Bluetooth.
@@ -970,6 +1000,8 @@ def decide_action(
             "not carry that claim", ADMIN,
         )
     required = required_level(action, state)
+    if principal.clamped_operator:
+        required = _operator_required(action, required, state)
     if required >= PANEL:
         return Decision(
             False, action.name, "it can be done only at the printer's panel",

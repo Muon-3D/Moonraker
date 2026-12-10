@@ -1398,3 +1398,83 @@ class TestTheOperatorClamp:
         action = policy.ACTIONS["files_others"]
         assert policy.required_level(action, st) == policy.ADMIN
         assert not policy.decide_action(action, _claims(), st).allowed
+
+
+class TestTheOperatorKeepsItsRows:
+    """KAN-9580 option (a): a clamped gateway Operator keeps print, files,
+    motion and heat under every preset and owner type (including the account
+    owner's MEMBER-to-ADMIN reading) and gets no admin row anywhere."""
+
+    KEPT = ("print", "files", "motion", "heat")
+    OWNERS = (policy.OWNER_ACCOUNT, policy.OWNER_ORGANISATION,
+              policy.OWNER_NONE)
+    PRESETS = ("relaxed", "standard", "strict")
+
+    def _allowed(self, who, row, owner, preset, entry="protected"):
+        st = state(owner=owner, preset=preset, entry=entry)
+        return policy.decide_action(policy.ACTIONS[row], who, st).allowed
+
+    @pytest.mark.parametrize("owner", OWNERS)
+    @pytest.mark.parametrize("preset", PRESETS)
+    @pytest.mark.parametrize("entry", ["open", "protected"])
+    @pytest.mark.parametrize("form", ["legacy", "new"])
+    def test_operator_keeps_its_rows_and_gets_no_admin_row(
+        self, owner, preset, entry, form
+    ):
+        who = _claims() if form == "legacy" else _claims(muon_role="operator")
+        assert who.clamped_operator and who.level == policy.MEMBER
+        for row in self.KEPT:
+            assert self._allowed(who, row, owner, preset, entry), (row,)
+        for row in policy.OPERATOR_DENIED:
+            assert not self._allowed(who, row, owner, preset, entry), (row,)
+
+    def test_the_denied_rows_are_the_admin_rows(self):
+        assert set(policy.OPERATOR_DENIED) == set(ADMIN_ROWS)
+
+    @pytest.mark.parametrize("owner", OWNERS)
+    @pytest.mark.parametrize("preset", PRESETS)
+    def test_owner_is_unaffected(self, owner, preset):
+        who = _claims(muon_role="owner", may_edit=True)
+        assert not who.clamped_operator
+        st = state(owner=owner, preset=preset)
+        for row in self.KEPT + ADMIN_ROWS:
+            action = policy.ACTIONS[row]
+            if row == "dev_mode_request" or action.panel_only:
+                continue
+            assert policy.decide_action(action, who, st).allowed == (
+                policy.required_level(action, st) <= policy.ADMIN), row
+
+    @pytest.mark.parametrize("owner", OWNERS)
+    @pytest.mark.parametrize("preset", PRESETS)
+    def test_viewer_does_none_of_them(self, owner, preset):
+        for who in (_claims(muon_role="viewer"),
+                    _claims(level="admin", role="viewer", may_edit=True)):
+            for row in self.KEPT + ADMIN_ROWS:
+                assert not self._allowed(who, row, owner, preset), row
+
+    @pytest.mark.parametrize("owner", OWNERS)
+    @pytest.mark.parametrize("preset", PRESETS)
+    def test_a_signed_out_guest_has_neither(self, owner, preset):
+        who = _claims(level="signed_out_guest", muon_role="operator")
+        for row in ADMIN_ROWS:
+            assert not self._allowed(who, row, owner, preset), row
+        # KEPT rows stay below MEMBER's own table: never above MEMBER
+        # (the clamp only ever lowers a level, so a guest is not raised).
+        assert who.level == policy.SIGNED_OUT_GUEST
+
+    def test_an_owner_override_on_a_kept_row_still_wins(self):
+        who = _claims()
+        st = state(owner=policy.OWNER_ORGANISATION,
+                   overrides={"motion": policy.ADMIN})
+        assert not policy.decide_action(
+            policy.ACTIONS["motion"], who, st).allowed
+        assert not policy.decide_action(
+            policy.ACTIONS["heat"], who, st).allowed
+
+    def test_the_operator_rows_are_not_a_gateway_claim_for_others(self):
+        # a non-gateway MEMBER keeps the table, account promotion included
+        st = state(owner=policy.OWNER_ACCOUNT, preset="standard")
+        member = policy.Principal(
+            "home", "h", policy.MEMBER, policy.OPERATOR, True, True)
+        assert not policy.decide_action(
+            policy.ACTIONS["motion"], member, st).allowed
