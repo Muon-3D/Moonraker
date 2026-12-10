@@ -538,6 +538,19 @@ OPERATOR_DENIED = frozenset((
 ))
 
 
+def _explicit_override(action: Action, state: AccessState) -> Optional[int]:
+    """Only what the owner actually set for the row: its own override, else
+    its parent's, else the highest override set on a row it was split from.
+    Unlike _override, a source row's preset default never counts."""
+    if action.name in state.overrides:
+        return state.overrides[action.name]
+    if action.inherits is not None:
+        return state.overrides.get(action.inherits)
+    set_on_sources = [state.overrides[name] for name in action.inherits_max
+                      if name in state.overrides]
+    return max(set_on_sources) if set_on_sources else None
+
+
 def _operator_required(action: Action, required: int, state: AccessState) -> int:
     """`required` as a clamped Operator meets it. Never easier than the Owner
     has it in the same state: a row that is the panel's (owner not known yet)
@@ -546,7 +559,7 @@ def _operator_required(action: Action, required: int, state: AccessState) -> int
     if action.name in OPERATOR_DENIED:
         return max(required, ADMIN)
     if action.name in OPERATOR_ROWS and required < PANEL:
-        override = _override(action, state)
+        override = _explicit_override(action, state)
         if override is None or override <= MEMBER:
             return min(required, MEMBER)
     return required

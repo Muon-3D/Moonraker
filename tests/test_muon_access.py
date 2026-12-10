@@ -1838,3 +1838,36 @@ class TestAPartlyOverriddenFilamentRowIsNotOpened:
                               "filament": policy.MEMBER})
         assert policy.required_level(
             policy.ACTIONS["filament"], st) == policy.MEMBER
+
+
+class TestTheOperatorKeepsFilamentUnderLooseOverrides:
+    @pytest.mark.parametrize("preset", ["standard", "strict"])
+    @pytest.mark.parametrize("owner", [policy.OWNER_ORGANISATION,
+                                       policy.OWNER_ACCOUNT])
+    @pytest.mark.parametrize("overrides", [
+        {"motion": policy.SIGNED_OUT_GUEST}, {"motion": policy.MEMBER},
+        {"console": policy.MEMBER},
+    ])
+    def test_kept_when_the_owner_loosens_a_source_row(
+        self, preset, owner, overrides
+    ):
+        st = state(owner=owner, preset=preset, overrides=overrides)
+        assert policy.decide_action(
+            policy.ACTIONS["filament"], _claims(), st).allowed
+
+    @pytest.mark.parametrize("preset", ["relaxed", "standard", "strict"])
+    @pytest.mark.parametrize("overrides", [
+        {"motion": policy.ADMIN}, {"console": policy.ADMIN},
+        {"filament": policy.ADMIN},
+    ])
+    def test_refused_when_the_owner_sets_admin(self, preset, overrides):
+        st = state(owner=policy.OWNER_ORGANISATION, preset=preset,
+                   overrides=overrides)
+        assert not policy.decide_action(
+            policy.ACTIONS["filament"], _claims(), st).allowed
+
+    def test_a_member_is_still_refused_with_a_loosened_source(self):
+        st = state(owner=policy.OWNER_ORGANISATION, preset="standard",
+                   overrides={"motion": policy.SIGNED_OUT_GUEST})
+        assert not policy.decide_action(
+            policy.ACTIONS["filament"], _plain(policy.MEMBER), st).allowed
