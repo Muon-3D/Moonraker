@@ -72,7 +72,8 @@ PROTECTED_KINDS = frozenset({HOTSPOT, LAN})
 def caller_kind(webreq: WebRequest) -> str:
     return _kind(
         webreq.get_subscribable(), webreq.get_current_user(),
-        webreq.get_ip_address())
+        webreq.get_ip_address(),
+        muon_floor.forwarded_client_address(webreq.get_http_headers()))
 
 
 def connection_kind(connection: Any) -> str:
@@ -81,10 +82,12 @@ def connection_kind(connection: Any) -> str:
     filter what each connection is sent (KAN-429)."""
     return _kind(
         connection, getattr(connection, "user_info", None),
-        getattr(connection, "ip_addr", None))
+        getattr(connection, "ip_addr", None),
+        muon_floor.forwarded_client_address(
+            getattr(getattr(connection, "request", None), "headers", None)))
 
 
-def _kind(transport: Any, user: Any, ip: Any) -> str:
+def _kind(transport: Any, user: Any, ip: Any, client: Any = None) -> str:
     if getattr(transport, "transport_type", None) == TransportType.INTERNAL:
         return INTERNAL
     if user is not None and getattr(user, "source", None) == GATEWAY_USER_SOURCE:
@@ -95,6 +98,16 @@ def _kind(transport: Any, user: Any, ip: Any) -> str:
         # _check_oneshot_token compares them). Both halves are needed.
         if _same_address(ip, BLUETOOTH_SENTINEL):
             return BLUETOOTH
+        if client is not None and _same_address(ip, GATEWAY_SENTINEL):
+            # KAN-9774: a LAN or hotspot browser the muon-link gate forwarded.
+            # `client` exists only if the TCP peer was loopback (the gate) and
+            # nginx's value parsed as an address (muon_floor.
+            # sanitize_client_header). No header is `remote`, never hotspot.
+            if _in_network(client, HOTSPOT_NET):
+                return HOTSPOT
+            if getattr(client, "is_private", False) or getattr(
+                    client, "is_link_local", False):
+                return LAN
         return REMOTE
     if ip is None:
         # MQTT and the like: no address, so nothing to trust.

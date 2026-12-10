@@ -557,6 +557,7 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
 
     async def prepare(self) -> None:
         validate_real_ip_header(self.request.headers)
+        muon_floor.sanitize_client_header(self.request)
         auth: AuthComp = self.server.lookup_component('authorization', None)
         if auth is not None:
             origin: Optional[str] = self.request.headers.get("Origin")

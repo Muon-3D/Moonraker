@@ -270,6 +270,69 @@ def local_address(ip_addr: Optional[Any]) -> bool:
             return False
 
 
+#: KAN-9774 (KAN-9771 phase 1): the real address of a caller the muon-link gate
+#: forwarded. nginx SETS it from $remote_addr and the gate relays only that
+#: value. Moonraker honours it ONLY when the TCP peer is loopback (the gate),
+#: and only as a classification hint: authentication is still the gateway's
+#: one-shot token bound to the sentinel address.
+CLIENT_HEADER = "X-Muon-Client-Ip"
+
+
+def _canonical_ip(value: Any) -> Optional[Any]:
+    try:
+        ip = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return None
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped if mapped is not None else ip
+
+
+def peer_address(request: Any) -> Optional[Any]:
+    """The TCP peer of a tornado request, before xheaders rewrote remote_ip."""
+    try:
+        address = request.connection.context.address
+        host = address[0] if isinstance(address, (tuple, list)) else None
+    except (AttributeError, IndexError, TypeError):
+        return None
+    return _canonical_ip(host) if host is not None else None
+
+
+def sanitize_client_header(request: Any) -> None:
+    """Make ``X-Muon-Client-Ip``'s presence mean what it says.
+
+    Call it first thing in a handler's ``prepare``. From a non-loopback peer the
+    header is deleted. From loopback it is kept only if it is a single address
+    that is not loopback, unspecified, multicast or one of the gateway
+    sentinels, and is rewritten to its canonical form; otherwise it is deleted.
+    Afterwards, a header that is present came from the gate and is an address.
+    """
+    headers = request.headers
+    if CLIENT_HEADER not in headers:
+        return
+    value = headers.get(CLIENT_HEADER)
+    del headers[CLIENT_HEADER]
+    if not local_address(peer_address(request)):
+        return
+    ip = _canonical_ip(value)
+    if (
+        ip is None or ip.is_loopback or ip.is_unspecified or ip.is_multicast
+        or ip in (GATEWAY_SENTINEL, BLUETOOTH_SENTINEL)
+    ):
+        return
+    headers[CLIENT_HEADER] = str(ip)
+
+
+def forwarded_client_address(headers: Optional[Any]) -> Optional[Any]:
+    """The gate-forwarded caller address from sanitised headers, or None."""
+    if headers is None:
+        return None
+    try:
+        value = headers.get(CLIENT_HEADER)
+    except AttributeError:
+        return None
+    return _canonical_ip(value) if value else None
+
+
 def role_for_address(ip_addr: Optional[Any]) -> str:
     """The role this caller gets, from where it came from."""
     return PANEL_ROLE if local_address(ip_addr) else NETWORK_ROLE
