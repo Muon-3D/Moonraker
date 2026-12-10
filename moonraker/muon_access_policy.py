@@ -205,6 +205,12 @@ _ROWS = (
     # Gate 3 has to be able to tell the two apart. Turning heaters off stays
     # in motion, and macros that heat (LOAD_FILAMENT) are motion too.
     _A("heat", SIGNED_OUT_GUEST, MEMBER, MEMBER, inherits="motion"),
+    # Loading, unloading and changing filament, and the set-up insert flow
+    # (KAN-9580, cos 793). Split out of motion and console. Open to anyone
+    # admitted under Relaxed (as motion is); under Standard and Strict only
+    # the owner and an admin, so that no Member gains the insert flow under
+    # the default preset. A gateway Operator keeps it (OPERATOR_ROWS).
+    _A("filament", SIGNED_OUT_GUEST, ADMIN, ADMIN),
     # Delete or reprint others' files
     _A("files_others", MEMBER, ADMIN, ADMIN),
     # Raw G-code console
@@ -501,9 +507,12 @@ INTERNAL_PRINCIPAL = Principal(
 
 
 #: KAN-9580: what a clamped gateway Operator may do: print, heat and move,
-#: and its own files. Kept under every preset and owner type, including the
-#: account owner's MEMBER-to-ADMIN reading in required_level.
-OPERATOR_ROWS = frozenset(("print", "files", "motion", "heat"))
+#: filament, its own files, and watch (read, ui_settings). Kept under every
+#: preset and owner type, including the account owner's MEMBER-to-ADMIN
+#: reading in required_level.
+OPERATOR_ROWS = frozenset((
+    "print", "files", "motion", "heat", "filament", "read", "ui_settings",
+))
 #: What it may never do (D-307: no admin rows over any transport), under every
 #: preset and owner type, however low a preset puts the row.
 OPERATOR_DENIED = frozenset((
@@ -514,12 +523,16 @@ OPERATOR_DENIED = frozenset((
 
 
 def _operator_required(action: Action, required: int, state: AccessState) -> int:
-    """`required` as a clamped Operator meets it. An override the owner set on
-    the row itself still wins."""
+    """`required` as a clamped Operator meets it. Never easier than the Owner
+    has it in the same state: a row that is the panel's (owner not known yet)
+    stays the panel's, and an override above MEMBER that the owner set on the
+    row itself still refuses the Operator."""
     if action.name in OPERATOR_DENIED:
         return max(required, ADMIN)
-    if action.name in OPERATOR_ROWS and _override(action, state) is None:
-        return min(required, MEMBER)
+    if action.name in OPERATOR_ROWS and required < PANEL:
+        override = _override(action, state)
+        if override is None or override <= MEMBER:
+            return min(required, MEMBER)
     return required
 
 
@@ -554,9 +567,11 @@ def _gateway_principal(user: Any) -> Principal:
         elif muon_role in MUON_ROLES_BELOW_OWNER:
             # operator, viewer, support: never above MEMBER, and never the
             # calibration claim, whatever else the token carries.
+            # Only an Operator the clamp actually lowered is a clamped
+            # Operator; one that arrived at MEMBER or below is as before.
+            clamped_operator = muon_role == "operator" and level >= ADMIN
             level = min(level, MEMBER)
             may_edit = False
-            clamped_operator = muon_role == "operator"
             if muon_role == "viewer":
                 role = VIEWER
         else:
@@ -565,8 +580,8 @@ def _gateway_principal(user: Any) -> Principal:
     elif role == OPERATOR and not may_edit:
         # Old muon-link: no `muon_role`, and no owner evidence
         # (`may_edit_calibration`), so an admin-level Operator is clamped.
+        clamped_operator = level >= ADMIN
         level = min(level, MEMBER)
-        clamped_operator = True
     return Principal(
         "gateway", name, level, role, home, True, may_edit, clamped_operator)
 
@@ -744,9 +759,23 @@ GCODE_MOTION = frozenset((
     "SET_FAN_SPEED", "SAVE_GCODE_STATE", "RESTORE_GCODE_STATE",
     "BED_MESH_CALIBRATE", "BED_MESH_CLEAR", "BED_MESH_PROFILE",
     # The M1's own operator macros (core/M1/macros in Muon3D_Klipper)
-    "CHOME", "LOAD_FILAMENT", "UNLOAD_FILAMENT", "NOZZLE_WIPE_SMART",
-    "NOZZLE_WIPE_SMART_STOP",
+    "CHOME", "NOZZLE_WIPE_SMART", "NOZZLE_WIPE_SMART_STOP",
 ))
+#: Filament commands (KAN-9580): load, unload, change (M600), cut, and every
+#: step of the insert flow MuonUI sends (core/M1/macros/filament.cfg).
+GCODE_FILAMENT = frozenset((
+    "LOAD_FILAMENT", "UNLOAD_FILAMENT", "M600", "CUT_FILAMENT",
+    "FILAMENT_INSERT_FLOW", "FILAMENT_INSERT_CANCEL",
+    "FILAMENT_INSERT_FULL_PURGE", "FILAMENT_INSERT_FULL_PURGE_GATE",
+    "FILAMENT_INSERT_GRAB_MORE", "FILAMENT_INSERT_LOAD_FAILED_PROMPT",
+    "FILAMENT_INSERT_MODE_PROMPT", "FILAMENT_INSERT_QUICK_LOAD",
+    "FILAMENT_INSERT_SENSORLESS_LOAD", "FILAMENT_INSERT_SENSORLESS_RESULT",
+))
+#: SAVE_VARIABLE of only these names is the filament screen's own record of
+#: the material; any other SAVE_VARIABLE is the console's.
+FILAMENT_VARIABLES = frozenset(("muon_material", "muon_material_colour"))
+_SAVE_VARIABLE_NAME = re.compile(
+    r"^SAVE_VARIABLE\s+VARIABLE=([A-Za-z0-9_]+)\s+VALUE=\S*$", re.IGNORECASE)
 
 _TRADITIONAL = re.compile(r"[GMT]\d+(\.\d+)?", re.IGNORECASE)
 _EXTENDED = re.compile(r"[A-Z_][A-Z0-9_]*", re.IGNORECASE)
@@ -757,9 +786,9 @@ def _matches(endpoint: str, prefix: str) -> bool:
     return endpoint == prefix or endpoint.startswith(prefix + "/")
 
 
-def gcode_commands(script: Any) -> List[str]:
-    """The command word of each line of a G-code script, upper case."""
-    commands: List[str] = []
+def _gcode_lines(script: Any) -> List[Tuple[str, str]]:
+    """(command word upper case, the whole line) for each line of a script."""
+    lines: List[Tuple[str, str]] = []
     for line in str(script or "").splitlines():
         line = _LINE_NUMBER.sub("", line.split(";", 1)[0].strip())
         if not line or line.startswith("#"):
@@ -767,14 +796,29 @@ def gcode_commands(script: Any) -> List[str]:
         match = _TRADITIONAL.match(line)
         if match is None:
             match = _EXTENDED.match(line)
-        commands.append((match.group(0) if match else line.split()[0]).upper())
-    return commands
+        lines.append(
+            ((match.group(0) if match else line.split()[0]).upper(), line))
+    return lines
+
+
+def gcode_commands(script: Any) -> List[str]:
+    """The command word of each line of a G-code script, upper case."""
+    return [command for command, _line in _gcode_lines(script)]
+
+
+def _is_filament_variable(line: str) -> bool:
+    match = _SAVE_VARIABLE_NAME.match(line)
+    return match is not None and match.group(1).lower() in FILAMENT_VARIABLES
 
 
 def gcode_actions(script: Any) -> Tuple[Action, ...]:
     actions: List[Action] = []
-    for command in gcode_commands(script):
-        if command in GCODE_READ:
+    for command, line in _gcode_lines(script):
+        if command in GCODE_FILAMENT or (
+            command == "SAVE_VARIABLE" and _is_filament_variable(line)
+        ):
+            name = "filament"
+        elif command in GCODE_READ:
             name = "read"
         elif command in GCODE_ESTOP:
             name = "emergency_stop"
