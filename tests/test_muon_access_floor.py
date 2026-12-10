@@ -164,7 +164,9 @@ class _Server:
 
 
 class _Config:
-    """The [authorization] section of the shipped M1 config."""
+    """An [authorization] section handed to the real component: the shipped
+    one as is (`_unmodified_shipped_section`) or with trusted_clients modelled
+    (`_modelled_open_section`)."""
 
     def __init__(self, server: _Server, section: Dict[str, str]) -> None:
         self.server = server
@@ -197,28 +199,40 @@ class _Config:
         return [e for e in entries if e]
 
 
-def _shipped_authorization_section() -> Dict[str, str]:
+def _unmodified_shipped_section() -> Dict[str, str]:
+    """The [authorization] section exactly as the image ships it."""
     parser = configparser.ConfigParser(interpolation=None)
     parser.read(TEMPLATE, encoding="utf-8")
     section = dict(parser.items("authorization"))
     # Read from the kernel every 30 s on a device. Off here so the test does
-    # not depend on this machine's routes; none of the callers below needs it.
+    # not depend on this machine's routes; the shipped value is false anyway.
     section["trust_onlink_ipv6"] = "false"
-    # KAN-9774 (NAMED CHANGE): the SHIPPED list is loopback only since the LAN
-    # gate. The floor is defence in depth for ANY non-loopback caller that is
-    # authenticated (a gateway user is one), so this suite keeps proving it by
-    # modelling the list as it was opened before the gate. The assertions below
-    # are unchanged; only the precondition is stated here instead of inherited.
-    section["trusted_clients"] = "\n".join([
-        "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
-        "192.168.0.0/16", "10.42.0.0/24", "169.254.0.0/16", "fe80::/10",
-        "fc00::/7"])
     return section
 
 
-def _printer() -> Tuple[Authorization, _Server]:
+#: What trusted_clients held before the LAN gate (KAN-350 .. KAN-9774).
+MODELLED_OPEN_LIST = [
+    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
+    "192.168.0.0/16", "10.42.0.0/24", "169.254.0.0/16", "fe80::/10",
+    "fc00::/7",
+]
+
+
+def _modelled_open_section() -> Dict[str, str]:
+    """NOT THE DEVICE. The shipped section with trusted_clients set to the list
+    it held before the gate (KAN-9774, NAMED CHANGE of this fixture). The floor
+    is defence in depth for any authenticated non-loopback caller (a gateway
+    user is one), so most of this suite keeps proving it against an opened
+    list. `TestTheShippedConfig` states what the device actually does."""
+    section = _unmodified_shipped_section()
+    section["trusted_clients"] = "\n".join(MODELLED_OPEN_LIST)
+    return section
+
+
+def _printer(section: Optional[Dict[str, str]] = None
+             ) -> Tuple[Authorization, _Server]:
     server = _Server()
-    auth = Authorization(_Config(server, _shipped_authorization_section()))
+    auth = Authorization(_Config(server, section or _modelled_open_section()))
     # component_init's work, minus reading an empty table back.
     auth._initialize_users()
     return auth, server
@@ -286,7 +300,8 @@ class TestThePreconditions:
         assert list(auth.users) == [auth_mod.API_USER]
 
     @pytest.mark.parametrize("ip", NETWORK_CALLERS + [LOOPBACK])
-    def test_the_lan_the_hotspot_and_the_panel_are_trusted(self, ip):
+    def test_the_modelled_open_list_trusts_lan_hotspot_and_panel(self, ip):
+        """A precondition of this suite (the pre-gate list), NOT device behaviour."""
         auth, _ = _printer()
         assert _authenticate(auth, ip).username == auth_mod.TRUSTED_USER
 
@@ -388,7 +403,9 @@ class TestWhatStaysOpen:
     any one of them breaks Fluidd on the LAN."""
 
     @pytest.mark.parametrize("ip", NETWORK_CALLERS)
-    def test_fluidds_init_reads_still_answer(self, ip):
+    def test_fluidds_init_reads_answer_for_the_modelled_open_list(self, ip):
+        """Modelled config, not device behaviour: see TestTheShippedConfig and
+        the gateway-user variant below for the device."""
         auth, server = _printer()
         me = _as(auth, server, ip, "/access/user", RequestType.GET, {})
         assert me["username"] == auth_mod.TRUSTED_USER
@@ -455,3 +472,50 @@ class TestTheRule:
         with pytest.raises(HTTPError) as excinfo:
             _authenticate(auth, LAN)
         assert excinfo.value.status_code == 401
+
+
+GATEWAY = "192.0.2.1"
+
+
+def _gateway_user() -> Any:
+    from moonraker.components.muon_gateway import GatewayUser
+    return GatewayUser(username="muon-link:ab12", password="",
+                       source="muon_gateway", groups=["network"])
+
+
+class TestTheShippedConfig:
+    """What the device does, with the section UNMODIFIED (KAN-9774)."""
+
+    @pytest.mark.parametrize("ip", NETWORK_CALLERS)
+    def test_no_network_address_is_authenticated_by_address(self, ip):
+        auth, _ = _printer(_unmodified_shipped_section())
+        with pytest.raises(HTTPError) as err:
+            _authenticate(auth, ip)
+        assert err.value.status_code == 401
+
+    def test_the_panel_still_is(self):
+        auth, _ = _printer(_unmodified_shipped_section())
+        assert _authenticate(auth, LOOPBACK).username == auth_mod.TRUSTED_USER
+
+
+class TestTheGatewayAddress:
+    """Gate traffic arrives as 192.0.2.1 with a gateway user. It is a network
+    caller to the floor, whatever role the gate asked for."""
+
+    @pytest.mark.parametrize("endpoint,rtype", ACCOUNT_WRITES)
+    def test_the_four_account_writes_are_refused(self, endpoint, rtype):
+        _, server = _printer()
+        with pytest.raises(ServerError) as err:
+            _call(server, endpoint, RequestType.from_string(rtype), CREATE,
+                  GATEWAY, _gateway_user())
+        assert FLOOR_REFUSAL in str(err.value)
+
+    def test_fluidds_init_reads_answer_through_the_gateway_user(self):
+        _, server = _printer()
+        user = _gateway_user()
+        me = _call(server, "/access/user", RequestType.GET, {}, GATEWAY, user)
+        assert me["username"] == user.username
+        assert _call(server, "/access/users/list", RequestType.GET, {},
+                     GATEWAY, user) == {"users": []}
+        assert _call(server, "/access/api_key", RequestType.GET, {},
+                     GATEWAY, user)
