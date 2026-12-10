@@ -1427,6 +1427,14 @@ class TestTheOperatorKeepsItsRows:
             assert self._allowed(who, row, owner, preset, entry), (row,)
         for row in policy.OPERATOR_DENIED:
             assert not self._allowed(who, row, owner, preset, entry), (row,)
+        # Filament has no row of its own: LOAD_FILAMENT and UNLOAD_FILAMENT
+        # are classified as `motion` (GCODE_MOTION), so the Operator keeps
+        # them with it.
+        st = state(owner=owner, preset=preset, entry=entry)
+        for script in ("LOAD_FILAMENT", "UNLOAD_FILAMENT", "M104 S200"):
+            for action in policy.gcode_actions(script):
+                assert action.name in policy.OPERATOR_ROWS, script
+                assert policy.decide_action(action, who, st).allowed, script
 
     def test_the_denied_rows_are_the_admin_rows(self):
         assert set(policy.OPERATOR_DENIED) == set(ADMIN_ROWS)
@@ -1478,3 +1486,42 @@ class TestTheOperatorKeepsItsRows:
             "home", "h", policy.MEMBER, policy.OPERATOR, True, True)
         assert not policy.decide_action(
             policy.ACTIONS["motion"], member, st).allowed
+
+
+class TestTheRealOwnerIsNeverClamped:
+    """KAN-9580: the clamp is for Operators only. Both forms of the Owner
+    reach the same rows as any ADMIN principal, under every preset and owner
+    type."""
+
+    OWNERS = (policy.OWNER_ACCOUNT, policy.OWNER_ORGANISATION,
+              policy.OWNER_NONE)
+
+    @pytest.mark.parametrize("who", [
+        _claims(may_edit=True),
+        _claims(muon_role="owner", may_edit=True),
+        _claims(muon_role="owner"),
+    ], ids=["legacy-owner", "new-owner", "new-owner-no-legacy-claim"])
+    def test_the_owner_holds_admin_and_is_not_clamped(self, who):
+        assert who.level == policy.ADMIN and not who.clamped_operator
+
+    @pytest.mark.parametrize("owner", OWNERS)
+    @pytest.mark.parametrize("preset", ["relaxed", "standard", "strict"])
+    @pytest.mark.parametrize("who", [
+        _claims(may_edit=True),
+        _claims(muon_role="owner", may_edit=True),
+    ], ids=["legacy-owner", "new-owner"])
+    def test_the_owner_is_allowed_every_row_an_admin_is(
+        self, who, owner, preset
+    ):
+        admin = policy.Principal(
+            "gateway", "a", policy.ADMIN, policy.OPERATOR, True, True, True)
+        st = state(owner=owner, preset=preset)
+        for name, action in policy.ACTIONS.items():
+            if action.panel_only:
+                continue
+            assert (policy.decide_action(action, who, st).allowed
+                    == policy.decide_action(action, admin, st).allowed), name
+        for name in ADMIN_ROWS + ("print", "files", "motion", "heat"):
+            action = policy.ACTIONS[name]
+            if policy.required_level(action, st) <= policy.ADMIN:
+                assert policy.decide_action(action, who, st).allowed, name
