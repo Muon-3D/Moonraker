@@ -73,10 +73,17 @@ class TestAccepted:
         assert guard.violations(SHIPPED.read_text(encoding="utf-8")) == []
 
     @pytest.mark.parametrize("section", sorted(guard.ALLOWED_SECTION_TYPES))
-    def test_any_new_key_in_an_allowed_section_is_accepted(self, section):
+    def test_an_unlisted_key_in_an_allowed_section_is_refused(self, section):
+        # KAN-12652: per-section key allow-list again (a new result key is one
+        # reviewed line in ALLOWED_SECTION_KEYS, not open by default).
         assert guard.violations(
-            f"[{section}]\nsome_future_result = 1\nother:2\n") == []
-        assert guard.violations(_auto(f"[{section}]\nsome_future_result = 1")) == []
+            f"[{section}]\nsome_future_result = 1\n")
+        assert guard.violations(_auto(f"[{section}]\nsome_future_result = 1"))
+
+    @pytest.mark.parametrize("section", sorted(guard.ALLOWED_SECTION_TYPES))
+    def test_every_listed_key_is_accepted(self, section):
+        for key in sorted(guard.ALLOWED_SECTION_KEYS[section]):
+            assert guard.violations(_auto(f"[{section}]\n{key} = 1")) == [], key
 
     def test_a_named_profile_is_accepted(self):
         assert guard.violations("[bed_mesh PLA]\nversion = 1\n") == []
@@ -1313,3 +1320,45 @@ class TestDirectLanAdminIsRefusedToo:
         with pytest.raises(ServerError):
             _upload(fm, "hotend_fan_latch.state")
         assert _intact(cal)
+
+
+# --- KAN-9774/KAN-9561: per-section key allow-list ---------------------------
+# Keys core.cfg leaves at their defaults are safety settings; they stay
+# developer-mode only even inside an allowed section.
+
+_DEV_ONLY = [
+    ("heater_bed", "inline_resistor"), ("heater_bed", "pullup_resistor"),
+    ("extruder", "inline_resistor"), ("extruder", "pullup_resistor"),
+    ("heater_supply heater_bed", "fault_time"),
+    ("heater_supply heater_bed", "confirm_time"),
+    ("temperature_fan toolhead_fan_air", "off_below"),
+    ("temperature_fan toolhead_fan_air", "enable_pin"),
+    ("temperature_fan toolhead_fan_air", "max_delta"),
+    ("bed_mesh default", "fade_target"),
+]
+
+
+class TestPerSectionKeyAllowList:
+    @pytest.mark.parametrize("section,key", _DEV_ONLY)
+    def test_safety_keys_are_refused(self, section, key):
+        assert guard.violations(f"[{section}]\n{key} = 1\n"), (section, key)
+        assert guard.violations(_auto(f"[{section}]\n{key} = 1\n")), (section, key)
+
+    @pytest.mark.parametrize("section,key", [
+        ("load_cell_probe", "calibration_gain"),
+        ("heater_supply heater_bed", "resistance"),
+        ("temperature_fan toolhead_fan_air", "pid_kp"),
+        ("temperature_fan toolhead_fan_air", "pid_ki"),
+        ("temperature_fan toolhead_fan_air", "pid_kd"),
+        ("temperature_fan toolhead_fan_air", "control"),
+        ("bed_mesh default", "points"),
+    ])
+    def test_calibration_results_are_allowed(self, section, key):
+        assert guard.violations(_auto(f"[{section}]\n{key} = 1\n")) == []
+
+    def test_every_allowed_section_has_a_key_list_and_back(self):
+        assert set(guard.ALLOWED_SECTION_KEYS) == set(guard.ALLOWED_SECTION_TYPES)
+
+    def test_no_key_list_names_a_denied_key(self):
+        for stype, keys in guard.ALLOWED_SECTION_KEYS.items():
+            assert not (keys & guard.DENIED_KEYS), stype
