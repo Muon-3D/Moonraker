@@ -70,6 +70,26 @@ API_USER = "_API_KEY_USER_"
 TRUSTED_USER = "_TRUSTED_USER_"
 RESERVED_USERS = [API_USER, TRUSTED_USER]
 JWT_EXP_TIME = datetime.timedelta(hours=1)
+# MUON, KAN-9774: all a signed-out guest through muon-link may do while the
+# connection password is set: discovery, and the no-access emergency stop
+# (muon-link's Principal::NearbyEstop). HTTP (path, verb); the last two are the
+# transports only, and every call made over them is checked by endpoint.
+PASSWORD_GUEST_REQUESTS = frozenset((
+    ("/server/info", "GET"),
+    ("/access/info", "GET"),
+    ("/server/muon/identity", "GET"),
+    ("/printer/emergency_stop", "POST"),
+    ("/websocket", "GET"),
+    ("/server/jsonrpc", "POST"),
+))
+# The same by API endpoint. The stop is Klipper's own, registered without a
+# path, and its JSON-RPC call carries no meaningful verb.
+PASSWORD_GUEST_CALLS = frozenset((
+    "/server/info", "/access/info", "/server/muon/identity", "emergency_stop",
+))
+# muon_gateway token levels above a signed-out guest. No level at all, or one
+# this module does not know, is a signed-out guest (KAN-877).
+SIGNED_IN_LEVELS = frozenset(("signed_in_guest", "member", "admin"))
 JWT_HEADER = {
     'alg': "EdDSA",
     'typ': "JWT"
@@ -699,14 +719,58 @@ class Authorization:
         # until the owner resets the password at the panel; never promote them.
         return muon_floor.PANEL_LOGIN_USER in self.users
 
-    def panel_password_allows(
+    def password_gates_guest(
         self, user: Optional[UserInfo], ip: Optional[IPAddr]
     ) -> bool:
-        """Revalidate cached credentials across a panel password change."""
+        """MUON, KAN-9774: is this a signed-out guest through muon-link on a
+        printer with a connection password? If asking fails, it is."""
+        if (
+            user is None
+            or user.source != muon_floor.GATEWAY_USER_SOURCE
+            or muon_floor.local_address(ip)
+        ):
+            return False
+        level = getattr(user, "access_level", None)
+        if level in SIGNED_IN_LEVELS:
+            return False
+        # The Bluetooth setup phone names no level, and muon_floor already
+        # holds it to the setup routes until setup is complete.
+        if (
+            level is None
+            and muon_floor.is_bluetooth_address(ip)
+            and not muon_floor.setup_complete()
+        ):
+            return False
+        try:
+            return self.panel_login_set()
+        except Exception:
+            logging.exception("Unable to check for a connection password")
+            return True
+
+    def check_password_guest(
+        self, user: Optional[UserInfo], ip: Optional[IPAddr], endpoint: str
+    ) -> None:
+        """Refuse one API call of a gated guest, on any transport."""
+        if (
+            endpoint not in PASSWORD_GUEST_CALLS
+            and self.password_gates_guest(user, ip)
+        ):
+            raise self.server.error("Panel password authentication required", 401)
+
+    def panel_password_allows(
+        self, user: Optional[UserInfo], ip: Optional[IPAddr],
+        endpoint: str = "", method: str = ""
+    ) -> bool:
+        """Revalidate cached credentials across a panel password change. A
+        gated guest is allowed only for a named PASSWORD_GUEST_REQUESTS
+        request, never as a cached session."""
         if user is None or muon_floor.local_address(ip):
             return True
         if user.source == muon_floor.GATEWAY_USER_SOURCE:
-            return True
+            return (
+                (endpoint, method) in PASSWORD_GUEST_REQUESTS
+                or not self.password_gates_guest(user, ip)
+            )
         if user.username == muon_floor.PANEL_LOGIN_USER:
             return (
                 muon_floor.is_panel_login(user)
@@ -932,7 +996,12 @@ class Authorization:
         self.oneshot_tokens.pop(token, None)
 
     def get_oneshot_token(self, ip_addr: IPAddr, user: Optional[UserInfo]) -> str:
-        if not self.panel_password_allows(user, ip_addr):
+        # A gateway token is checked when it is spent, where the request is
+        # known: a gated guest still needs one for discovery and the stop.
+        if (
+            (user is None or user.source != muon_floor.GATEWAY_USER_SOURCE)
+            and not self.panel_password_allows(user, ip_addr)
+        ):
             raise self.server.error("Panel password authentication required", 401)
         token = base64.b32encode(os.urandom(20)).decode()
         event_loop = self.server.get_event_loop()
@@ -1022,7 +1091,8 @@ class Authorization:
         return None
 
     def _check_oneshot_token(
-        self, token: str, cur_ip: Optional[IPAddr]
+        self, token: str, cur_ip: Optional[IPAddr],
+        endpoint: str = "", method: str = ""
     ) -> Optional[UserInfo]:
         if token in self.oneshot_tokens:
             ip_addr, user, hdl = self.oneshot_tokens.pop(token)
@@ -1031,7 +1101,11 @@ class Authorization:
                 logging.info(f"Oneshot Token IP Mismatch: expected{ip_addr}"
                              f", Recd: {cur_ip}")
                 return None
-            if not self.panel_password_allows(user, cur_ip):
+            if not self.panel_password_allows(user, cur_ip, endpoint, method):
+                if user.source == muon_floor.GATEWAY_USER_SOURCE:
+                    # Refused outright: falling through would serve it as an
+                    # anonymous caller where auth is not required.
+                    raise HTTPError(401, "Panel password authentication required")
                 return None
             return user
         else:
@@ -1067,7 +1141,12 @@ class Authorization:
         # Check oneshot access token
         ost: Optional[List[bytes]] = request.arguments.get('token', None)
         if ost is not None:
-            ost_user = self._check_oneshot_token(ost[-1].decode(), ip)
+            path: str = getattr(request, "path", "")
+            app = self.server.lookup_component("application", None)
+            if app is not None:
+                path = app.parse_endpoint(path)
+            ost_user = self._check_oneshot_token(
+                ost[-1].decode(), ip, path, request.method or "")
             if ost_user is not None:
                 return ost_user
 

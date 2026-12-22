@@ -440,6 +440,12 @@ class BaseRemoteConnection(APITransport):
     def screen_rpc_request(
         self, api_def: APIDefinition, req_type: RequestType, args: Dict[str, Any]
     ) -> None:
+        # MUON, KAN-9774: every call, so a socket keeps no more than its
+        # caller may do now.
+        auth: AuthComp = self.server.lookup_component("authorization", None)
+        if auth is not None:
+            auth.check_password_guest(
+                self.user_info, self.authentication_ip, api_def.endpoint)
         self.check_authenticated(api_def)
 
     async def _process_message(self, message: str) -> None:
