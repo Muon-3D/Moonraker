@@ -868,7 +868,8 @@ class MuonSetup:
 
     def advance(self) -> None:
         """Move the cursor on, hiding steps that are not wanted when they come
-        up (01 §2: `update` with no internet, no update or no clock)."""
+        up (01 §2: `update` with no internet, no update or no clock). A `ready`
+        step with nothing to offer is done as the cursor reaches it."""
         doc = self.doc
         assert doc is not None
         while True:
@@ -876,6 +877,9 @@ class MuonSetup:
             current = doc["cursor"]
             if current == FINISH:
                 return
+            if current == "ready" and ready.nothing_offered(doc):
+                doc["steps"][current]["status"] = DONE
+                continue
             hide = self.hide_when_current.get(current)
             if hide is None or not hide(doc):
                 return
