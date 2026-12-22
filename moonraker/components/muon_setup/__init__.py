@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 
 NAMESPACE = "muon_setup"
 STATE_KEY = "state"
+MIGRATION_PENDING = "pending"
 #: Bookkeeping that is not part of the document: whether the completion marker
 #: reached Aux, and when the hotspot was asked to turn itself off.
 INTERNAL_KEY = "internal"
@@ -70,8 +71,8 @@ STARTUP_WAIT = 10.0
 WIFI_SHOW_LIMIT = 30
 #: How often to retry the migration check while it cannot decide.
 MIGRATION_RETRY = 3.0
-#: How long "can't tell yet" from the Wi-Fi scan or muon-link may hold the
-#: decision. Aux not answering holds it for as long as that lasts.
+#: How long silence from Aux or uncertainty from Wi-Fi or muon-link may hold
+#: the migration decision.
 MIGRATION_UNSURE_LIMIT = 600.0
 #: How often to retry writing or clearing the marker while Aux is down.
 MARKER_RETRY = 30.0
@@ -224,6 +225,7 @@ class MuonSetup:
         #: The stored document. None until the migration check has decided
         #: what this printer is (see _startup).
         self.doc: Optional[Dict[str, Any]] = None
+        self._deciding = False
         #: A document of a schema version this build does not know, from a
         #: newer build. Shown as complete and never written (02 §4).
         self.read_only_version: Optional[Any] = None
@@ -335,6 +337,7 @@ class MuonSetup:
             self.server.send_event(
                 "muon_setup:muon_setup_changed", self.public_state())
         else:
+            self._deciding = True
             await self._migrate()
         if poll:
             self._poll_task = self._spawn(self._poll())
@@ -393,21 +396,26 @@ class MuonSetup:
 
     async def _migrate(self) -> None:
         """01 §7: a printer updated from firmware with no setup flow must not
-        be sent into setup. Decide once, before anything is stored, and store
-        nothing until the answer is certain: a `new` saved on a guess traps a
-        field unit in setup on every later boot."""
+        be sent into setup. Look for evidence of earlier use before saving a
+        decision, with a bounded wait for sources that cannot answer."""
         loop = asyncio.get_event_loop()
-        first_unsure: Optional[float] = None
+        first_undecided: Optional[float] = None
         while not self._closed:
             verdict = await self._field_signals()
-            if verdict == UNSURE:
+            if verdict is None or verdict == UNSURE:
                 now = loop.time()
-                first_unsure = now if first_unsure is None else first_unsure
-                if now - first_unsure >= MIGRATION_UNSURE_LIMIT:
-                    logging.warning(
-                        "muon_setup: the Wi-Fi scan or muon-link still cannot "
-                        "say after %.0f s; deciding without them",
-                        MIGRATION_UNSURE_LIMIT)
+                if first_undecided is None:
+                    first_undecided = now
+                if now - first_undecided >= MIGRATION_UNSURE_LIMIT:
+                    if verdict is None:
+                        logging.warning(
+                            "muon_setup: Aux still not answering after %.0f s; "
+                            "deciding without it", MIGRATION_UNSURE_LIMIT)
+                    else:
+                        logging.warning(
+                            "muon_setup: the Wi-Fi scan or muon-link still cannot "
+                            "say after %.0f s; deciding without them",
+                            MIGRATION_UNSURE_LIMIT)
                     verdict = False
             if verdict is True or verdict is False:
                 ids = manifest.item_ids(self.manifest)
@@ -419,6 +427,7 @@ class MuonSetup:
                 else:
                     doc = model.new_document(ids)
                 self.doc = doc
+                self._deciding = False
                 await self._persist()
                 self._resolved.set()
                 self._notify()
@@ -607,18 +616,19 @@ class MuonSetup:
     def public_state(self) -> Dict[str, Any]:
         doc = self.doc
         if doc is None:
-            # Still deciding whether this printer is new (see _migrate). Say
-            # "complete": a printer in the field that briefly reads "new"
-            # would be sent into setup by the panel's boot-time guard, which
-            # is exactly what 01 §7 forbids, while a new printer that briefly
-            # reads "complete" is corrected by the next change notification.
+            # Before the database load, assume complete so stored printers
+            # never enter setup at boot. Only migration can report pending.
             doc = model.new_document(manifest.item_ids(self.manifest))
-            doc["state"] = "complete"
-            doc["cursor"] = FINISH
+            if self._deciding:
+                doc["state"] = MIGRATION_PENDING
+            else:
+                doc["state"] = "complete"
+                doc["cursor"] = FINISH
         public = copy.deepcopy(doc)
         public["driver"] = model.driver_public(doc.get("driver"), self.driver_lease)
         public["nearby"] = (
-            None if public["state"] == "complete" else self._nearby_public())
+            self._nearby_public() if public["state"] in ("new", "in_progress")
+            else None)
         live = self._live
         if live["printer"] is not None:
             public["printer"] = copy.deepcopy(live["printer"])

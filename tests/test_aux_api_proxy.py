@@ -459,7 +459,7 @@ def test_a_rename_is_bounded_and_must_be_a_string():
         assert excinfo.value.status_code == 400
 
 
-@pytest.mark.parametrize("state", ["new", "in_progress", "complete"])
+@pytest.mark.parametrize("state", ["new", "in_progress", "pending", "complete"])
 def test_the_identity_says_whether_setup_is_done(state: str):
     """02 §7: apps route a printer they found by this (06 §1)."""
     class Setup:

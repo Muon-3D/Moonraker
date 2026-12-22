@@ -12,6 +12,9 @@ import logging
 import getpass
 import asyncio
 import pathlib
+import copy
+import itertools
+import json
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
 from ..common import KlippyState, RequestType
@@ -63,6 +66,13 @@ UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 # between two "pending" log lines for the same Klippy method (KAN-2243).
 PENDING_CHECK_INTERVAL = 60.
 PENDING_LOG_INTERVAL = 60.
+READ_ONLY_METHODS = frozenset({
+    "info", "list_endpoints", "objects/list", "objects/query", "gcode/help"
+})
+READ_REQUEST_TIMEOUT = 10.
+MAX_PENDING_REQUESTS = 128
+MAX_PENDING_READS = 64
+MAX_READ_WAITERS = 256
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
 PY_EXEC_KEY = "klippy_connection.executable"
@@ -72,6 +82,9 @@ class KlippyConnection:
         self.server = config.get_server()
         self.uds_address = config.getpath(
             "klippy_uds_address", pathlib.Path("/tmp/klippy_uds")
+        )
+        self.limit_pending_requests = config.getboolean(
+            "klippy_request_limits", False
         )
         self.writer: Optional[asyncio.StreamWriter] = None
         self.connection_mutex: asyncio.Lock = asyncio.Lock()
@@ -101,6 +114,13 @@ class KlippyConnection:
         # registered remote methods should be of the notification type,
         # they do not return a response to Klippy after execution
         self.pending_requests: Dict[int, KlippyRequest] = {}
+        self.pending_reads: Dict[Tuple[str, str], KlippyRequest] = {}
+        self.read_waiters = 0
+        # Timed-out replies may arrive after a newer request has been sent.
+        self.request_ids = itertools.count(1)
+        # Let emergency stop bypass queued ordinary writes.
+        self.write_lock = asyncio.Lock()
+        self.emergency_write_lock = asyncio.Lock()
         self.remote_methods: Dict[str, FlexCallback] = {}
         self.klippy_reg_methods: List[str] = []
         self.register_remote_method(
@@ -216,21 +236,65 @@ class KlippyConnection:
             await self.close()
 
     async def _write_request(self, request: KlippyRequest) -> None:
-        if self.writer is None or self.closing:
-            request.set_exception(ServerError("Klippy Host not connected", 503))
+        writer = self.writer
+        if writer is None or self.closing:
+            self._fail_request(request, ServerError("Klippy Host not connected", 503))
             return
-        data = jsonw.dumps(request.to_dict()) + b"\x03"
         try:
-            self.writer.write(data)
-            await self.writer.drain()
+            data = jsonw.dumps(request.to_dict()) + b"\x03"
+        except (TypeError, ValueError):
+            if not self.limit_pending_requests:
+                raise
+            self._fail_request(
+                request, ServerError("Invalid Klippy request arguments", 400)
+            )
+            return
+        try:
+            writer.write(data)
+            await writer.drain()
         except asyncio.CancelledError:
-            request.set_exception(ServerError("Klippy Write Request Cancelled", 503))
+            self._fail_request(
+                request, ServerError("Klippy Write Request Cancelled", 503)
+            )
             raise
         except Exception:
-            request.set_exception(ServerError("Klippy Write Request Error", 503))
-            if not self.closing:
+            self._fail_request(request, ServerError("Klippy Write Request Error", 503))
+            if not self.closing and (
+                not self.limit_pending_requests or self.writer is writer
+            ):
                 logging.debug("Klippy Disconnection From _write_request()")
                 await self.close()
+
+    async def _write_bounded_request(self, request: KlippyRequest) -> None:
+        # Hold the lock through drain, even if the caller's read expires.
+        # Otherwise new reads could keep filling the transport buffer.
+        lock = (self.emergency_write_lock if request.rpc_method == "emergency_stop"
+                else self.write_lock)
+        async with lock:
+            request.queued_write = None
+            if self.pending_requests.get(request.id) is request:
+                await self._write_request(request)
+
+    def _pop_pending_request(self, req_id: int) -> Optional[KlippyRequest]:
+        request = self.pending_requests.pop(req_id, None)
+        if request is not None:
+            if request.read_key is not None:
+                self.pending_reads.pop(request.read_key)
+            if request.deadline is not None:
+                request.deadline.cancel()
+            if request.queued_write is not None:
+                request.queued_write.cancel()
+        return request
+
+    def _fail_request(self, request: KlippyRequest, error: ServerError) -> None:
+        if self.limit_pending_requests:
+            self._pop_pending_request(request.id)
+        request.set_exception(error)
+
+    def _expire_read(self, request: KlippyRequest) -> None:
+        self._fail_request(request, ServerError(
+            f"Klippy read request '{request.rpc_method}' timed out", 504
+        ))
 
     def register_remote_method(self,
                                method_name: str,
@@ -542,8 +606,11 @@ class KlippyConnection:
         # This is a response to a request, process
         req_id = cmd.get('id', None)
         request: Optional[KlippyRequest]
-        request = self.pending_requests.pop(req_id, None)
+        request = self._pop_pending_request(req_id)
         if request is None:
+            if self.limit_pending_requests:
+                logging.debug("Ignoring unmatched Klippy response ID: %s", req_id)
+                return
             logging.info(
                 f"No request matching request ID: {req_id}, "
                 f"response: {cmd}")
@@ -609,16 +676,9 @@ class KlippyConnection:
     async def request(self, web_request: WebRequest) -> Any:
         if not self.is_connected():
             raise ServerError("Klippy Host not connected", 503)
-        rpc_method = web_request.get_endpoint()
-        if rpc_method == "objects/subscribe":
+        if web_request.get_endpoint() == "objects/subscribe":
             return await self._request_subscripton(web_request)
-        else:
-            if rpc_method == "gcode/script":
-                script = web_request.get_str('script', "")
-                if script:
-                    self.server.send_event(
-                        "klippy_connection:gcode_received", script)
-            return await self._request_standard(web_request)
+        return await self._request_standard(web_request)
 
     async def _request_subscripton(self, web_request: WebRequest) -> Dict[str, Any]:
         async with self.subscription_lock:
@@ -710,14 +770,72 @@ class KlippyConnection:
     ) -> Any:
         rpc_method = web_request.get_endpoint()
         args = web_request.get_args()
-        # Create a base klippy request
-        base_request = KlippyRequest(rpc_method, args)
-        self.pending_requests[base_request.id] = base_request
-        self.event_loop.register_callback(self._write_request, base_request)
+        if self.limit_pending_requests:
+            if not self.is_connected():
+                raise ServerError("Klippy Host not connected", 503)
+            if (
+                rpc_method in READ_ONLY_METHODS and
+                (rpc_method != "info" or args.get("client_info") is None)
+            ):
+                return await self._request_read(rpc_method, args)
+            self._check_pending_limit(rpc_method)
+        if rpc_method == "gcode/script":
+            script = web_request.get_str('script', "")
+            if script:
+                self.server.send_event("klippy_connection:gcode_received", script)
+        request = self._start_request(rpc_method, args)
         try:
-            return await base_request.wait(timeout)
+            return await request.wait(timeout)
         finally:
-            self.pending_requests.pop(base_request.id, None)
+            # An admitted command still goes out once if the caller disconnects.
+            # Keep its slot until Klippy answers or the Klippy connection closes.
+            if not self.limit_pending_requests or timeout is not None:
+                self._pop_pending_request(request.id)
+
+    def _check_pending_limit(self, rpc_method: str) -> None:
+        limit = MAX_PENDING_REQUESTS
+        if rpc_method != "emergency_stop":
+            limit -= 1
+        if len(self.pending_requests) >= limit:
+            raise ServerError("Klippy request queue is full", 503)
+
+    def _start_request(
+        self, rpc_method: str, args: Dict[str, Any]
+    ) -> KlippyRequest:
+        request_id = next(self.request_ids) if self.limit_pending_requests else None
+        request = KlippyRequest(rpc_method, args, request_id)
+        self.pending_requests[request.id] = request
+        if self.limit_pending_requests:
+            request.queued_write = self.event_loop.create_task(
+                self._write_bounded_request(request)
+            )
+        else:
+            self.event_loop.register_callback(self._write_request, request)
+        return request
+
+    async def _request_read(self, rpc_method: str, args: Dict[str, Any]) -> Any:
+        if self.read_waiters >= MAX_READ_WAITERS:
+            raise ServerError("Too many callers waiting for Klippy reads", 503)
+        try:
+            read_key = (rpc_method, json.dumps(args, sort_keys=True))
+        except (TypeError, ValueError):
+            raise ServerError("Invalid Klippy request arguments", 400) from None
+        request = self.pending_reads.get(read_key)
+        if request is None:
+            self._check_pending_limit(rpc_method)
+            if len(self.pending_reads) >= MAX_PENDING_READS:
+                raise ServerError("Klippy read request queue is full", 503)
+            request = self._start_request(rpc_method, args)
+            request.read_key = read_key
+            self.pending_reads[read_key] = request
+            request.deadline = asyncio.get_running_loop().call_later(
+                READ_REQUEST_TIMEOUT, self._expire_read, request
+            )
+        self.read_waiters += 1
+        try:
+            return await request.wait_shared()
+        finally:
+            self.read_waiters -= 1
 
     def remove_subscription(self, conn: APITransport) -> None:
         self.subscriptions.pop(conn, None)
@@ -776,8 +894,8 @@ class KlippyConnection:
         self._methods_registered = False
         self._state = KlippyState.DISCONNECTED
         self._state.set_message("Klippy Disconnected")
-        for request in self.pending_requests.values():
-            request.set_exception(ServerError("Klippy Disconnected", 503))
+        for request in list(self.pending_requests.values()):
+            self._fail_request(request, ServerError("Klippy Disconnected", 503))
         self.pending_requests = {}
         self.subscriptions = {}
         self.subscription_cache.clear()
@@ -815,10 +933,16 @@ class KlippyConnection:
 
 # Basic KlippyRequest class, easily converted to dict for json encoding
 class KlippyRequest:
-    def __init__(self, rpc_method: str, params: Dict[str, Any]) -> None:
-        self.id = id(self)
+    def __init__(
+        self, rpc_method: str, params: Dict[str, Any], request_id: Optional[int] = None
+    ) -> None:
+        self.id = id(self) if request_id is None else request_id
         self.rpc_method = rpc_method
         self.params = params
+        self.read_key: Optional[Tuple[str, str]] = None
+        self.deadline: Optional[asyncio.TimerHandle] = None
+        self.queued_write: Optional[asyncio.Task] = None
+        self.bounded = request_id is not None
         self._fut = asyncio.get_running_loop().create_future()
 
     # Requests with no timeout that are waiting on Klippy, per method, and
@@ -880,9 +1004,23 @@ class KlippyRequest:
                     cls._pending_counts.pop(method, None)
                     cls._pending_last_log.pop(method, None)
 
-    def set_exception(self, exc: Exception) -> None:
+    async def wait_shared(self) -> Any:
+        # A caller can cancel independently and may mutate the decoded result.
+        result = await asyncio.shield(self._fut)
+        if isinstance(result, ServerError):
+            raise ServerError(str(result), result.status_code)
+        return copy.deepcopy(result)
+
+    def set_exception(self, exc: ServerError) -> None:
         if not self._fut.done():
+            # Give each reader its own exception and traceback.
+            if self.read_key is not None:
+                self._fut.set_result(exc)
+                return
             self._fut.set_exception(exc)
+            if self.bounded:
+                # Every caller may have disconnected. Awaiters still receive the error.
+                self._fut.exception()
 
     def set_result(self, result: Any) -> None:
         if not self._fut.done():
