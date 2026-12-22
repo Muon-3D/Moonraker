@@ -102,7 +102,10 @@ enable_custom_config_write_access: True
 # host cannot complete a TCP handshake from inside that prefix, so this is the
 # LAN and nothing wider. IPv6 only, so muon-link's 192.0.2.1 sentinel stays
 # out of reach (GATE-2(g)).
-trust_onlink_ipv6: true
+# KAN-9771 phase 1: false. It trusted a LAN browser by its (global) IPv6 address;
+# LAN browsers now go through the muon-link gate and are no longer trusted by
+# address at all, so trusted_clients is loopback only.
+trust_onlink_ipv6: false
 #
 # The `unless configured` half is `SEC-8` Level 1, in [muon_protection] below.
 # It is not a Moonraker user and never will be: a trusted client bypasses login
@@ -156,27 +159,16 @@ cors_domains:
 trusted_clients:
     127.0.0.0/8
     ::1/128
-# The customer's own network, whatever it turns out to be. All three RFC1918
-# ranges, because a printer is sold into a house and cannot know which one the
-# router uses.
-    10.0.0.0/8
-    172.16.0.0/12
-    192.168.0.0/16
-# The hotspot. NetworkManager's `method=shared` hands out 10.42.0.0/24, which
-# 10.0.0.0/8 already covers -- listed for nobody's benefit but the reader's, so
-# that removing the RFC1918 lines does not silently take the onboarding path with
-# it.
-    10.42.0.0/24
-# A client that reached the printer with no DHCP server in the way: 169.254/16 is
-# IPv4 link-local and fe80::/10 its IPv6 equivalent. A laptop plugged into a
-# printer on a bench with no router is the case.
-    169.254.0.0/16
-    fe80::/10
-# IPv6 unique local addresses -- the ULA the printer holds alongside its global
-# one. A browser on the same LAN often prefers IPv6, and an entry list that
-# covers only IPv4 private space produces a 401 that depends on which address
-# family the browser happened to choose.
-    fc00::/7
+# KAN-9771 phase 1 (KAN-9774). LOOPBACK ONLY, deliberately. The private and
+# link-local ranges that used to follow (RFC1918, the hotspot's 10.42.0.0/24,
+# 169.254/16, fe80::/10, fc00::/7) are gone: LAN and hotspot browsers no longer
+# reach Moonraker by address. nginx sends them to the muon-link gate on
+# 127.0.0.1:7132, which decides who may act (an open printer admits a guest, a
+# locked one needs a session) and then authenticates to Moonraker as the gate,
+# with a one-shot muon_gateway token. The gate and the touchscreen are the only
+# loopback clients. Moonraker binds 127.0.0.1 ([server] host above) and the
+# host firewall names neither 7125 nor 7132, so nothing off the device can
+# claim a trusted address.
 
 [octoprint_compat]
 

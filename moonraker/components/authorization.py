@@ -359,7 +359,9 @@ class Authorization:
         return self.get_oneshot_token(ip, user_info)
 
     async def _handle_login(self, web_request: WebRequest) -> Dict[str, Any]:
-        ip = web_request.get_ip_address()
+        # KAN-9774: the counter is keyed on the real client behind the gate,
+        # not on the one sentinel every gate caller shares.
+        ip = web_request.get_client_address()
         if ip is not None and self.check_logins_maxed(ip):
             raise HTTPError(
                 401, "Unauthorized, Maximum Login Attempts Reached"
@@ -1045,6 +1047,9 @@ class Authorization:
     async def authenticate_request(
         self, request: HTTPServerRequest, auth_required: bool = True
     ) -> Optional[UserInfo]:
+        # KAN-9774: every handler reaches here, so the client-address header is
+        # sanitised for all of them (files, welcome, bridge socket included).
+        muon_floor.sanitize_client_header(request)
         if request.method == "OPTIONS":
             return None
 

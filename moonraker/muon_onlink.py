@@ -144,3 +144,19 @@ class OnlinkPrefixes:
         if ip.ipv4_mapped is not None:
             return False
         return any(ip in net for net in self.prefixes(now))
+
+
+_SHARED: Optional[OnlinkPrefixes] = None
+
+
+def shared() -> OnlinkPrefixes:
+    """The printer's own on-link IPv6 prefixes, for CLASSIFICATION only.
+
+    KAN-9774: a LAN browser with a global IPv6 address on the printer's own /64
+    is a LAN caller. This grants nothing: ``trust_onlink_ipv6`` stays off in the
+    shipped config, so no authentication is given by address.
+    """
+    global _SHARED
+    if _SHARED is None:
+        _SHARED = OnlinkPrefixes()
+    return _SHARED

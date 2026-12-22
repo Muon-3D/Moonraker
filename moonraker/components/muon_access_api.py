@@ -127,7 +127,7 @@ class AccessApi:
         principal = self.principal(web_request)
         if principal is not None and principal.kind not in ("home",):
             return principal.name
-        return f"home:{web_request.get_ip_address()}"
+        return f"home:{web_request.get_client_address()}"
 
     def _home_caller(self, web_request: WebRequest) -> Optional[policy.Principal]:
         """The principal, or None for a caller at home that is not admitted;

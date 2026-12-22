@@ -21,7 +21,7 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
-from ... import muon_floor
+from ... import muon_floor, muon_onlink
 from ...common import TransportType
 from ...utils.exceptions import ServerError
 
@@ -47,6 +47,12 @@ GATEWAY_USER_SOURCE = muon_floor.GATEWAY_USER_SOURCE
 #: The hotspot's subnet: NetworkManager's shared mode on ap0.
 HOTSPOT_NET = ipaddress.ip_network("10.42.0.0/24")
 HOTSPOT_ADDRESS = "10.42.0.1"
+#: What counts as LAN for a gate-forwarded caller (the LAN gate contract): the
+#: private and link-local ranges only. Not ULA outside the printer's own
+#: prefixes, not TEST-NET, not 100.64/10 (CGNAT is remote).
+LAN_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "fe80::/10"))
 
 # What each kind of caller may do (02 §3). `internal` is another component in
 # this process, so it is treated as the panel.
@@ -72,7 +78,8 @@ PROTECTED_KINDS = frozenset({HOTSPOT, LAN})
 def caller_kind(webreq: WebRequest) -> str:
     return _kind(
         webreq.get_subscribable(), webreq.get_current_user(),
-        webreq.get_ip_address())
+        webreq.get_ip_address(),
+        muon_floor.forwarded_client_address(webreq.get_http_headers()))
 
 
 def connection_kind(connection: Any) -> str:
@@ -81,10 +88,12 @@ def connection_kind(connection: Any) -> str:
     filter what each connection is sent (KAN-429)."""
     return _kind(
         connection, getattr(connection, "user_info", None),
-        getattr(connection, "ip_addr", None))
+        getattr(connection, "ip_addr", None),
+        muon_floor.forwarded_client_address(
+            getattr(getattr(connection, "request", None), "headers", None)))
 
 
-def _kind(transport: Any, user: Any, ip: Any) -> str:
+def _kind(transport: Any, user: Any, ip: Any, client: Any = None) -> str:
     if getattr(transport, "transport_type", None) == TransportType.INTERNAL:
         return INTERNAL
     if user is not None and getattr(user, "source", None) == GATEWAY_USER_SOURCE:
@@ -95,6 +104,20 @@ def _kind(transport: Any, user: Any, ip: Any) -> str:
         # _check_oneshot_token compares them). Both halves are needed.
         if _same_address(ip, BLUETOOTH_SENTINEL):
             return BLUETOOTH
+        if client is not None and _same_address(ip, GATEWAY_SENTINEL):
+            # KAN-9774: a LAN or hotspot browser the muon-link gate forwarded.
+            # `client` exists only if the TCP peer was loopback (the gate) and
+            # nginx's value parsed as an address (muon_floor.
+            # sanitize_client_header). No header is `remote`, never hotspot.
+            if _in_network(client, HOTSPOT_NET):
+                return HOTSPOT
+            if (
+                any(_in_network(client, net) for net in LAN_NETS)
+                # The printer's own on-link IPv6 prefixes (classification
+                # only; trust_onlink_ipv6 stays off).
+                or muon_onlink.shared().contains(client)
+            ):
+                return LAN
         return REMOTE
     if ip is None:
         # MQTT and the like: no address, so nothing to trust.

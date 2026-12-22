@@ -12,3 +12,9 @@ start_moonraker
 build
 dist
 share
+
+# KAN-9774: never commit test-run certificates or keys
+*.pem
+privkey*
+moonraker-certs-*
+*moonraker-certs-*

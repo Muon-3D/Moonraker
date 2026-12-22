@@ -42,13 +42,15 @@ def ssl_certs() -> Iterator[Dict[str, pathlib.Path]]:
         tmp_path = pathlib.Path(tmpdir)
         cert_path = tmp_path.joinpath("certificate.pem")
         key_path = tmp_path.joinpath("privkey.pem")
-        cmd = (
-            f"openssl req -newkey rsa:4096 -nodes -keyout {key_path} "
-            f"-x509 -days 365 -out {cert_path} -sha256 "
-            "-subj '/C=US/ST=NRW/L=Earth/O=Moonraker/OU=IT/"
-            "CN=www.moonraker-test.com/emailAddress=mail@moonraker-test.com'"
-        )
-        args = shlex.split(cmd)
+        # A list, not shlex.split(cmd): POSIX splitting eats the backslashes of
+        # a Windows temp path and writes the key into the cwd (KAN-9774).
+        args = [
+            "openssl", "req", "-newkey", "rsa:4096", "-nodes",
+            "-keyout", str(key_path), "-x509", "-days", "365",
+            "-out", str(cert_path), "-sha256", "-subj",
+            "/C=US/ST=NRW/L=Earth/O=Moonraker/OU=IT/"
+            "CN=www.moonraker-test.com/emailAddress=mail@moonraker-test.com",
+        ]
         subprocess.run(args, check=True)
         yield {
             "ssl_certificate_path": cert_path,

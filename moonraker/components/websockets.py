@@ -381,6 +381,7 @@ class WebSocket(WebSocketHandler, BaseRemoteConnection):
     # Check Authorized User
     async def prepare(self) -> None:
         validate_real_ip_header(self.request.headers)
+        muon_floor.sanitize_client_header(self.request)
         if not muon_floor.setup_complete():
             muon_floor.check_bluetooth(
                 "/websocket", None,
