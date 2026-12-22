@@ -1102,7 +1102,8 @@ class Authorization:
                              f", Recd: {cur_ip}")
                 return None
             if not self.panel_password_allows(user, cur_ip, endpoint, method):
-                if user.source == muon_floor.GATEWAY_USER_SOURCE:
+                if (user is not None and
+                        user.source == muon_floor.GATEWAY_USER_SOURCE):
                     # Refused outright: falling through would serve it as an
                     # anonymous caller where auth is not required.
                     raise HTTPError(401, "Panel password authentication required")
