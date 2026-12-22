@@ -73,10 +73,17 @@ class TestAccepted:
         assert guard.violations(SHIPPED.read_text(encoding="utf-8")) == []
 
     @pytest.mark.parametrize("section", sorted(guard.ALLOWED_SECTION_TYPES))
-    def test_any_new_key_in_an_allowed_section_is_accepted(self, section):
+    def test_an_unlisted_key_in_an_allowed_section_is_refused(self, section):
+        # KAN-12652: per-section key allow-list again (a new result key is one
+        # reviewed line in ALLOWED_SECTION_KEYS, not open by default).
         assert guard.violations(
-            f"[{section}]\nsome_future_result = 1\nother:2\n") == []
-        assert guard.violations(_auto(f"[{section}]\nsome_future_result = 1")) == []
+            f"[{section}]\nsome_future_result = 1\n")
+        assert guard.violations(_auto(f"[{section}]\nsome_future_result = 1"))
+
+    @pytest.mark.parametrize("section", sorted(guard.ALLOWED_SECTION_TYPES))
+    def test_every_listed_key_is_accepted(self, section):
+        for key in sorted(guard.ALLOWED_SECTION_KEYS[section]):
+            assert guard.violations(_auto(f"[{section}]\n{key} = 1")) == [], key
 
     def test_a_named_profile_is_accepted(self):
         assert guard.violations("[bed_mesh PLA]\nversion = 1\n") == []
@@ -1011,7 +1018,7 @@ M1_AUTOSAVED = {
                        "z_offset = 0.0\ntrigger_counts = 30000\n"
                        "mesh_trigger_counts = 50000\nmesh_settle = 0.05",
     "temperature_fan toolhead_fan_air":
-        "control = pid\npid_kp = 1.0\npid_ki = 0.5\npid_kd = 0.1",
+        "pid_kp = 1.0\npid_ki = 0.5\npid_kd = 0.1",
     "load_cell": "counts_per_gram = 1.2\nreference_tare_counts = 100",
     "bed_tilt": "x_adjust = 0.0\ny_adjust = 0.0\nz_adjust = 0.0",
     "probe": "z_offset = 0.1",
@@ -1077,7 +1084,7 @@ class TestDeniedKeys:
 
     def test_temperature_fan_is_allowed(self):
         assert guard.violations(_auto(
-            "[temperature_fan CPU]\ncontrol = pid\npid_kp = 1\n")) == []
+            "[temperature_fan CPU]\npid_kp = 1\n")) == []
 
 
 # --- protected files (the D-018 latch, variables.cfg) -----------------------
@@ -1313,3 +1320,170 @@ class TestDirectLanAdminIsRefusedToo:
         with pytest.raises(ServerError):
             _upload(fm, "hotend_fan_latch.state")
         assert _intact(cal)
+
+
+# --- KAN-9774/KAN-9561: per-section key allow-list ---------------------------
+# Keys core.cfg leaves at their defaults are safety settings; they stay
+# developer-mode only even inside an allowed section.
+
+_DEV_ONLY = [
+    ("heater_bed", "inline_resistor"), ("heater_bed", "pullup_resistor"),
+    ("extruder", "inline_resistor"), ("extruder", "pullup_resistor"),
+    ("heater_supply heater_bed", "fault_time"),
+    ("heater_supply heater_bed", "confirm_time"),
+    ("temperature_fan toolhead_fan_air", "off_below"),
+    ("temperature_fan toolhead_fan_air", "enable_pin"),
+    ("temperature_fan toolhead_fan_air", "max_delta"),
+    ("temperature_fan toolhead_fan_air", "control"),
+    ("bed_mesh default", "fade_target"),
+]
+
+
+class TestPerSectionKeyAllowList:
+    @pytest.mark.parametrize("section,key", _DEV_ONLY)
+    def test_safety_keys_are_refused(self, section, key):
+        assert guard.violations(f"[{section}]\n{key} = 1\n"), (section, key)
+        assert guard.violations(_auto(f"[{section}]\n{key} = 1\n")), (section, key)
+
+    @pytest.mark.parametrize("section,key", [
+        ("load_cell_probe", "calibration_gain"),
+        ("heater_supply heater_bed", "resistance"),
+        ("temperature_fan toolhead_fan_air", "pid_kp"),
+        ("temperature_fan toolhead_fan_air", "pid_ki"),
+        ("temperature_fan toolhead_fan_air", "pid_kd"),
+        ("bed_mesh default", "points"),
+    ])
+    def test_calibration_results_are_allowed(self, section, key):
+        assert guard.violations(_auto(f"[{section}]\n{key} = 1\n")) == []
+
+    def test_every_allowed_section_has_a_key_list_and_back(self):
+        assert set(guard.ALLOWED_SECTION_KEYS) == set(guard.ALLOWED_SECTION_TYPES)
+
+    def test_no_key_list_names_a_denied_key(self):
+        for stype, keys in guard.ALLOWED_SECTION_KEYS.items():
+            assert not (keys & guard.DENIED_KEYS), stype
+
+
+# --- KAN-12652: every dangerous key, in every spelling ------------------------
+
+_PLAIN_AND_AUTOSAVE = [
+    lambda sec, key: f"[{sec}]\n{key} = 1\n",
+    lambda sec, key: f"#*# [{sec}]\n#*# {key} = 1\n",
+    # an indented #*# block, as an editor may leave it
+    lambda sec, key: f"  #*# [{sec}]\n  #*# {key} = 1\n",
+    # the section name and key in other cases (configparser lowercases keys)
+    lambda sec, key: f"#*# [{sec}]\n#*# {key.upper()} = 1\n",
+    lambda sec, key: f"#*# [{sec.upper()}]\n#*# {key} = 1\n",
+]
+
+
+class TestDangerousKeysEverySpelling:
+    @pytest.mark.parametrize("section,key", _DEV_ONLY)
+    @pytest.mark.parametrize("form", range(len(_PLAIN_AND_AUTOSAVE)))
+    def test_refused(self, section, key, form):
+        text = _PLAIN_AND_AUTOSAVE[form](section, key)
+        assert guard.violations(text), (form, section, key)
+
+    def test_the_two_sensor_wiring_keys_are_refused_for_both_heaters(self):
+        for sec in ("heater_bed", "extruder"):
+            for key in ("inline_resistor", "pullup_resistor"):
+                assert guard.violations(_auto(f"[{sec}]\n{key} = 1"))
+
+
+# --- KAN-12652: every key a Klipper calibration SAVES passes -----------------
+# Each block is what the named flow writes through configfile.set() in
+# Muon3D_Klipper (klippy/extras/*.py at origin/HEAD, Dec 2026), as the
+# SAVE_CONFIG #*# block holds it (Klipper writes pid_Kp; configparser folds the
+# case).
+
+_FLOWS = {
+    "PID_CALIBRATE extruder (pid_calibrate.py)":
+        "[extruder]\ncontrol = pid\npid_Kp = 17.485\npid_Ki = 1.850\n"
+        "pid_Kd = 41.308\n",
+    "PID_CALIBRATE heater_bed":
+        "[heater_bed]\ncontrol = pid\npid_Kp = 54.0\npid_Ki = 0.8\n"
+        "pid_Kd = 600.0\n",
+    "PID_CALIBRATE temperature_fan":
+        "[temperature_fan toolhead_fan_air]\npid_Kp = 1.000\npid_Ki = 0.500\n"
+        "pid_Kd = 0.100\n",
+    "MPC_CALIBRATE (control_mpc.py)":
+        "[heater_bed]\ncontrol = mpc\nblock_heat_capacity = 319.565\n"
+        "sensor_responsiveness = 0.110000\nambient_transfer = 1.19000\n"
+        "fan_ambient_transfer = 1.19, 1.5, 1.82\n",
+    "BED_MESH_CALIBRATE profile save (bed_mesh.py)":
+        "[bed_mesh default]\nversion = 1\npoints =\n"
+        "\t  -0.040104, -0.123698\n\t  0.186589, 0.125130\n"
+        "x_count = 2\ny_count = 2\nmesh_x_pps = 2\nmesh_y_pps = 2\n"
+        "algo = bicubic\ntension = 0.2\nmin_x = 25.0\nmax_x = 175.0\n"
+        "min_y = 35.0\nmax_y = 131.6\n",
+    "heater_supply resistance (heater_supply.py)":
+        "[heater_supply heater_bed]\nresistance = 14.213\n",
+    "SHAPER_CALIBRATE (shaper_calibrate.py)":
+        "[input_shaper]\nshaper_type_x = mzv\nshaper_freq_x = 58.8\n"
+        "shaper_type_y = mzv\nshaper_freq_y = 87.8\n",
+    "LOAD_CELL_CALIBRATE (load_cell.py)":
+        "[load_cell]\ncounts_per_gram = 1.2\nreference_tare_counts = 100\n",
+    "load_cell_probe calibration (load_cell_probe.py)":
+        "[load_cell_probe]\ncalibration_gain = 16\n"
+        "reference_max_load_counts = -415828\ntrigger_counts = 30000\n"
+        "mesh_trigger_counts = 50000\n",
+    "probe z_offset (probe.py)": "[probe]\nz_offset = 0.100\n",
+    "bed_tilt (bed_tilt.py)":
+        "[bed_tilt]\nx_adjust = 0.000000\ny_adjust = 0.000000\n"
+        "z_adjust = 0.000000\n",
+    "skew_correction (skew_correction.py)":
+        "[skew_correction mine]\nxy_skew = 0.0\nxz_skew = 0.0\nyz_skew = 0.0\n",
+}
+
+
+class TestEveryKlipperCalibrationSavePasses:
+    @pytest.mark.parametrize("flow", sorted(_FLOWS))
+    def test_flow(self, flow):
+        body = _FLOWS[flow]
+        assert guard.violations(_auto(body)) == [], flow
+        assert guard.violations(body) == [], flow
+
+
+# --- KAN-12652: the shipped calibration.cfg files, and the owner's write -----
+
+_FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures"
+_SHIPPED_FILES = ["calibration_M1.cfg", "calibration_M1-B0.cfg"]
+
+
+class TestShippedCalibrationFiles:
+    @pytest.mark.parametrize("name", _SHIPPED_FILES)
+    def test_the_file_passes_the_guard_without_developer_mode(self, name):
+        text = (_FIXTURES / name).read_text(encoding="utf-8")
+        assert guard.violations(text) == []
+
+    @pytest.mark.parametrize("name", _SHIPPED_FILES)
+    def test_an_owner_admin_write_is_accepted_end_to_end(self, tmp_path, name):
+        # developer mode off: the config root is not full-access, and the
+        # calibration folder takes the write through file_manager's guard
+        fm, cal, _ = _fm(tmp_path)
+        fm.full_access_roots = {"calibration", "gcodes"}
+        dest = cal / "calibration.cfg"
+        dest.write_text((_FIXTURES / name).read_text(encoding="utf-8"),
+                        encoding="utf-8")
+        fm._guard_calibration_write(str(dest), "calibration.cfg")
+        # and the policy lets an owner/admin send it with developer mode off
+        who = policy.Principal(
+            "gateway", "d", policy.ADMIN, policy.OPERATOR, False, True, True)
+        st = policy.AccessState(
+            entry=policy.ENTRY_PROTECTED, owner=policy.OWNER_ACCOUNT)
+        actions = policy.classify(
+            "/server/files/upload", RequestType.POST,
+            {"root": "calibration", "path": ""})
+        assert [policy.decide_action(a, who, st).allowed
+                for a in actions] == [True]
+
+    def test_a_dangerous_edit_of_the_shipped_file_is_refused_on_write(
+            self, tmp_path):
+        fm, cal, _ = _fm(tmp_path)
+        text = (_FIXTURES / "calibration_M1.cfg").read_text(encoding="utf-8")
+        dest = cal / "calibration.cfg"
+        dest.write_text(text + "#*#\n#*# [heater_supply heater_bed]\n"
+                        "#*# fault_time = 9999\n", encoding="utf-8")
+        with pytest.raises(ServerError) as exc:
+            fm._guard_calibration_write(str(dest), "calibration.cfg")
+        assert exc.value.status_code == 403

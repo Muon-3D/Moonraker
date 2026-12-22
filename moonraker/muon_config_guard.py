@@ -33,22 +33,23 @@
 # another file, run a shell command, or change a limit.  Anything else is
 # refused at the point of writing.
 #
-# KAN-9561 (Jack): the folder is editable without developer mode, and inside a
-# calibration section EVERY key is allowed.  The per-key lists that used to be
-# here refused each new calibration result (calibration_gain, KAN-9241) until
-# someone edited this file, and a refused save is a 403 on the user's screen.
-# What keeps calibration from becoming a developer-mode back door is not a key
-# list; it is that
-#   * only calibration sections are allowed at all (ALLOWED_SECTION_TYPES);
-#   * the sections that run code are refused by name (DENIED_SECTION_TYPES,
-#     DENIED_SECTION_PREFIXES, DENIED_SECTION_SUFFIXES) even though the
-#     allow-list would refuse them anyway, so a reviewer can read the rule;
-#   * in ANY section a key named ``gcode`` or ending ``_gcode``, and any value
-#     carrying a Jinja template, is refused (G-code can hide in a section the
-#     allow-list one day grows);
-#   * DENIED_KEYS, the heater safety envelope, is refused even in [extruder]
-#     and [heater_bed]: Klipper itself rejects those at load, which would stop
-#     the printer starting, so refusing the write is the kinder lock.
+# KAN-9561 (Jack): the folder is editable without developer mode, so a
+# calibration result is never a 403 because this file was not edited first --
+# but "every key in an allowed section" was too wide.  Keys that core.cfg
+# leaves at their defaults are safety settings in disguise: [heater_bed]
+# inline_resistor / pullup_resistor (the bed reads cold and overheats unseen),
+# [heater_supply] fault_time / confirm_time (the heater fault latch off),
+# [temperature_fan] off_below / enable_pin / max_delta, [bed_mesh] fade_target.
+# So there are two layers:
+#   * ALLOWED_SECTION_KEYS: per section, the keys a calibration run really
+#     writes (what SAVE_CONFIG's configfile.set() calls name).  A new result
+#     key is one line here, reviewed; it is not open by default;
+#   * the second layer, which stays: only calibration sections at all
+#     (ALLOWED_SECTION_TYPES); the sections that run code refused by name
+#     (DENIED_SECTION_*); a key named ``gcode`` or ending ``_gcode`` and any
+#     Jinja template refused in ANY section; and DENIED_KEYS, the heater safety
+#     envelope, refused even if a key list one day names it (Klipper itself
+#     rejects those at load, which would stop the printer starting).
 #
 # Note this does not constrain SAVE_CONFIG: Klipper writes the file directly on
 # disk and never goes through Moonraker's file API.  The guard applies to human
@@ -74,8 +75,9 @@ GUARDED_ROOT = "calibration"
 MAX_GUARDED_BYTES = 1 << 20  # 1 MiB
 
 # The sections calibration is for: the set of ``configfile.set()`` targets in
-# the Klipper fork, i.e. what SAVE_CONFIG writes on this machine.  Every key is
-# allowed inside them (see the header), apart from DENIED_KEYS.
+# the Klipper fork, i.e. what SAVE_CONFIG writes on this machine.  Inside each,
+# only the keys listed in ALLOWED_SECTION_KEYS (below) are allowed, and never
+# a DENIED_KEYS entry (see the header).
 ALLOWED_SECTION_TYPES: FrozenSet[str] = frozenset({
     "bed_mesh",          # "[bed_mesh default]": a saved mesh profile
     "extruder",          # PID / MPC tuning
@@ -143,6 +145,56 @@ KLIPPER_SAFETY_OPTIONS: FrozenSet[str] = frozenset({
 DENIED_KEYS: FrozenSet[str] = KLIPPER_SAFETY_OPTIONS | frozenset({
     "heater_power", "cooling_fan", "ambient_temp_sensor",
 })
+
+# PID and MPC model constants, written by heaters.py and control_mpc.py.
+# Deliberately absent: max_temp, min_temp, max_power, max_error, heater_power,
+# cooling_fan, ambient_temp_sensor (the safety envelope and the hardware
+# description), and the sensor wiring (inline_resistor, pullup_resistor).
+_HEATER_TUNING: FrozenSet[str] = frozenset({
+    "control",
+    "pid_kp", "pid_ki", "pid_kd", "pid_version",
+    "block_heat_capacity", "sensor_responsiveness",
+    "ambient_transfer", "fan_ambient_transfer",
+    "filament_density", "filament_heat_capacity",
+})
+
+# Per allowed section, the keys a calibration result writes.  Every section in
+# ALLOWED_SECTION_TYPES has an entry (a test holds the two in step).
+ALLOWED_SECTION_KEYS: Dict[str, FrozenSet[str]] = {
+    # bed_mesh.py saves a profile section, e.g. "[bed_mesh default]".  Not
+    # fade_target / fade_start / fade_end: those are config, not the profile.
+    "bed_mesh": frozenset({
+        "version", "points", "x_count", "y_count",
+        "mesh_x_pps", "mesh_y_pps", "algo", "tension",
+        "min_x", "max_x", "min_y", "max_y",
+    }),
+    "extruder": _HEATER_TUNING,
+    "heater_bed": _HEATER_TUNING,
+    # [heater_supply heater_bed] saves only the measured resistance, not
+    # fault_time / confirm_time (the heater fault latch).
+    "heater_supply": frozenset({"resistance"}),
+    # PID autotune only (pid_calibrate.py writes pid_Kp/Ki/Kd; the guard
+    # lowercases keys).  Not `control` -- no flow writes it here and Klipper
+    # rejects it -- nor off_below, enable_pin, max_delta, target_temp...
+    "temperature_fan": frozenset({"pid_kp", "pid_ki", "pid_kd"}),
+    "input_shaper": frozenset({
+        "shaper_type_x", "shaper_freq_x", "damping_ratio_x",
+        "shaper_type_y", "shaper_freq_y", "damping_ratio_y",
+    }),
+    "bed_tilt": frozenset({"x_adjust", "y_adjust", "z_adjust"}),
+    "skew_correction": frozenset({"xy_skew", "xz_skew", "yz_skew"}),
+    "load_cell": frozenset({"counts_per_gram", "reference_tare_counts"}),
+    # trigger_counts, mesh_trigger_counts and mesh_settle: per-printer probe
+    # triggers (Muon3D_Klipper#157).  calibration_gain: the ADC gain those
+    # counts were saved at (Muon3D_Klipper#185; 0e20175 on master).
+    "load_cell_probe": frozenset({
+        "z_offset", "reference_max_load_counts",
+        "counts_per_gram", "reference_tare_counts", "trigger_phase",
+        "trigger_counts", "mesh_trigger_counts", "mesh_settle",
+        "calibration_gain",
+    }),
+    "probe": frozenset({"z_offset"}),
+}
 
 # Files in the calibration folder that Klipper reads or writes itself but that
 # are NOT calibration configs.  Nothing may write, delete, rename onto or off,
@@ -322,6 +374,11 @@ def violations(text: str) -> List[str]:
                     out.append(
                         f"[{section}] '{key}' is a safety limit, not a "
                         "calibration result")
+                elif (stype in ALLOWED_SECTION_KEYS
+                      and key not in ALLOWED_SECTION_KEYS[stype]):
+                    out.append(
+                        f"[{section}] '{key}' is not a calibration result "
+                        "this section saves")
                 if any(m in key or m in value for m in _TEMPLATE_MARKERS):
                     out.append(
                         f"[{section}] '{key}': a template is not allowed in "
