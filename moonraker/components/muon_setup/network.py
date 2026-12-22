@@ -30,7 +30,7 @@ import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
-from . import caller, clock, model, update
+from . import caller, clock, model, psk_seal, update
 from ...utils.exceptions import ServerError
 
 if TYPE_CHECKING:
@@ -910,10 +910,25 @@ async def handle_network(
             return model.error(
                 "unsupported_security", "hidden networks are not supported")
         psk = args.get("psk")
+        sealed = args.get("psk_sealed")
         if security in ("open", "owe"):
-            if psk is not None:
+            if psk is not None or sealed is not None:
                 return _invalid("psk")
         elif security not in ("open", "owe"):
+            if sealed is not None:
+                # KAN-12608: the password arrives sealed to the printer's
+                # per-session key. `psk` must then be absent.
+                if psk is not None:
+                    return _invalid("psk")
+                psk, refusal = _open_sealed(ctx, sealed, "psk", security, ssid)
+                if refusal is not None:
+                    return refusal
+            elif psk is not None:
+                refusal = _plaintext_refusal(setup)
+                if refusal is not None:
+                    return refusal
+                if setup.psk_sealer.enabled:
+                    ctx.after_commit.append(setup.count_plaintext_psk)
             if not isinstance(psk, str) or not _valid_psk(psk):
                 return _invalid("psk")
         region_arg = args.get("region")
@@ -966,6 +981,42 @@ async def handle_network(
             phase="saving", ssid=ssid, forget=not saved_before, connect_started=False)
         return None
     return await setup.write(webreq, handler, after_complete=True)
+
+
+def _plaintext_refusal(setup: MuonSetup) -> Optional[Dict[str, Any]]:
+    """KAN-12608: `require_sealed_psk` refuses a plaintext secret, but only
+    where the printer can take a sealed one: with no libsodium on the image
+    the page must still work."""
+    if setup.require_sealed_psk and setup.psk_sealer.enabled:
+        return model.error(
+            "sealed_required",
+            "send the secret sealed (`psk_sealed`), not as plain text",
+            field="psk")
+    return None
+
+
+def _open_sealed(
+    ctx: WriteContext, sealed: Any, field: str, security: Optional[str],
+    ssid: str
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Open a sealed secret bound to this request. Returns (secret, None),
+    or (None, the error to answer). The envelope's `enc` is recorded once
+    the write commits. Nothing from the ciphertext, the key or the secret
+    goes in an error, a log line or an exception."""
+    setup = ctx.setup
+    try:
+        secret, enc = setup.psk_sealer.open(
+            sealed, field=field, security=security, ssid=ssid)
+    except psk_seal.KeyRotated:
+        # The client reads the state again and seals to the new key.
+        return None, model.error(
+            "key_rotated", "the seal key changed; seal again to the key "
+            "in the state (a key from the panel's QR is replaced only by "
+            "scanning the panel again)", field=field)
+    except psk_seal.SealError:
+        return None, _invalid(field)
+    ctx.after_commit.append(lambda: setup.record_sealed(enc))
+    return secret, None
 
 
 def _valid_psk(psk: str) -> bool:

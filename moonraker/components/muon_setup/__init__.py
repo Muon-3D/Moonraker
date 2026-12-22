@@ -37,8 +37,8 @@ from typing import (
 from urllib.parse import urlencode
 
 from . import (
-    caller, clock, language, manifest, model, name, network, ready, region,
-    remote, update)
+    caller, clock, language, manifest, model, name, network, psk_seal, ready,
+    region, remote, update)
 from .model import DONE, FINISH, HIDDEN, PENDING, SKIPPED
 from ... import muon_access_policy, muon_floor
 from ...utils.exceptions import ServerError
@@ -147,6 +147,10 @@ class WriteContext:
         #: Set by a handler whose change lives outside the document (the
         #: time zone's `tz_source`), so it is still committed and announced.
         self.changed = False
+        #: KAN-12608: callables run once the change is committed, inside the
+        #: write lock (a sealed secret's `enc` is recorded here, so a refused
+        #: or failed write leaves it usable).
+        self.after_commit: List[Callable[[], None]] = []
 
     @property
     def doc(self) -> Dict[str, Any]:
@@ -213,6 +217,20 @@ class MuonSetup:
         self.join_timeout = config.getint("join_timeout", 45, minval=5)
         self.manifest_path = config.get("ready_manifest", DEFAULT_READY_MANIFEST)
         self.manifest = manifest.load(self.manifest_path)
+        # KAN-12608: with this on, a Wi-Fi password sent as plain `psk` is
+        # refused (`sealed_required`). Off in the first image, so apps that do
+        # not seal yet keep working; flipping it is Jack's decision, once the
+        # app versions that seal are the floor.
+        self.require_sealed_psk = config.getboolean(
+            "require_sealed_psk", False)
+        #: The per-session key the sealed secrets are opened with. In RAM
+        #: only, made again at start, set-up complete and reset.
+        self.psk_sealer = psk_seal.PskSealer()
+        self.psk_plaintext_accepted = 0
+        if self.require_sealed_psk and not self.psk_sealer.enabled:
+            logging.warning(
+                "muon_setup: require_sealed_psk is on but sealing is not "
+                "available on this image; plaintext stays accepted")
 
         self.database = self.server.lookup_component("database")
         self.database.register_local_namespace(NAMESPACE, forbidden=True)
@@ -645,6 +663,9 @@ class MuonSetup:
         public["clock"] = clock
         public["region"] = copy.deepcopy(live["region"])
         public["capabilities"] = dict(live["capabilities"])
+        seal = self.psk_sealer.public()
+        if seal is not None:
+            public["capabilities"]["psk_seal"] = seal
         # Key order as in 02 §6, for anyone reading a dump.
         order = ("version", "rev", "state", "cursor", "driver", "nearby", "op",
                  "printer", "hotspot", "clock", "region", "capabilities",
@@ -653,6 +674,26 @@ class MuonSetup:
 
     def _notify(self) -> None:
         self.server.send_event("muon_setup:muon_setup_changed", self.public_state())
+
+    def count_plaintext_psk(self) -> None:
+        """KAN-12608: a plaintext Wi-Fi password was taken while sealing was
+        on offer. A count only; never the value."""
+        self.psk_plaintext_accepted += 1
+        logging.info("muon_setup: psk_plaintext_accepted=%d",
+                     self.psk_plaintext_accepted)
+
+    def rotate_seal(self) -> None:
+        """A new seal key, announced so the panel's QR follows it."""
+        self.psk_sealer.rotate()
+        self._notify()
+
+    def record_sealed(self, enc: bytes) -> None:
+        """Remember an accepted sealed secret; a full replay set rotates the
+        key, and the new one is announced."""
+        before = self.psk_sealer.rotations
+        self.psk_sealer.record(enc)
+        if self.psk_sealer.rotations != before:
+            self._notify()
 
     async def _persist(self) -> None:
         assert self.doc is not None
@@ -828,6 +869,13 @@ class MuonSetup:
                     self.doc = before
                     self._pending_op = None
                     raise
+            for hook in ctx.after_commit:
+                try:
+                    hook()
+                except Exception:
+                    # Committed already: a bookkeeping hook must not turn
+                    # the answer into a 500 or drop the op started above.
+                    logging.exception("muon_setup: after-commit hook failed")
             started_op, self._pending_op = self._pending_op, None
         if started_op is not None:
             self._op_task = asyncio.ensure_future(self._run_op(*started_op))
@@ -1180,6 +1228,8 @@ class MuonSetup:
                     step["status"] = SKIPPED
             doc["state"] = "complete"
             doc["cursor"] = FINISH
+            # KAN-12608: the set-up session's seal key ends with set-up.
+            ctx.after_commit.append(self.rotate_seal)
             self._spawn(self._on_complete(webreq))
             return None
         return await self.write(webreq, handler, after_complete=True)
@@ -1378,6 +1428,7 @@ class MuonSetup:
                 await self._persist()
                 await self._persist_internal()
                 self._resolved.set()
+                self.psk_sealer.rotate()
                 self._notify()
         # OS-7's DELETE /setup/complete, so the hotspot's H1 rule sees a new
         # printer again. Retried every 30 s while Aux is down, for as long as
