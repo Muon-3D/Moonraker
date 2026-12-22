@@ -128,6 +128,11 @@ async def refresh_macros(setup: MuonSetup) -> None:
 def settle(setup: MuonSetup, doc: Dict[str, Any]) -> None:
     """The step is done when every required item that is offered is done.
 
+    With no required item offered (KAN-12154: the shipped default on a printer
+    without MUON_SELF_TEST) it is done when every offered item is done or
+    skipped, and with nothing offered at all only once the step is reached --
+    never at first boot, as a done step is not offered again.
+
     After `complete`, a skipped step stays `skipped` -- it is what the
     "Finish setup" card lists -- until then (02 §5.10). A done step is never
     taken back.
@@ -139,15 +144,30 @@ def settle(setup: MuonSetup, doc: Dict[str, Any]) -> None:
     if step["status"] == model.SKIPPED and not complete:
         return
     items = _manifest_items(setup)
-    required: List[Dict[str, Any]] = [
-        state for state in step["items"]
-        if items.get(state["id"], {}).get("required")
-        and state["status"] != model.HIDDEN
+    offered: List[Dict[str, Any]] = [
+        state for state in step["items"] if state["status"] != model.HIDDEN
     ]
-    if all(state["status"] == model.DONE for state in required):
+    required = [
+        state for state in offered
+        if items.get(state["id"], {}).get("required")
+    ]
+    if required:
+        finished = all(state["status"] == model.DONE for state in required)
+    elif offered:
+        finished = all(state["status"] in (model.DONE, model.SKIPPED)
+                       for state in offered)
+    else:
+        finished = model.reachable(doc, "ready")
+    if finished:
         step["status"] = model.DONE
         if not complete and doc["cursor"] == "ready":
             setup.advance()
+
+
+def nothing_offered(doc: Dict[str, Any]) -> bool:
+    """Every ready item is hidden, or the manifest lists none."""
+    return all(state["status"] == model.HIDDEN
+               for state in doc["steps"]["ready"]["items"])
 
 
 def _earlier_required_pending(setup: MuonSetup, doc: Dict[str, Any],

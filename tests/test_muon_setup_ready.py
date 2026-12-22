@@ -402,3 +402,115 @@ def test_a_shipped_manifest_drives_the_items(tmp_path: Path):
         return await post(h, "remove_foam", "confirm")
     assert run(go())["state"]["steps"]["ready"]["status"] == "done"
     assert manifest.load(str(path)) == shipped
+
+
+class TestShippedDefault:
+    """KAN-12154: the manifest the image really gets, on a printer with no
+    MUON_SELF_TEST. It has no required item left to offer."""
+
+    @staticmethod
+    def start(stored: Dict[str, Any]) -> Harness:
+        return harness(stored, macros=[],
+                       ready_manifest="/nonexistent/ready.json")
+
+    @staticmethod
+    def at_ready() -> Dict[str, Any]:
+        stored = at_ready()
+        stored["steps"]["ready"]["items"] = [
+            {"id": item_id, "status": "pending", "error": None}
+            for item_id in manifest.item_ids(manifest.DEFAULT_MANIFEST)]
+        return stored
+
+    def test_the_step_is_not_done_at_first_boot(self):
+        async def go():
+            h = await self.start(state_with()).start()
+            await ready.refresh_macros(h.setup)
+            return h
+        h = run(go())
+        assert h.doc["cursor"] == "language"
+        assert h.doc["steps"]["ready"]["items"][0]["status"] == "hidden"
+        assert h.doc["steps"]["ready"]["status"] == "pending"
+
+    @pytest.mark.parametrize("action,status", [
+        ("confirm", "done"), ("skip", "skipped")])
+    def test_settling_filament_completes_the_step(self, action: str,
+                                                  status: str):
+        async def go():
+            h = await self.start(self.at_ready()).start()
+            assert h.doc["cursor"] == "ready"
+            assert h.doc["steps"]["ready"]["status"] == "pending"
+            return await post(h, "load_filament", action)
+        state = run(go())["state"]
+        assert state["steps"]["ready"]["items"][1]["status"] == status
+        assert state["steps"]["ready"]["status"] == "done"
+        assert state["cursor"] == "finish"
+
+    def test_a_macro_that_arrives_later_is_offered(self):
+        async def go():
+            h = await self.start(state_with()).start()
+            h.server.components["klippy_apis"].objects.append(
+                "gcode_macro muon_self_test")
+            await ready.refresh_macros(h.setup)
+            return h
+        h = run(go())
+        assert h.doc["steps"]["ready"]["items"][0]["status"] == "pending"
+        assert h.doc["steps"]["ready"]["status"] == "pending"
+
+    def test_a_complete_printer_keeps_its_done_step(self):
+        async def go():
+            stored = self.at_ready()
+            stored["state"] = "complete"
+            stored["cursor"] = "finish"
+            stored["steps"]["ready"]["status"] = "done"
+            h = await self.start(stored).start()
+            await ready.refresh_macros(h.setup)
+            return h
+        assert run(go()).doc["steps"]["ready"]["status"] == "done"
+
+    def test_a_stored_clips_item_is_dropped_and_setup_still_finishes(self):
+        async def go():
+            stored = self.at_ready()
+            stored["steps"]["ready"]["items"].insert(0, {
+                "id": "transport_clips", "status": "pending", "error": None})
+            h = await self.start(stored).start()
+            assert [i["id"] for i in h.doc["steps"]["ready"]["items"]] == [
+                "self_test", "load_filament"]
+            await post(h, "load_filament", "confirm")
+            return await h.post("/finish", {"rev": h.doc["rev"]})
+        state = run(go())["state"]
+        assert state["state"] == "complete"
+        assert state["steps"]["ready"]["status"] == "done"
+
+
+class TestNothingOffered:
+    """A manifest whose every item is hidden: the step is done once the cursor
+    gets to it, never before, and setup does not wait there."""
+
+    @staticmethod
+    def start(tmp_path: Path, items: List[Dict[str, Any]]) -> Harness:
+        path = tmp_path / "ready.json"
+        path.write_text(json.dumps({"version": 1, "items": items}),
+                        encoding="utf-8")
+        stored = state_with(
+            language={"status": "done", "value": "en"},
+            network={"status": "skipped"}, name={"status": "done"},
+            update={"status": "hidden"})
+        stored["steps"]["ready"]["items"] = [
+            {"id": item["id"], "status": "pending", "error": None}
+            for item in items]
+        return harness(stored, macros=[], ready_manifest=str(path))
+
+    @pytest.mark.parametrize("items", [
+        [manifest.DEFAULT_MANIFEST["items"][0]], []], ids=["macro", "empty"])
+    def test_the_cursor_passes_an_empty_step(
+            self, tmp_path: Path, items: List[Dict[str, Any]]):
+        async def go():
+            h = await self.start(tmp_path, items).start()
+            await ready.refresh_macros(h.setup)
+            assert h.doc["cursor"] == "remote"
+            assert h.doc["steps"]["ready"]["status"] == "pending"
+            return await h.post("/skip", {"rev": h.doc["rev"],
+                                          "step": "remote"})
+        state = run(go())["state"]
+        assert state["steps"]["ready"]["status"] == "done"
+        assert state["cursor"] == "finish"
