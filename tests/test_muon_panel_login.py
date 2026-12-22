@@ -29,6 +29,7 @@ from moonraker.components import muon_protection
 from moonraker.components.database import SqliteProvider, SqlTableWrapper
 from moonraker.components.authorization import Authorization
 from moonraker.components.muon_protection import MuonProtection
+from moonraker.components.muon_gateway import GatewayUser
 from moonraker.components.websockets import WebsocketManager, WebSocket, BridgeSocket
 from moonraker.components.klippy_connection import KlippyConnection
 from moonraker import muon_access_policy
@@ -185,7 +186,9 @@ class TestAuthenticateRequest:
     def test_a_paired_client_still_gets_in_with_its_gateway_token(self):
         auth = _authorization()
         _run(auth.set_panel_login("correct horse"))
-        gateway_user = UserInfo("muon-link:ab", "", source="muon_gateway")
+        gateway_user = GatewayUser(
+            "muon-link:ab", "", source="muon_gateway", access_level="admin",
+            access_role="operator")
         hdl = type("_H", (), {"cancel": lambda self: None})()
         auth.oneshot_tokens["tok"] = (  # type: ignore[assignment]
             ipaddress.ip_address(SENTINEL), gateway_user, hdl)
@@ -703,7 +706,9 @@ class TestPanelCredentialBoundary:
     def test_first_password_revokes_network_sockets_bridges_and_oneshots(self):
         auth = _authorization()
         trusted = UserInfo(auth_mod.TRUSTED_USER, "")
-        gateway = UserInfo("muon-link:ab", "", source="muon_gateway")
+        gateway = GatewayUser(
+            "muon-link:ab", "", source="muon_gateway", access_level="admin",
+            access_role="operator")
         sockets = [self._socket(ip, user) for ip, user in
                    [(LAN, trusted), (HOTSPOT, trusted), (LOOPBACK, trusted),
                     (MAPPED_LOOPBACK, trusted), (SENTINEL, gateway)]]

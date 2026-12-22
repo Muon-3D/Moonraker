@@ -806,8 +806,12 @@ class RPCHandler(AuthorizedRequestHandler, APITransport):
         self, api_def: APIDefinition, req_type: RequestType, args: Dict[str, Any]
     ) -> None:
         auth: AuthComp = self.server.lookup_component("authorization", None)
+        if auth is not None:
+            # MUON, KAN-9774: each call of a batch, by its own endpoint.
+            auth.check_password_guest(
+                self.current_user, self.ip_addr, api_def.endpoint)
         if auth is not None and not auth.panel_password_allows(
-            self.current_user, self.ip_addr
+            self.current_user, self.ip_addr, "/server/jsonrpc", "POST"
         ):
             self.current_user = None
         if self.current_user is None and api_def.auth_required:
