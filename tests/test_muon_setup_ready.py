@@ -7,7 +7,9 @@ run_gcode that succeeds or raises the way klippy_apis does.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -56,11 +58,28 @@ class FakeKlippyApis:
         return "ok"
 
 
+# The shipped default no longer has a confirm item ahead of the self-test
+# (KAN-12154 dropped the transport clips), but the guards below -- a macro waits
+# for every earlier required item, a confirm is panel-only -- still need one.
+# This manifest is the default plus a test-only required confirm item in front.
+TEST_MANIFEST = copy.deepcopy(manifest.DEFAULT_MANIFEST)
+TEST_MANIFEST["items"].insert(0, {
+    "id": "pre_check", "kind": "confirm", "required": True,
+    "title_key": "setup.ready.pre_check.title",
+    "body_key": "setup.ready.pre_check.body"})
+_TEST_MANIFEST_DIR = tempfile.TemporaryDirectory()
+TEST_MANIFEST_PATH = Path(_TEST_MANIFEST_DIR.name) / "ready.json"
+TEST_MANIFEST_PATH.write_text(json.dumps(TEST_MANIFEST), encoding="utf-8")
+
+
 def at_ready(**items: str) -> Dict[str, Any]:
     stored = state_with(
         language={"status": "done", "value": "en"},
         network={"status": "skipped"}, name={"status": "done"},
         update={"status": "hidden"}, remote={"status": "done", "mode": "local"})
+    stored["steps"]["ready"]["items"] = [
+        {"id": item["id"], "status": "pending", "error": None}
+        for item in TEST_MANIFEST["items"]]
     for state in stored["steps"]["ready"]["items"]:
         if state["id"] in items:
             state["status"] = items[state["id"]]
@@ -69,6 +88,7 @@ def at_ready(**items: str) -> Dict[str, Any]:
 
 def harness(stored: Dict[str, Any], macros: Optional[List[str]] = None,
             **options: str) -> Harness:
+    options.setdefault("ready_manifest", str(TEST_MANIFEST_PATH))
     h = Harness(stored=stored, options=options)
     h.server.components["klippy_connection"] = FakeKlippyConnection()
     h.server.components["klippy_apis"] = FakeKlippyApis(
@@ -82,11 +102,11 @@ def post(h: Harness, item: str, action: str, kind: str = "panel") -> Any:
 
 
 class TestItems:
-    def test_confirming_the_clips_and_passing_the_self_test_finishes_it(self):
+    def test_confirming_the_first_item_and_passing_the_self_test_finishes_it(self):
         async def go():
             h = await harness(at_ready()).start()
             assert h.doc["cursor"] == "ready"
-            confirm = await post(h, "transport_clips", "confirm")
+            confirm = await post(h, "pre_check", "confirm")
             assert confirm["ok"] is True
             assert confirm["state"]["steps"]["ready"]["status"] == "pending"
             start = await post(h, "self_test", "start")
@@ -105,7 +125,7 @@ class TestItems:
 
     def test_a_failing_self_test_says_why_and_can_be_run_again(self):
         async def go():
-            h = await harness(at_ready(transport_clips="done")).start()
+            h = await harness(at_ready(pre_check="done")).start()
             h.server.components["klippy_apis"].fail_with = "Endstop x still triggered"
             await post(h, "self_test", "start")
             await h.setup.drain()
@@ -126,7 +146,7 @@ class TestItems:
 
     def test_a_running_macro_makes_every_other_write_busy(self):
         async def go():
-            h = await harness(at_ready(transport_clips="done")).start()
+            h = await harness(at_ready(pre_check="done")).start()
             apis = h.server.components["klippy_apis"]
             apis.gate = asyncio.Event()
             start = await post(h, "self_test", "start")
@@ -148,7 +168,7 @@ class TestItems:
         assert items[2]["status"] == "done"
 
     @pytest.mark.parametrize("item,action", [
-        ("transport_clips", "start"), ("self_test", "confirm"),
+        ("pre_check", "start"), ("self_test", "confirm"),
         ("no_such_item", "confirm"), ("self_test", "run"),
     ])
     def test_the_wrong_action_or_item_is_invalid(self, item: str, action: str):
@@ -159,7 +179,7 @@ class TestItems:
 
     def test_skipping_an_item_does_not_count_as_doing_it(self):
         async def go():
-            h = await harness(at_ready(transport_clips="done")).start()
+            h = await harness(at_ready(pre_check="done")).start()
             return await post(h, "self_test", "skip", kind="hotspot")
         result = run(go())
         assert result["state"]["steps"]["ready"]["items"][1]["status"] == "skipped"
@@ -198,20 +218,20 @@ class TestItems:
 class TestMotionGuards:
     """02 §5.10: the self-test moves the printer."""
 
-    def test_the_self_test_waits_for_the_transport_clips(self):
+    def test_the_self_test_waits_for_an_earlier_required_item(self):
         async def go():
             h = await harness(at_ready()).start()
             result = await post(h, "self_test", "start")
             return h, result
         h, result = run(go())
         assert result["error"]["code"] == "invalid_step"
-        assert result["error"]["detail"]["pending"] == ["transport_clips"]
+        assert result["error"]["detail"]["pending"] == ["pre_check"]
         assert h.server.components["klippy_apis"].ran == []
 
     @pytest.mark.parametrize("state", ["printing", "paused"])
     def test_nothing_moves_over_a_print_running_or_paused(self, state: str):
         async def go():
-            h = await harness(at_ready(transport_clips="done")).start()
+            h = await harness(at_ready(pre_check="done")).start()
             h.server.components["klippy_apis"].print_state = state
             return h, await post(h, "self_test", "start")
         h, result = run(go())
@@ -221,7 +241,7 @@ class TestMotionGuards:
     def test_the_macro_is_checked_again_at_start(self):
         """Defined when the step loaded, gone by the time of the press."""
         async def go():
-            h = await harness(at_ready(transport_clips="done")).start()
+            h = await harness(at_ready(pre_check="done")).start()
             apis = h.server.components["klippy_apis"]
             apis.objects.remove("gcode_macro MUON_SELF_TEST")
             return h, await post(h, "self_test", "start")
@@ -245,7 +265,7 @@ class TestMotionGuards:
 class TestGuards:
     @pytest.mark.parametrize("kind", ["hotspot", "lan"])
     @pytest.mark.parametrize("action,item", [
-        ("start", "self_test"), ("confirm", "transport_clips")])
+        ("start", "self_test"), ("confirm", "pre_check")])
     def test_start_and_confirm_are_panel_only(self, kind: str, action: str,
                                               item: str):
         async def go():
@@ -258,7 +278,7 @@ class TestGuards:
 
     def test_nothing_starts_while_printing(self):
         async def go():
-            h = await harness(at_ready(transport_clips="done")).start()
+            h = await harness(at_ready(pre_check="done")).start()
             h.server.components["klippy_connection"].printing = True
             return h, await post(h, "self_test", "start")
         h, result = run(go())
@@ -267,7 +287,7 @@ class TestGuards:
 
     def test_nothing_starts_before_klippy_is_ready(self):
         async def go():
-            h = await harness(at_ready(transport_clips="done")).start()
+            h = await harness(at_ready(pre_check="done")).start()
             h.server.components["klippy_connection"].ready = False
             return await post(h, "self_test", "start")
         assert run(go())["error"]["code"] == "printer_not_ready"
@@ -276,21 +296,21 @@ class TestGuards:
         async def go():
             h = await harness(state_with(
                 language={"status": "done", "value": "en"})).start()
-            return await post(h, "transport_clips", "confirm")
+            return await post(h, "pre_check", "confirm")
         assert run(go())["error"]["code"] == "invalid_step"
 
 
 class TestUndefinedMacros:
     def test_a_macro_klipper_does_not_define_is_hidden_not_required(self):
         """Until the hardware team's MUON_SELF_TEST exists, confirming the
-        clips is enough to be ready."""
+        other required item is enough to be ready."""
         async def go():
             h = await harness(at_ready(), macros=[]).start()
             await ready.refresh_macros(h.setup)
             assert h.doc["steps"]["ready"]["items"][1]["status"] == "hidden"
             hidden = await post(h, "self_test", "start")
             assert hidden["error"]["code"] == "invalid_step"
-            return await post(h, "transport_clips", "confirm")
+            return await post(h, "pre_check", "confirm")
         result = run(go())
         assert result["state"]["steps"]["ready"]["status"] == "done"
 
@@ -308,7 +328,7 @@ class TestUndefinedMacros:
         """The owner skipped `ready`; a macro disappearing later must not
         quietly turn that skip into `done`."""
         async def go():
-            stored = at_ready(transport_clips="done")
+            stored = at_ready(pre_check="done")
             stored["steps"]["ready"]["status"] = "skipped"
             stored["cursor"] = "finish"
             h = harness(stored, macros=[])
@@ -342,14 +362,14 @@ class TestUndefinedMacros:
 
 class TestAfterSetupCard:
     def test_the_card_keeps_ready_until_its_required_items_are_done(self):
-        """Stopping halfway (clips confirmed, the self-test failed) must not
+        """Stopping halfway (the first item confirmed, the self-test failed) must not
         drop `ready` off the "Finish setup" card (02 §5.10)."""
         async def go():
             h = await harness(at_ready()).start()
             await h.post("/skip", {"rev": h.doc["rev"], "step": "ready"})
             await h.post("/finish", {"rev": h.doc["rev"]})
             await h.setup.drain()
-            await post(h, "transport_clips", "confirm")
+            await post(h, "pre_check", "confirm")
             assert h.doc["steps"]["ready"]["status"] == "skipped"
             h.server.components["klippy_apis"].fail_with = "probe failed"
             await post(h, "self_test", "start")
@@ -362,7 +382,7 @@ class TestAfterSetupCard:
     def test_a_done_step_is_never_taken_back(self):
         async def go():
             h = await harness(at_ready()).start()
-            await post(h, "transport_clips", "confirm")
+            await post(h, "pre_check", "confirm")
             await post(h, "self_test", "start")
             await h.setup.drain()
             assert h.doc["steps"]["ready"]["status"] == "done"
@@ -385,7 +405,7 @@ class TestAfterSetup:
             await h.post("/finish", {"rev": h.doc["rev"]})
             await h.setup.drain()
             assert h.doc["steps"]["ready"]["status"] == "skipped"
-            await post(h, "transport_clips", "confirm")
+            await post(h, "pre_check", "confirm")
             await post(h, "self_test", "start")
             await h.setup.drain()
             return h

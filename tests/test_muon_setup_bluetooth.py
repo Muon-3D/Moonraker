@@ -44,8 +44,7 @@ def in_setup() -> Dict[str, Any]:
 
 
 def complete() -> Dict[str, Any]:
-    doc = model.migrated_document(["transport_clips", "self_test",
-                                   "load_filament"])
+    doc = model.migrated_document(["self_test", "load_filament"])
     doc["rev"] = 7
     return doc
 

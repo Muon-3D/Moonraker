@@ -57,7 +57,7 @@ class TestFreshStartAndMigration:
             return state
         state = run(go())
         assert [i["id"] for i in state["steps"]["ready"]["items"]] == [
-            "transport_clips", "self_test", "load_filament"]
+            "self_test", "load_filament"]
 
     @pytest.mark.parametrize("signal", [
         "marker", "saved_wifi", "connected_wifi_on_an_older_image",
@@ -285,7 +285,7 @@ class TestFreshStartAndMigration:
                 stored=stored, options={"ready_manifest": str(path)}).start()
         items = run(go()).doc["steps"]["ready"]["items"]
         assert items == [
-            {"id": "transport_clips", "status": "done", "error": None},
+            {"id": "self_test", "status": "done", "error": None},
             {"id": "wipe_nozzle", "status": "pending", "error": None},
         ]
 
@@ -1493,11 +1493,11 @@ class TestManifest:
         lambda m: m["items"].append(dict(m["items"][0])),          # repeated id
         lambda m: m["items"][0].update(kind="video"),
         lambda m: m["items"][0].update(required="yes"),
-        lambda m: m["items"][1].pop("macro"),
-        lambda m: m["items"][2].pop("flow"),
+        lambda m: m["items"][0].pop("macro"),
+        lambda m: m["items"][1].pop("flow"),
         lambda m: m["items"][0].update(title_key="Remove the clips"),  # copy
         lambda m: m["items"][0].update(image="../../etc/passwd"),
-        lambda m: m["items"][1].update(est_seconds=-1),
+        lambda m: m["items"][0].update(est_seconds=-1),
     ])
     def test_an_invalid_manifest_is_refused_and_the_default_used(
         self, breakage: Any, tmp_path: Path

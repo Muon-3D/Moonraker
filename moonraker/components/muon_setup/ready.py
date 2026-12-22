@@ -8,9 +8,8 @@
 # only skip.
 #
 # A macro item moves the printer, so it starts only when every earlier
-# required item is done (the transport clips come off first), Klipper defines
-# the macro at that moment, no print is running or paused, and Klippy is
-# ready.
+# required item is done, Klipper defines the macro at that moment, no print
+# is running or paused, and Klippy is ready.
 #
 # The manifest and the MUON_SELF_TEST macro are provisional (decision D6). A
 # pending macro item whose macro Klipper does not define is hidden rather than
