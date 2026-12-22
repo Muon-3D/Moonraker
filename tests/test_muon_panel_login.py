@@ -814,6 +814,20 @@ class TestPanelApiKeyAndSetupRole:
         _run(auth.set_panel_login(None))
         assert _run(auth._handle_info_request(request))["default_source"] == "ldap"
 
+    @pytest.mark.parametrize("ip", [LAN, LOOPBACK, SENTINEL, None])
+    @pytest.mark.parametrize("password", [None, "correct horse"])
+    def test_access_info_fields_are_fixed(self, ip, password):
+        # The exact set: a new field needs this test changed on purpose
+        auth = _authorization()
+        auth.ldap = None
+        if password is not None:
+            _run(auth.set_panel_login(password))
+        request = WebRequest(
+            "/access/info", {}, RequestType.GET,
+            ip_addr=None if ip is None else ipaddress.ip_address(ip))
+        assert set(_run(auth._handle_info_request(request))) == {
+            "default_source", "available_sources", "login_required", "trusted"}
+
     def test_protected_access_reaches_password_validation_and_refresh(self):
         from moonraker.common import APIDefinition, TransportType
 

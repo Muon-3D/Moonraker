@@ -130,6 +130,49 @@ class TestTheContract:
         assert err.value.status_code == 403
 
 
+class TestOwnerContactDetails:
+    """Account contact details are returned only to the owner and admins."""
+
+    @staticmethod
+    def _get(who):
+        _access, server = printer_for(
+            {"printer": {"owner": "account", "email": "sam@example.com",
+                         "entry": "open"}})
+        return call(server, "get", who=who)
+
+    @staticmethod
+    def _gateway(level, role="operator", principal="device:someone"):
+        return caller({"kind": "gateway", "level": level, "role": role,
+                       "home": False, "principal": principal})
+
+    def test_the_owner_and_admins_get_them(self):
+        for who in (PANEL, self._gateway("admin")):
+            assert self._get(who)["owner"] == {
+                "kind": "account", "email": "sam@example.com"}
+
+    @pytest.mark.parametrize("who", [
+        HOME,
+        caller({"kind": "password"}),
+        caller({"kind": "gateway", "level": "signed-out-guest",
+                "role": "operator", "home": True, "principal": "guest"}),
+        caller({"kind": "gateway", "level": "signed-in-guest",
+                "role": "operator", "home": False, "principal": "device:p"}),
+        caller({"kind": "gateway", "level": "member",
+                "role": "operator", "home": False, "principal": "device:m"}),
+        caller({"kind": "gateway", "level": "admin",
+                "role": "viewer", "home": False, "principal": "device:v"}),
+    ], ids=["lan", "password", "signed-out-guest", "paired", "member",
+            "admin-viewer"])
+    def test_other_callers_get_the_kind_and_the_same_rest(self, who):
+        answer = self._get(who)
+        assert answer["owner"] == {"kind": "account"}
+        assert "sam@example.com" not in json.dumps(answer)
+        full = self._get(PANEL)
+        for key in ("entry", "ways", "privateUploads", "dataMode",
+                    "levelsPreset"):
+            assert answer[key] == full[key]
+
+
 class TestTheOtherSettings:
     def test_private_uploads_data_and_levels_need_the_protection_row(self):
         trusted = caller(CASES[3]["caller"])

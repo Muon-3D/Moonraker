@@ -596,6 +596,39 @@ def resolve_principal(
 
 
 # ---------------------------------------------------------------------------
+# Account contact details
+# ---------------------------------------------------------------------------
+
+
+def sees_owner_contact(principal: Optional[Principal]) -> bool:
+    """Account contact details are returned only to the owner and admins,
+    the printer's own screen among them."""
+    return (
+        principal is not None
+        and principal.level >= ADMIN
+        and principal.role == OPERATOR
+    )
+
+
+def caller_sees_owner_contact(
+    transport: Optional[Any], ip_addr: Optional[Any], user: Optional[Any]
+) -> bool:
+    """sees_owner_contact() for a request or a connection. It does not depend
+    on the entry: no caller it admits by the entry is an admin."""
+    return sees_owner_contact(
+        resolve_principal(transport, ip_addr, user, ENTRY_PROTECTED))
+
+
+def without_account(link: Any) -> Any:
+    """A muon-link phase for a caller without the contact details, never
+    changing `link`: `account` is an empty string, as clients decode the phase
+    by its fields, and `linked` says whether the printer is linked."""
+    if not isinstance(link, dict):
+        return link
+    return dict(link, account="", linked=link.get("phase") == "linked")
+
+
+# ---------------------------------------------------------------------------
 # Which action a request is
 # ---------------------------------------------------------------------------
 

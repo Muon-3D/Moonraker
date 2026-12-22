@@ -21,7 +21,7 @@ FLUIDD_LOCALE_KEY = "uiSettings.general.locale"
 
 
 def register(setup: MuonSetup) -> None:
-    setup.server.register_endpoint(
+    setup.register_endpoint(
         "/server/muon/setup/language", ["POST"],
         lambda webreq: handle_language(setup, webreq))
 

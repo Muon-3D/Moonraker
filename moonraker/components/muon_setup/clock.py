@@ -159,7 +159,7 @@ async def refresh(setup: MuonSetup) -> None:
 # --------------------------------------------------------------------------
 
 def register(setup: MuonSetup) -> None:
-    reg = setup.server.register_endpoint
+    reg = setup.register_endpoint
     reg("/server/muon/setup/clock", ["POST"],
         lambda webreq: handle_clock(setup, webreq))
     reg("/server/muon/setup/timezone", ["POST"],
