@@ -32,6 +32,8 @@ def reset():
 def clients():
     manager = WebsocketManager.__new__(WebsocketManager)
     manager.clients = {}
+    manager.server = SimpleNamespace(
+        lookup_component=lambda name, default=None: default)
     messages = []
     for uid, who in enumerate((ANA, BEN, ADMIN, HOME, PANEL)):
         received = []

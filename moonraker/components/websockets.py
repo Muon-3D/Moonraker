@@ -188,7 +188,7 @@ class WebsocketManager:
     def add_client(self, sc: BaseRemoteConnection) -> None:
         auth: AuthComp = self.server.lookup_component("authorization", None)
         if auth is not None and not auth.panel_password_allows(
-            sc.user_info, sc.authentication_ip
+            sc.user_info, sc.authentication_ip, "/websocket", "GET"
         ):
             self._close_password_client(sc)
         self.clients[sc.uid] = sc
@@ -263,8 +263,14 @@ class WebsocketManager:
         data: Union[List, Tuple] = [],
         mask: List[int] = []
     ) -> None:
+        auth: AuthComp = self.server.lookup_component("authorization", None)
         for sc in list(self.clients.values()):
             if sc.uid in mask or sc.need_auth:
+                continue
+            # MUON, KAN-9774: a gated guest's socket hears nothing.
+            if auth is not None and auth.password_gates_guest(
+                sc.user_info, sc.authentication_ip
+            ):
                 continue
             filtered = muon_access_policy.filter_notification(name, data, sc)
             if filtered is None:
