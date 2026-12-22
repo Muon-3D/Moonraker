@@ -236,6 +236,7 @@ def writable_name(name: str) -> bool:
     """Default-deny: only a plain `*.cfg` may be written in calibration."""
     return name.lower().endswith(CALIBRATION_SUFFIX)
 
+
 # Markers of a Jinja template in any value.
 _TEMPLATE_MARKERS = ("{%", "{{")
 
