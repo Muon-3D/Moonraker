@@ -2178,3 +2178,90 @@ class TestRestoreReportKAN3358:
             info = h.doc["steps"]["network"]["error"]["detail"]
             assert info["restored_previous"] is True
         run(go())
+
+
+class TestTheAddressFollowsThePrinter:
+    """KAN-12581: the join's address went stale at the next DHCP lease."""
+
+    @pytest.fixture(autouse=True)
+    def _no_ioctl(self, monkeypatch):
+        monkeypatch.setattr(network, "_ipv4_ioctl", lambda _ifname: None)
+
+    @staticmethod
+    def joined_state(**step: Any) -> Dict[str, Any]:
+        fields = {"status": "done", "kind": "wifi", "ssid": SSID,
+                  "addresses": ["10.0.0.9"], "region_confirmed": True}
+        fields.update(step)
+        return state_with(language={"status": "done", "value": "en"},
+                          network=fields)
+
+    def test_a_moved_address_is_read_and_announced_once(self):
+        async def go():
+            h = Harness(stored=self.joined_state())
+            machine = h.server.components["machine"]
+            machine.addresses = ["10.0.0.9"]
+            await h.setup._startup(poll=False)
+            await h.setup.refresh_live()
+            assert await h.setup.refresh_live(full=False) is False
+            rev = h.doc["rev"]
+
+            machine.addresses = ["192.168.7.20"]
+            step = h.setup.public_state()["steps"]["network"]
+            assert step["addresses"] == ["192.168.7.20"]
+            assert await h.setup.refresh_live(full=False) is True
+            assert await h.setup.refresh_live(full=False) is False
+
+            # Computed, like the hotspot: nothing is stored, `rev` stays.
+            assert h.doc["rev"] == rev
+            assert h.doc["steps"]["network"]["addresses"] == ["10.0.0.9"]
+        run(go())
+
+    def test_an_uplink_that_is_down_keeps_its_last_address(self):
+        async def go():
+            h = Harness(stored=self.joined_state())
+            h.server.components["machine"].addresses = []
+            await h.setup._startup(poll=False)
+            step = h.setup.public_state()["steps"]["network"]
+            assert step["addresses"] == ["10.0.0.9"]
+        run(go())
+
+    def test_a_drop_after_a_move_does_not_bring_the_old_address_back(self):
+        async def go():
+            h = Harness(stored=self.joined_state())
+            machine = h.server.components["machine"]
+            machine.addresses = ["192.168.7.20"]
+            await h.setup._startup(poll=False)
+            await h.setup.refresh_live()
+
+            machine.addresses = []
+            assert await h.setup.refresh_live(full=False) is False
+            step = h.setup.public_state()["steps"]["network"]
+            assert step["addresses"] == ["192.168.7.20"]
+            # A new join stores its own address; the old pair says nothing then.
+            h.doc["steps"]["network"]["addresses"] = ["172.16.0.4"]
+            step = h.setup.public_state()["steps"]["network"]
+            assert step["addresses"] == ["172.16.0.4"]
+        run(go())
+
+    @pytest.mark.parametrize("kind", [None, "wifi"])
+    def test_a_step_nothing_joined_stays_empty(self, kind):
+        """An address here would read as a finished join (screen S4r)."""
+        async def go():
+            state = join_state()
+            state["steps"]["network"]["kind"] = kind
+            h = Harness(stored=state)
+            h.server.components["machine"].addresses = ["192.168.7.20"]
+            await h.setup._startup(poll=False)
+            step = h.setup.public_state()["steps"]["network"]
+            assert step["addresses"] == []
+        run(go())
+
+    def test_ethernet_follows_eth0_and_not_wlan0(self):
+        async def go():
+            h = Harness(stored=self.joined_state(kind="ethernet", ssid=None))
+            machine = h.server.components["machine"]
+            machine.addresses, machine.eth0 = ["192.168.7.20"], "10.10.0.5"
+            await h.setup._startup(poll=False)
+            step = h.setup.public_state()["steps"]["network"]
+            assert step["addresses"] == ["10.10.0.5"]
+        run(go())
