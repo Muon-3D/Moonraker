@@ -2225,10 +2225,31 @@ class TestTheAddressFollowsThePrinter:
             assert step["addresses"] == ["10.0.0.9"]
         run(go())
 
-    def test_a_step_nothing_joined_stays_empty(self):
+    def test_a_drop_after_a_move_does_not_bring_the_old_address_back(self):
+        async def go():
+            h = Harness(stored=self.joined_state())
+            machine = h.server.components["machine"]
+            machine.addresses = ["192.168.7.20"]
+            await h.setup._startup(poll=False)
+            await h.setup.refresh_live()
+
+            machine.addresses = []
+            assert await h.setup.refresh_live(full=False) is False
+            step = h.setup.public_state()["steps"]["network"]
+            assert step["addresses"] == ["192.168.7.20"]
+            # A new join stores its own address; the old pair says nothing then.
+            h.doc["steps"]["network"]["addresses"] = ["172.16.0.4"]
+            step = h.setup.public_state()["steps"]["network"]
+            assert step["addresses"] == ["172.16.0.4"]
+        run(go())
+
+    @pytest.mark.parametrize("kind", [None, "wifi"])
+    def test_a_step_nothing_joined_stays_empty(self, kind):
         """An address here would read as a finished join (screen S4r)."""
         async def go():
-            h = Harness(stored=join_state())
+            state = join_state()
+            state["steps"]["network"]["kind"] = kind
+            h = Harness(stored=state)
             h.server.components["machine"].addresses = ["192.168.7.20"]
             await h.setup._startup(poll=False)
             step = h.setup.public_state()["steps"]["network"]

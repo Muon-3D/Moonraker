@@ -1410,8 +1410,10 @@ class MuonSetup:
         await self._refresh_hotspot(check_up=full or not self._live["hotspot"]["up"])
         if self.doc is not None:
             # Compared below, so a moved address is announced (KAN-12581).
-            self._live["moved_address"] = network.moved_address(
-                self, self.doc["steps"]["network"])
+            network_step = self.doc["steps"]["network"]
+            moved = network.moved_address(self, network_step)
+            self._live["moved_address"] = (
+                None if moved is None else (network_step["addresses"][0], moved))
         if full:
             await self._refresh_printer()
             await self._refresh_region()

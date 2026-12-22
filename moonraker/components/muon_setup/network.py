@@ -337,13 +337,18 @@ def moved_address(setup: MuonSetup, step: Dict[str, Any]) -> Optional[str]:
     new DHCP lease or another network left GET /server/muon/setup naming an
     address the printer no longer had. This only ever replaces an address.
     An empty list means "nothing joined yet" to the setup screens, so a step
-    without one stays empty, and an uplink that is down keeps its last one.
+    without one stays empty, and an uplink that is down keeps its last one:
+    `_live["moved_address"]` is the (stored, live) pair the poll last saw.
     """
     ifname = UPLINK_INTERFACES.get(step.get("kind") or "")
     if ifname is None or not step.get("addresses"):
         return None
+    stored = step["addresses"][0]
     address = interface_ipv4(setup, ifname)
-    return address if address and address != step["addresses"][0] else None
+    if address is None:
+        seen = setup._live["moved_address"]
+        return seen[1] if seen is not None and seen[0] == stored else None
+    return address if address != stored else None
 
 
 # --------------------------------------------------------------------------
