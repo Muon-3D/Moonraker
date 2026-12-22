@@ -75,8 +75,9 @@ GUARDED_ROOT = "calibration"
 MAX_GUARDED_BYTES = 1 << 20  # 1 MiB
 
 # The sections calibration is for: the set of ``configfile.set()`` targets in
-# the Klipper fork, i.e. what SAVE_CONFIG writes on this machine.  Every key is
-# allowed inside them (see the header), apart from DENIED_KEYS.
+# the Klipper fork, i.e. what SAVE_CONFIG writes on this machine.  Inside each,
+# only the keys listed in ALLOWED_SECTION_KEYS (below) are allowed, and never
+# a DENIED_KEYS entry (see the header).
 ALLOWED_SECTION_TYPES: FrozenSet[str] = frozenset({
     "bed_mesh",          # "[bed_mesh default]": a saved mesh profile
     "extruder",          # PID / MPC tuning
@@ -172,10 +173,10 @@ ALLOWED_SECTION_KEYS: Dict[str, FrozenSet[str]] = {
     # [heater_supply heater_bed] saves only the measured resistance, not
     # fault_time / confirm_time (the heater fault latch).
     "heater_supply": frozenset({"resistance"}),
-    # PID autotune only; not off_below, enable_pin, max_delta, target_temp...
-    "temperature_fan": frozenset({
-        "control", "pid_kp", "pid_ki", "pid_kd", "pid_version",
-    }),
+    # PID autotune only (pid_calibrate.py writes pid_Kp/Ki/Kd; the guard
+    # lowercases keys).  Not `control` -- no flow writes it here and Klipper
+    # rejects it -- nor off_below, enable_pin, max_delta, target_temp...
+    "temperature_fan": frozenset({"pid_kp", "pid_ki", "pid_kd"}),
     "input_shaper": frozenset({
         "shaper_type_x", "shaper_freq_x", "damping_ratio_x",
         "shaper_type_y", "shaper_freq_y", "damping_ratio_y",
@@ -234,6 +235,7 @@ def is_protected(relative_path: str) -> bool:
 def writable_name(name: str) -> bool:
     """Default-deny: only a plain `*.cfg` may be written in calibration."""
     return name.lower().endswith(CALIBRATION_SUFFIX)
+
 
 # Markers of a Jinja template in any value.
 _TEMPLATE_MARKERS = ("{%", "{{")
