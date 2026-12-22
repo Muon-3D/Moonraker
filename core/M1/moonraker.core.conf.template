@@ -234,6 +234,14 @@ hotspot_off_delay: 900
 driver_lease: 30
 # Seconds allowed for a Wi-Fi join, from submit to an address.
 join_timeout: 45
+# KAN-12608: the Wi-Fi password is sent sealed (`psk_sealed`) to a key the
+# printer makes in RAM at start and publishes in GET /server/muon/setup under
+# capabilities.psk_seal. False keeps a plain `psk` working for apps that do
+# not seal yet (it is counted in the log, never shown). Set True once the
+# app versions that seal are the floor: a plain `psk` is then refused with
+# `sealed_required`. Jack's decision. It has no effect on an image without
+# libsodium, where only plain `psk` can work.
+require_sealed_psk: False
 # Ready-to-print manifest shipped in the image (OS-8). The built-in default is
 # used while the file is missing or invalid.
 ready_manifest: /usr/share/muon/setup/ready.json

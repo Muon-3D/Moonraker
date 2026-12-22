@@ -425,6 +425,13 @@ class FakeConfig:
             raise ValueError(f"missing option {option}")
         return default
 
+    def getboolean(self, option: str, default: Any = MISSING,
+                   **kwargs: Any) -> bool:
+        value = self.get(option, default)
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes", "on")
+        return bool(value)
+
     def getint(self, option: str, default: Any = MISSING, **kwargs: Any) -> int:
         return int(self.get(option, default))
 

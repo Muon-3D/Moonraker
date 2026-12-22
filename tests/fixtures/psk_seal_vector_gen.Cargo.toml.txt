@@ -1,0 +1,9 @@
+[package]
+name = "psk-vec"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+hpke = { version = "=0.13.0", default-features = false, features = ["x25519", "alloc"] }
+
+[workspace]
