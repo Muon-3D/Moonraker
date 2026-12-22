@@ -153,7 +153,7 @@ _HEX64 = set("0123456789abcdefABCDEF")
 
 
 def register(setup: MuonSetup) -> None:
-    reg = setup.server.register_endpoint
+    reg = setup.register_endpoint
     reg("/server/muon/setup/networks", ["GET"],
         lambda webreq: handle_networks(setup, webreq))
     reg("/server/muon/setup/network", ["POST"],

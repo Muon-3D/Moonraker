@@ -162,7 +162,7 @@ class AccessApi:
         access = self.access
         state = access.access_state()
         return {
-            "owner": access.owner_answer(),
+            "owner": self._owner_for(principal),
             "entry": state.entry,
             "you": {
                 "level": api_level(principal.level),
@@ -180,6 +180,14 @@ class AccessApi:
             "dataMode": access.data_mode(),
             "levelsPreset": policy.effective_preset(state),
         }
+
+    def _owner_for(self, principal: policy.Principal) -> Dict[str, Any]:
+        """The owner answer for this caller: the contact details for the
+        owner and admins, otherwise the kind of owner."""
+        owner = self.access.owner_answer()
+        if policy.sees_owner_contact(principal):
+            return owner
+        return {"kind": owner["kind"]}
 
     async def get(self, web_request: WebRequest) -> Dict[str, Any]:
         return self.state_for(self._require(web_request))
