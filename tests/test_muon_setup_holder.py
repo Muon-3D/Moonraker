@@ -224,6 +224,7 @@ def test_release_frees_the_printer_at_once_and_changes_no_step():
             "/driver/release", {"driver_token": token}, kind="bluetooth")
         assert freed["ok"] and freed["state"]["driver"] is None
         assert freed["state"]["steps"] == steps
+        assert freed["state"]["can_turn_away"] is False
         assert (await claim(h, ANDROID))["ok"]
     run(go())
 
@@ -266,6 +267,22 @@ def test_an_older_client_waits_while_a_newer_one_sets_up_and_the_reverse():
             "/driver/release", {"driver_token": token}, kind="bluetooth")
         assert (await claim(h, OLD_APP))["ok"]
         assert code(await claim(h, IPHONE)) == "held"
+    run(go())
+
+
+def test_an_older_client_that_carries_on_after_a_quiet_one_is_the_holder():
+    async def go():
+        h = await printer()
+        token = (await claim(h, IPHONE))["driver_token"]
+        h.clock.now += 31
+        taken = await skip_network(h, client_id="old-1")
+        assert taken["ok"]
+        assert taken["state"]["driver"]["client_id"] == "old-1"
+        assert (await h.post("/goto", {
+            "rev": h.doc["rev"], "step": "network", "client_id": "old-1",
+        }, kind="bluetooth"))["ok"]
+        assert code(await skip_network(h, token)) == "held"
+        assert code(await claim(h, IPHONE, token=token)) == "held"
     run(go())
 
 

@@ -799,10 +799,11 @@ class MuonSetup:
         The order of refusals: who you are (403), what you sent (415/403/400),
         then the domain -- read-only, not yet resolved, protected (403, SEC-8
         Level 1 once setup is complete), complete, another device's setup
-        (`held`, see holder.py), `busy`, `stale_rev` -- and only then the step's own handler. A handler returns None for success
-        or a model.error() dict; on an error, any change it made is thrown
-        away. `protection_exempt` is for the one write here that Level 1
-        leaves open, dismissing the card.
+        (`held`, see holder.py), `busy`, `stale_rev` -- and only then the
+        step's own handler. A handler returns None for success or a
+        model.error() dict; on an error, any change it made is thrown away.
+        `protection_exempt` is for the one write here that Level 1 leaves
+        open, dismissing the card.
         """
         kind = self.begin(webreq, allowed)
         args = webreq.get_args()

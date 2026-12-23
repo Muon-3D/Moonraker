@@ -306,6 +306,10 @@ class Holder:
             driver["kind"] = self._surface_now(device, record)
             self._renew(driver, now)
             return
+        elif record["token"] is not None:
+            # The holder went quiet and an older client carries on.
+            record.update(token=None, surface=None)
+            driver = None
         if driver is not None and driver.get("kind") == surface:
             if device.client_id is not None:
                 driver["client_id"] = device.client_id
@@ -508,7 +512,11 @@ class Holder:
         if not mine:
             return self._held(doc) if self.live(doc) else None
         doc["driver"] = None
-        access(doc).update(token=None, surface=None)
+        record = access(doc)
+        record.update(token=None, surface=None)
+        if all(step["status"] in (model.PENDING, model.HIDDEN)
+               for name, step in doc["steps"].items() if name != "language"):
+            record["last"] = None  # It changed nothing, so nothing to undo.
         self._renewed = None
         return None
 
