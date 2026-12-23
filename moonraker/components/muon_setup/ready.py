@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
-from . import caller, model
+from . import caller, holder, model
 
 if TYPE_CHECKING:
     from . import MuonSetup, OpHandle, WriteContext
@@ -246,6 +246,8 @@ async def handle_ready(setup: MuonSetup, webreq: WebRequest) -> Dict[str, Any]:
             settle(setup, doc)
             settle_skipped(setup, doc)
             return None
+        # Below here somebody pressed at the printer.
+        holder.settle(doc)
         if action == "confirm":
             if item["kind"] not in ("confirm", "panel_flow"):
                 return model.error(

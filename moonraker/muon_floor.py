@@ -603,8 +603,12 @@ def check_protection(
 
 #: What a Bluetooth phone reaches while setup is not complete: the same two
 #: surfaces as muon-link's BLUETOOTH_SETUP_RULES, matched on a path-segment
-#: boundary like the other prefix lists here.
+#: boundary like the other prefix lists here. Besides them, the emergency
+#: stop and nothing else (is_bluetooth_stop).
 BLUETOOTH_SETUP_PREFIXES = ("/server/muon/setup", "/server/muon/link")
+#: Klipper registers the stop without a path; the HTTP path is its other name.
+EMERGENCY_STOP_ENDPOINTS = frozenset((
+    "emergency_stop", "/printer/emergency_stop"))
 
 _setup_complete_source: Optional[Callable[[], bool]] = None
 
@@ -641,6 +645,17 @@ def is_bluetooth_setup_endpoint(endpoint: str) -> bool:
     return _matches(endpoint, BLUETOOTH_SETUP_PREFIXES)
 
 
+def is_bluetooth_stop(endpoint: str, request_type: Optional[Any]) -> bool:
+    """KAN-13115: the emergency stop is there for everybody, on every way, all
+    the time, so also for a phone in Bluetooth setup -- the one that sets up,
+    a second one, and one that was turned away. A POST to exactly that
+    endpoint; its only effect is to make the machine safer."""
+    return (
+        endpoint in EMERGENCY_STOP_ENDPOINTS
+        and getattr(request_type, "name", None) == "POST"
+    )
+
+
 def bluetooth_setup_caller(
     transport: Optional[Any] = None, ip_addr: Optional[Any] = None,
     user: Optional[Any] = None,
@@ -670,11 +685,15 @@ def check_bluetooth(
     transport: Optional[Any] = None,
     ip_addr: Optional[Any] = None,
     user: Optional[Any] = None,
+    request_type: Optional[Any] = None,
 ) -> None:
-    """Hold an unenrolled Bluetooth caller to the setup routes."""
+    """Hold an unenrolled Bluetooth caller to the setup routes and the
+    emergency stop."""
     if not bluetooth_setup_caller(transport, ip_addr, user):
         return
     if is_bluetooth_setup_endpoint(endpoint):
+        return
+    if is_bluetooth_stop(endpoint, request_type):
         return
     raise ServerError(
         f"'{endpoint}' is not available over Bluetooth while this printer is "

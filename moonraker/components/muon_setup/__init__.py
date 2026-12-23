@@ -37,8 +37,8 @@ from typing import (
 from urllib.parse import urlencode
 
 from . import (
-    caller, clock, language, manifest, model, name, network, ready, region,
-    remote, update)
+    caller, clock, holder, language, lights, manifest, model, name, network,
+    ready, region, remote, update)
 from .model import DONE, FINISH, HIDDEN, PENDING, SKIPPED
 from ... import muon_access_policy, muon_floor
 from ...utils.exceptions import ServerError
@@ -137,11 +137,13 @@ class WriteContext:
     """What a step handler gets: who called, with what, and when."""
 
     def __init__(
-        self, setup: MuonSetup, kind: str, args: Dict[str, Any], now: float
+        self, setup: MuonSetup, kind: str, args: Dict[str, Any], now: float,
+        device: holder.Device,
     ) -> None:
         self.setup = setup
         self.kind = kind
         self.args = args
+        self.device = device
         self.now = now
         #: Set by a handler whose change lives outside the document (the
         #: time zone's `tz_source`), so it is still committed and announced.
@@ -231,6 +233,7 @@ class MuonSetup:
         self._lock = asyncio.Lock()
         self._reset_lock = asyncio.Lock()
         self._internal_lock = asyncio.Lock()
+        self._forget_lock = asyncio.Lock()
         self._region_missing = False
         self._region_state_missing = False
         self._region_options_missing = False
@@ -255,12 +258,15 @@ class MuonSetup:
             "capabilities": {
                 "ethernet": False, "enterprise": False, "cloud_link": False,
                 "self_hosted": False, "bluetooth": False,
+                # KAN-13115: this build knows driver_token, turn_away, show.
+                "app_setup": 1,
             },
         }
         self._op_task: Optional[asyncio.Task] = None
         self._pending_op: Optional[Tuple[str, OpRunner]] = None
         self._tasks: Set[asyncio.Task] = set()
-        self._lapse_timer: Optional[asyncio.TimerHandle] = None
+        #: KAN-13115: which device sets the printer up.
+        self.holder = holder.Holder(self)
         self._poll_task: Optional[asyncio.Task] = None
         #: remote.py's link-phase poller (MR-5), while the remote step
         #: waits on muon-link.
@@ -298,6 +304,11 @@ class MuonSetup:
         reg("/server/muon/setup", ["GET"], self._handle_get)
         reg("/server/muon/setup/options", ["GET"], self._handle_options)
         reg("/server/muon/setup/driver", ["POST"], self._handle_driver)
+        reg("/server/muon/setup/driver/release", ["POST"], self._handle_release)
+        reg("/server/muon/setup/driver/turn_away", ["POST"],
+            self._handle_turn_away)
+        reg("/server/muon/setup/driver/answer", ["POST"], self._handle_answer)
+        reg("/server/muon/setup/show", ["POST"], self._handle_show)
         reg("/server/muon/setup/goto", ["POST"], self._handle_goto)
         reg("/server/muon/setup/skip", ["POST"], self._handle_skip)
         reg("/server/muon/setup/finish", ["POST"], self._handle_finish)
@@ -311,6 +322,8 @@ class MuonSetup:
         for step_module in (language, clock, name, update, ready, network,
                             remote):
             step_module.register(self)
+        self.server.register_event_handler(
+            "job_state:started", self._on_print_started)
 
     # ------------------------------------------------------------------
     # Startup, migration and shutdown
@@ -386,6 +399,8 @@ class MuonSetup:
             changed = True
         self.doc = doc
         self._resolved.set()
+        if doc.get("driver") is not None:
+            self.holder.loaded()
         if changed:
             self._spawn(self._persist_quietly())
 
@@ -543,8 +558,7 @@ class MuonSetup:
         self._closed = True
         if muon_floor._setup_complete_source == self.complete_for_floor:
             muon_floor.set_setup_complete_source(None)
-        if self._lapse_timer is not None:
-            self._lapse_timer.cancel()
+        self.holder.close()
         if self._nearby_timer is not None:
             self._nearby_timer.cancel()
         tasks = list(self._tasks)
@@ -632,7 +646,8 @@ class MuonSetup:
             doc["state"] = "complete"
             doc["cursor"] = FINISH
         public = copy.deepcopy(doc)
-        public["driver"] = model.driver_public(doc.get("driver"), self.driver_lease)
+        public["driver"] = self.holder.driver_public(doc)
+        public.update(self.holder.public(doc))
         public["nearby"] = (
             None if public["state"] == "complete" else self._nearby_public())
         live = self._live
@@ -658,7 +673,8 @@ class MuonSetup:
         public["region"] = copy.deepcopy(live["region"])
         public["capabilities"] = dict(live["capabilities"])
         # Key order as in 02 §6, for anyone reading a dump.
-        order = ("version", "rev", "state", "cursor", "driver", "nearby", "op",
+        order = ("version", "rev", "state", "cursor", "driver", "ask_first",
+                 "ask", "turned_away", "show", "can_turn_away", "nearby", "op",
                  "printer", "hotspot", "clock", "region", "capabilities",
                  "card_dismissed", "steps")
         return {k: public[k] for k in order if k in public}
@@ -782,14 +798,15 @@ class MuonSetup:
 
         The order of refusals: who you are (403), what you sent (415/403/400),
         then the domain -- read-only, not yet resolved, protected (403, SEC-8
-        Level 1 once setup is complete), complete, `busy`, `stale_rev` -- and
-        only then the step's own handler. A handler returns None for success
+        Level 1 once setup is complete), complete, another device's setup
+        (`held`, see holder.py), `busy`, `stale_rev` -- and only then the step's own handler. A handler returns None for success
         or a model.error() dict; on an error, any change it made is thrown
         away. `protection_exempt` is for the one write here that Level 1
         leaves open, dismissing the card.
         """
         kind = self.begin(webreq, allowed)
         args = webreq.get_args()
+        device = self.device(webreq, kind)
         rev = self.parse_rev(args) if needs_rev else None
         if self.read_only_version is not None:
             raise ServerError(
@@ -809,6 +826,9 @@ class MuonSetup:
             if doc["state"] == "complete" and not after_complete:
                 return self.envelope(model.error(
                     "invalid_step", "setup is complete"))
+            refusal = self.holder.refusal(device)
+            if refusal is not None:
+                return self.envelope(refusal)
             if doc["op"] is not None and not busy_exempt:
                 return self.envelope(model.error(
                     "busy", f"{doc['op']['kind']} is running",
@@ -818,7 +838,7 @@ class MuonSetup:
                     "stale_rev", f"rev {rev} is stale; current is {doc['rev']}",
                     current_rev=doc["rev"]))
             before = copy.deepcopy(doc)
-            ctx = WriteContext(self, kind, args, time.time())
+            ctx = WriteContext(self, kind, args, time.time(), device)
             self._pending_op = None
             try:
                 err = await handler(ctx)
@@ -831,7 +851,7 @@ class MuonSetup:
                 self._pending_op = None
                 return self.envelope(err)
             if self.doc != before or ctx.changed:
-                self._take_driver(ctx)
+                self.holder.took(device, ctx.now)
                 if self.doc["state"] == "new":
                     self.doc["state"] = "in_progress"
                 try:
@@ -845,26 +865,23 @@ class MuonSetup:
             self._op_task = asyncio.ensure_future(self._run_op(*started_op))
         return self.envelope()
 
-    def _take_driver(self, ctx: WriteContext) -> None:
-        """01 §3: a write from a surface that is not the driver makes it the
-        driver. Part of the same change, so it rides the same `rev`."""
-        surface = caller.SURFACE_FOR_KIND.get(ctx.kind)
-        if surface is None:
-            return
-        doc = ctx.doc
-        driver = doc.get("driver")
-        client_id = ctx.args.get("client_id")
+    def device(self, webreq: WebRequest, kind: str) -> holder.Device:
+        """The device behind a request, for holder.py."""
+        args = webreq.get_args()
+        client_id = args.get("client_id")
         if not (isinstance(client_id, str) and _CLIENT_ID_RE.match(client_id)):
             client_id = None
-        if driver is not None and driver.get("kind") == surface:
-            driver["renewed"] = ctx.now
-            if client_id is not None:
-                driver["client_id"] = client_id
-            return
-        doc["driver"] = {
-            "kind": surface, "client_id": client_id,
-            "since": ctx.now, "renewed": ctx.now,
-        }
+        code = caller.ble_code(webreq) if kind == caller.BLUETOOTH else None
+        return holder.Device(
+            kind, args, client_id, (str(webreq.get_ip_address()), code))
+
+    def other_device_error(self, webreq: WebRequest) -> Optional[Dict[str, Any]]:
+        """Why this caller may not change setup because of another device, or
+        None. For the writes that do not go through write()."""
+        if self.doc is None or self.read_only_version is not None:
+            return None
+        kind = caller.caller_kind(webreq)
+        return self.holder.refusal(self.device(webreq, kind))
 
     def advance(self) -> None:
         """Move the cursor on, hiding steps that are not wanted when they come
@@ -1030,26 +1047,132 @@ class MuonSetup:
                 "aux_unavailable", "setup state is not ready yet"))
         async with self._lock:
             caller.require(kind, caller.WRITE, self.is_complete())
-            doc = self.doc
-            now = time.time()
-            driver = doc.get("driver")
-            if (
-                driver is not None and driver.get("kind") == surface
-                and driver.get("client_id") == client_id
-            ):
-                was_lapsed = model.driver_public(driver, self.driver_lease, now)
-                driver["renewed"] = now
-                if was_lapsed and was_lapsed["lapsed"]:
-                    self._notify()
-            else:
-                doc["driver"] = {
-                    "kind": surface, "client_id": client_id,
-                    "since": now, "renewed": now,
-                }
+            result = self.holder.claim(
+                self.device(webreq, kind), surface, time.time())
+            if result.changed:
                 await self._persist()
                 self._notify()
-            self._arm_lapse_timer()
+        if result.started:
+            self._spawn(lights.pulse(self, self.holder.show_seconds))
+        answer = self.envelope(result.error)
+        if result.token is not None:
+            answer["driver_token"] = result.token
+        return answer
+
+    async def _setup_write(
+        self, webreq: WebRequest, allowed: FrozenSet[str],
+        change: Callable[[], Optional[Dict[str, Any]]],
+    ) -> Dict[str, Any]:
+        """A change to who sets up. No `rev`, and not refused while an
+        operation runs, like the claim itself."""
+        kind = self.begin(webreq, allowed)
+        if self.read_only_version is not None or not await self.wait_resolved(
+            STARTUP_WAIT
+        ) or self.doc is None:
+            return self.envelope(model.error(
+                "aux_unavailable", "setup state is not ready yet"))
+        async with self._lock:
+            caller.require(kind, allowed, self.is_complete())
+            before = copy.deepcopy(self.doc)
+            if self.doc["state"] == "complete":
+                return self.envelope(model.error(
+                    "invalid_step", "setup is complete"))
+            error = change()
+            if error is None:
+                if self.doc != before:
+                    await self._persist()
+                self._notify()
+        return self.envelope(error)
+
+    async def _handle_release(self, webreq: WebRequest) -> Dict[str, Any]:
+        """The holder lets go. The steps stay as they are."""
+        device = self.device(webreq, caller.caller_kind(webreq))
+        return await self._setup_write(
+            webreq, caller.WRITE, lambda: self.holder.release(device))
+
+    async def _handle_answer(self, webreq: WebRequest) -> Dict[str, Any]:
+        """The person at the printer answers `ask`, or lets a turned-away
+        device in after all."""
+        args = webreq.get_args()
+        allow = args.get("allow")
+
+        def change() -> Optional[Dict[str, Any]]:
+            if not isinstance(allow, bool):
+                raise ServerError("muon_setup: 'allow' must be true or false", 400)
+            return self.holder.answer(args.get("id"), allow, time.time())
+        return await self._setup_write(webreq, caller.PANEL_ONLY, change)
+
+    async def _handle_show(self, webreq: WebRequest) -> Dict[str, Any]:
+        """Show me which one: the lights, and the name on the screen."""
+        answer = await self._setup_write(
+            webreq, caller.WRITE, self.holder.show)
+        if answer["ok"]:
+            self._spawn(lights.pulse(self, self.holder.show_seconds))
+        return answer
+
+    async def _handle_turn_away(self, webreq: WebRequest) -> Dict[str, Any]:
+        """The person at the printer says "not me": the device that set the
+        printer up is out at once, what it added is taken back, and setup
+        starts again after the language. A running update or check goes on."""
+        self.begin(webreq, caller.PANEL_ONLY)
+        if self.read_only_version is not None or not await self.wait_resolved(
+            STARTUP_WAIT
+        ) or self.doc is None:
+            return self.envelope(model.error(
+                "aux_unavailable", "setup state is not ready yet"))
+        async with self._reset_lock:
+            async with self._lock:
+                if not self.holder.can_turn_away(self.doc):
+                    return self.envelope(model.error(
+                        "invalid_step", "nobody to turn away"))
+                was_complete = self.doc["state"] == "complete"
+                self.doc["state"] = "in_progress"
+                self.holder.turn_away()
+                await self._commit()
+            await self._stop_join()
+            async with self._lock:
+                doc = self.doc
+                record = holder.access(doc)
+                network.forget_later(self, record["wifi"])
+                rename = "name_was" in record
+                name_was = record.get("name_was")
+                holder.restart_steps(doc, manifest.item_ids(self.manifest))
+                ready.settle(self, doc)
+                self.advance()
+                if was_complete:
+                    self._internal["marker_written"] = False
+                    self._internal["marker_clear_pending"] = True
+                await self._persist_internal()
+                if rename:
+                    await name.restore(self, name_was)
+                await self._commit()
+            self._spawn(network.forget_added(self))
+            self._spawn(remote.stop_pending(self))
+        if was_complete and await self._marker_once() == "retry":
+            self._start_marker_sync()
+        logging.info("muon_setup: the last device was turned away")
         return self.envelope()
+
+    async def _stop_join(self) -> None:
+        """Stop a running region change or join; a profile that the join
+        added goes too (02 §5.6a)."""
+        ssid, forget = network.cancel_cleanup_info(self)
+        if ssid is not None and forget and network.cleanup_possible(self, ssid):
+            await network.remember_cleanup(self, ssid)
+        await self.cancel_op(("region_apply", "join"))
+        await network.cancel_cleanup(self, ssid, forget)
+
+    async def _on_print_started(self, *args: Any) -> None:
+        """The first print: what was set up is in use now."""
+        await self.settle_setup()
+
+    async def settle_setup(self) -> None:
+        async with self._lock:
+            if self.doc is None or self.read_only_version is not None:
+                return
+            if holder.settle(self.doc):
+                await self._persist()
+                self._notify()
 
     # ------------------------------------------------------------------
     # `nearby`: a phone connecting over Bluetooth (ADR 0032 D7 "State")
@@ -1099,23 +1222,6 @@ class MuonSetup:
         if self._nearby_timer is not None:
             self._nearby_timer.cancel()
             self._nearby_timer = None
-
-    def _arm_lapse_timer(self) -> None:
-        # Tell the panel when a phone's claim lapses, since renewals are not
-        # announced. One timer, re-armed on every renewal.
-        if self._lapse_timer is not None:
-            self._lapse_timer.cancel()
-        loop = asyncio.get_event_loop()
-        self._lapse_timer = loop.call_later(
-            self.driver_lease + 0.5, self._on_lapse)
-
-    def _on_lapse(self) -> None:
-        self._lapse_timer = None
-        if self.doc is None or self.doc.get("driver") is None:
-            return
-        public = model.driver_public(self.doc["driver"], self.driver_lease)
-        if public and public["lapsed"]:
-            self._notify()
 
     async def _handle_goto(self, webreq: WebRequest) -> Dict[str, Any]:
         async def handler(ctx: WriteContext) -> Optional[Dict[str, Any]]:
@@ -1196,6 +1302,7 @@ class MuonSetup:
                     step["status"] = SKIPPED
             doc["state"] = "complete"
             doc["cursor"] = FINISH
+            self.holder.finished()
             self._spawn(self._on_complete(webreq))
             return None
         return await self.write(webreq, handler, after_complete=True)
@@ -1332,13 +1439,10 @@ class MuonSetup:
             # Not through write(), so the Level 1 check is made here: at Level 1
             # the LAN may not stop a join the panel started.
             caller.refuse_if_protected(kind, self.doc["state"])
-            ssid, forget = network.cancel_cleanup_info(self)
-            if ssid is not None and forget and network.cleanup_possible(self, ssid):
-                await network.remember_cleanup(self, ssid)
-            await self.cancel_op(("region_apply", "join"))
-            # 02 §5.6a: the partial profile goes too (only when the join made
-            # it -- an owner's saved profile is never deleted).
-            await network.cancel_cleanup(self, ssid, forget)
+            refusal = self.other_device_error(webreq)
+            if refusal is not None:
+                return self.envelope(refusal)
+            await self._stop_join()
             return self.envelope()
 
     async def _handle_reset(self, webreq: WebRequest) -> Dict[str, Any]:
@@ -1384,13 +1488,17 @@ class MuonSetup:
                     except Exception:
                         pass
                 self.read_only_version = None
+                waiting = self._internal.get("wifi_to_forget")
                 self._internal = {
                     "marker_written": False, "tz_source": None,
                     "marker_clear_pending": True,
                 }
+                if waiting:
+                    self._internal["wifi_to_forget"] = waiting
                 doc = model.new_document(manifest.item_ids(self.manifest))
                 doc["rev"] = old_rev + 1
                 self.doc = doc
+                self.holder.forget()
                 await self._persist()
                 await self._persist_internal()
                 self._resolved.set()

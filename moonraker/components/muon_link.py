@@ -161,6 +161,12 @@ class MuonLink:
         caller.check_hygiene(
             web_request, caller.printer_hosts(self.server), "muon_link",
             CONSOLE_ORIGINS)
+        # KAN-13115: while one device sets the printer up, the others wait.
+        setup = self.server.lookup_component("muon_setup", None)
+        if setup is not None:
+            error = setup.other_device_error(web_request)
+            if error is not None:
+                raise ServerError(f"muon_link: {error['message']}", 409)
 
     def _count_start(self, web_request: WebRequest) -> None:
         transport = web_request.get_subscribable()

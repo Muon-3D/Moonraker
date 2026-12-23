@@ -35,7 +35,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from . import caller, model
+from . import caller, holder, model
 
 if TYPE_CHECKING:
     from . import MuonSetup, WriteContext
@@ -166,6 +166,7 @@ async def handle_remote(
         if isinstance(status, dict) and status.get("phase") == "linked":
             step.update(link=copy.deepcopy(status), status="done",
                         account=status.get("account"), error=None)
+            holder.settle(doc)
             if doc["state"] != "complete":
                 setup.advance()
             return None
@@ -197,6 +198,9 @@ async def handle_cancel(
         # The same Level 1 check network/cancel makes (02 §3): at Level 1 the
         # LAN may not decline a link the panel started.
         caller.refuse_if_protected(kind, setup.doc["state"])
+        refusal = setup.other_device_error(webreq)
+        if refusal is not None:
+            return setup.envelope(refusal)
         doc = setup.doc
         step = doc["steps"]["remote"]
         if step["status"] == "done":
@@ -221,6 +225,24 @@ async def handle_cancel(
                     mode=None, link=None, error=None)
                 await setup._commit()
         return setup.envelope()
+
+
+async def stop_pending(setup: MuonSetup) -> None:
+    """Drop a link nobody has confirmed (KAN-13115: the device that asked
+    for it was turned away). A finished link stays."""
+    doc = setup.doc
+    if doc is None or doc["steps"]["remote"]["status"] == "done":
+        return
+    _next_attempt(setup)
+    link = _link(setup)
+    if link is None:
+        return
+    try:
+        status = await link.status()
+        if status.get("phase") in ("connecting", "code", "offer"):
+            await link.cancel()
+    except Exception as exc:
+        logging.info("muon_setup: the pending link was not stopped: %s", exc)
 
 
 # --------------------------------------------------------------------------
@@ -328,6 +350,7 @@ async def _linked(setup: MuonSetup, status: Dict[str, Any], generation: int) -> 
         doc["steps"]["remote"].update(
             link=copy.deepcopy(status), status="done",
             account=status.get("account"), error=None)
+        holder.settle(doc)  # Somebody pressed at the printer (LINK-3).
         if doc["state"] != "complete":
             setup.advance()
         await setup._commit()

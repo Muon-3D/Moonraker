@@ -1059,7 +1059,10 @@ def check_access(
         # KAN-436: the setup routes, by endpoint, and nothing else. Their
         # reads classify as "read", which the table could refuse under a
         # strict preset; muon_setup and muon_link decide their own callers.
-        if muon_floor.is_bluetooth_setup_endpoint(endpoint):
+        # The emergency stop is there for them too (KAN-13115).
+        if muon_floor.is_bluetooth_setup_endpoint(
+            endpoint
+        ) or muon_floor.is_bluetooth_stop(endpoint, request_type):
             return
         raise refusal(Decision(False, actions[0].name, BLUETOOTH_REASON))
     if principal is None and at_home_unadmitted(actions, ip_addr, current):

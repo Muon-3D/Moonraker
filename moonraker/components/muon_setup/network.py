@@ -30,7 +30,7 @@ import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
-from . import caller, clock, model, update
+from . import caller, clock, holder, model, update
 from ...utils.exceptions import ServerError
 
 if TYPE_CHECKING:
@@ -232,6 +232,54 @@ def resume_cleanup(setup: MuonSetup) -> None:
 
 async def _refresh_cleanup(setup: MuonSetup) -> None:
     resume_cleanup(setup)
+    if setup._internal.get("wifi_to_forget"):
+        await forget_added(setup)
+
+
+# --------------------------------------------------------------------------
+# The Wi-Fi a turned-away device added (KAN-13115). The list is stored, so a
+# power cut or an Aux that does not answer only delays it.
+# --------------------------------------------------------------------------
+
+def _forget_soon(setup: MuonSetup, ssid: str) -> bool:
+    return ssid in (setup._internal.get("wifi_to_forget") or [])
+
+
+def forget_later(setup: MuonSetup, ssids: List[str]) -> None:
+    waiting = list(setup._internal.get("wifi_to_forget") or [])
+    waiting += [ssid for ssid in ssids if ssid not in waiting]
+    if waiting:
+        setup._internal["wifi_to_forget"] = waiting
+
+
+async def _keep(setup: MuonSetup, ssid: str) -> None:
+    """Somebody joins this network again before it was forgotten."""
+    if _forget_soon(setup, ssid):
+        setup._internal["wifi_to_forget"].remove(ssid)
+        await setup._persist_internal()
+
+
+async def forget_added(setup: MuonSetup) -> None:
+    """A join waits while this runs (handle_network), and the reverse."""
+    from . import AuxMissing, AuxRefused, AuxUnavailable
+    if setup._forget_lock.locked():
+        return
+    async with setup._forget_lock:
+        for ssid in list(setup._internal.get("wifi_to_forget") or []):
+            op = (setup.doc or {}).get("op") or {}
+            if op.get("kind") == "join":
+                return
+            try:
+                current = await setup.aux("GET", "/wifi/current")
+                if isinstance(current, dict) and current.get("ssid") == ssid:
+                    await setup.aux("POST", "/wifi/disconnect")
+            except (AuxMissing, AuxRefused, AuxUnavailable) as exc:
+                logging.info("muon_setup: Wi-Fi not forgotten yet: %s", exc)
+                return
+            if not await _forget_profile(setup, ssid):
+                return
+            setup._internal["wifi_to_forget"].remove(ssid)
+            await setup._persist_internal()
 
 
 async def _record_owner_region(
@@ -956,7 +1004,9 @@ async def handle_network(
         # Whether this SSID was already saved decides whether a failed join's
         # profile cleanup may run. The answer goes in the op so a later
         # cancel can see it too.
-        saved_before = await _ssid_saved_before(setup, ssid)
+        saved_before = (
+            not _forget_soon(setup, ssid)
+            and await _ssid_saved_before(setup, ssid))
         # A cleanup still waiting on the last join's connect means another
         # join now would race it; `busy` is the same answer a running op
         # gives.
@@ -967,6 +1017,8 @@ async def handle_network(
         if cleanup is not None and not cleanup.done():
             return model.error(
                 "busy", "a join cleanup is still running")
+        if setup._forget_lock.locked():
+            return model.error("busy", "a network is just being forgotten")
         connect = setup._join_connect
         if connect is not None and not connect.done():
             # A saved profile needs no cleanup, but its old Aux request can
@@ -977,6 +1029,8 @@ async def handle_network(
             # owner choice when a later Wi-Fi join needs confirmation.
             step["region_confirmed"] = isinstance(
                 setup._internal.get("owner_region"), str)
+        await _keep(setup, ssid)
+        holder.note_join(doc, ssid, not saved_before, ctx.kind)
         setup._join_connect = None  # A completed prior request no longer owns this op.
         setup._join_requested = None
         step.update(ssid=ssid, status=model.PENDING, kind=None, addresses=[],
@@ -1476,6 +1530,7 @@ async def _finish_join(
                     hostname_local=_hostname_local(),
                     internet=internet,
                     region_confirmed=current_confirmation)
+        holder.note_joined(doc, ssid)
         if internet == "portal":
             step["error"] = {"code": "portal_required",
                              "detail": {"ssid": ssid}}
