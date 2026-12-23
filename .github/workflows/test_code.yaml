@@ -70,4 +70,4 @@ jobs:
       - name: Test
         run: |
           . "$RUNNER_TEMP/venv/bin/activate"
-          python -m pytest -q --tb=short tests/test_muon_setup*.py tests/test_muon_floor.py tests/test_muon_link.py tests/test_muon_access*.py tests/test_muon_password_guest.py tests/test_muon_log_redaction.py tests/test_muon_gateway.py tests/test_zeroconf_muon.py tests/test_muon_contact_scope.py
+          python -m pytest -q --tb=short tests/test_muon_setup*.py tests/test_muon_floor.py tests/test_muon_link.py tests/test_muon_access*.py tests/test_muon_password_guest.py tests/test_muon_log_redaction.py tests/test_muon_gateway.py tests/test_zeroconf_muon.py tests/test_muon_contact_scope.py tests/test_psk_seal.py tests/test_m1_config_template.py
