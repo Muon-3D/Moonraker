@@ -1566,6 +1566,9 @@ def test_a_setup_answer_keeps_its_secrets_out_of_the_debug_log(caplog):
             "live": {"field": "name", "text": "Jack's wal"},
             "steps": {"remote": {"link": LINK_CODE}},
         }}}, TransportType.WEBSOCKET)
+    # And the same phase as muon_link answers it.
+    rpc._log_response({"jsonrpc": "2.0", "id": 2, "result": LINK_CODE},
+                      TransportType.WEBSOCKET)
     assert "Response::" in caplog.text and "held" in caplog.text
     for secret in ("00112233", "Jack's wal", "482913"):
         assert secret not in caplog.text

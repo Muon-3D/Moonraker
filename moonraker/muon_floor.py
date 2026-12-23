@@ -725,7 +725,6 @@ FIRST_PRESS_OPEN = frozenset((
     ("/server/info", "GET"),
     ("/access/info", "GET"),
     ("/access/oneshot_token", "GET"),
-    ("/websocket", "GET"),
     ("/server/connection/identify", "POST"),
 ))
 #: muon-link's own reads (its alerts, the entry), which are no device's.
