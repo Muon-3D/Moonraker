@@ -658,9 +658,6 @@ WRITE_ACTIONS: Tuple[Tuple[str, str], ...] = (
     ("/server/muon/panel/publish", "panel_only"),
     ("/server/muon/panel/navigate_result", "panel_only"),
     ("/server/muon/panel/navigate", "ui_settings"),
-    # Confirming a held print start is a print action; the component lets
-    # only the printer's own screen do it (muon_panel_start.py).
-    ("/server/muon/panel/confirm_start", "print"),
     ("/server/aux/dev_mode", "dev_mode"),
     ("/server/aux/wifi/ap", "hotspot"),
     ("/server/aux/wifi", "wifi"),

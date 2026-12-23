@@ -49,13 +49,6 @@ RESERVED_ENDPOINTS = [
     "register_remote_method",
 ]
 
-# MUON: Klipper endpoints Moonraker reaches only through the Muon endpoint
-# named beside each.
-PRIVATE_KLIPPY_ENDPOINTS = (
-    # muon_panel_start: /server/muon/panel/confirm_start
-    "machine/start_confirm",
-)
-
 # Items to exclude from the subscription cache.  They never change and can be
 # quite large.
 CACHE_EXCLUSIONS = {
@@ -401,8 +394,7 @@ class KlippyConnection:
             return
         endpoints = result.get('endpoints', [])
         for ep in endpoints:
-            if ep not in RESERVED_ENDPOINTS and \
-                    ep not in PRIVATE_KLIPPY_ENDPOINTS:
+            if ep not in RESERVED_ENDPOINTS:
                 self.server.register_endpoint(
                     ep, RequestType.GET | RequestType.POST, self.request,
                     is_remote=True
