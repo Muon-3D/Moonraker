@@ -187,10 +187,10 @@ class TestItems:
 
     @pytest.mark.parametrize("before", [
         # otter, 25 Nov 2026: the self-test was skipped.
-        {"transport_clips": "done", "self_test": "skipped"},
-        # smew, 25 Nov 2026: the clips were skipped (self-test hidden there).
-        {"transport_clips": "skipped", "self_test": "skipped"},
-        {"transport_clips": "skipped", "self_test": "failed"},
+        {"pre_check": "done", "self_test": "skipped"},
+        # smew, 25 Nov 2026: the first item was skipped (self-test hidden there).
+        {"pre_check": "skipped", "self_test": "skipped"},
+        {"pre_check": "skipped", "self_test": "failed"},
     ])
     def test_skipping_the_last_item_moves_on_when_a_required_one_was_skipped(
             self, before: Dict[str, str]):
@@ -208,7 +208,7 @@ class TestItems:
     def test_skipping_only_the_optional_item_still_finishes_it_done(self):
         async def go():
             h = await harness(at_ready(
-                transport_clips="done", self_test="done")).start()
+                pre_check="done", self_test="done")).start()
             return await post(h, "load_filament", "skip")
         result = run(go())
         assert result["state"]["steps"]["ready"]["status"] == "done"
