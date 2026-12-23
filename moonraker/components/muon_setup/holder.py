@@ -343,9 +343,9 @@ class Holder:
         if viewer.kind in caller.PANEL_ONLY:
             return state
         state = caller.without_live(state)
-        if self.holds_token(viewer):
-            return caller.with_account_check(state)
-        return caller.without_link_secrets(state)
+        if not self.holds_token(viewer):
+            state = caller.without_link_secrets(state)
+        return state
 
     def is_setup_holder(self, origin: str) -> bool:
         """For muon_gateway: whether the holder was last heard on this

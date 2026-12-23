@@ -8,7 +8,6 @@ then asks before the next one, and everybody can always stop the printer.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import ipaddress
 import json
 import logging
@@ -1134,7 +1133,7 @@ def test_a_second_phone_never_gets_the_code(finished, kind):
     run(go())
 
 
-def test_a_waiting_link_of_somebody_else_can_be_told_apart_and_cancelled():
+def test_the_phone_can_cancel_a_link_that_was_waiting_already():
     async def go():
         link = FakeMuonLink([])
         link.last = {"phase": "offer", "account": " Other@Example.com",
@@ -1150,12 +1149,9 @@ def test_a_waiting_link_of_somebody_else_can_be_told_apart_and_cancelled():
             device="iphone-1")
         waiting = asked["state"]["steps"]["remote"]["link"]
         assert waiting["phase"] == "offer"
-        assert waiting["account_check"] == hashlib.sha256(
-            b"other@example.com").hexdigest()[:16]
+        # Whose it is stands on the printer's screen only.
         assert "xample.com" not in json.dumps(asked)
-        # Only for the device that sets up; the screen has the name itself.
-        assert "account_check" not in json.dumps(await h.get(kind="lan"))
-        assert "account_check" not in json.dumps(Listener("lan").hears(h))
+        assert "xample.com" not in json.dumps(Listener("lan").hears(h))
         shown = (await h.get())["steps"]["remote"]["link"]
         assert shown["account"] == " Other@Example.com"
         gone = await h.post("/remote/cancel", mine, kind="lan",
