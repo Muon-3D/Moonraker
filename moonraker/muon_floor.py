@@ -210,6 +210,17 @@ BMS_TELEMETRY_LEFT_OPEN = (
     "/server/aux/bms/status",
     "/server/aux/bms/snapshot",
     "/server/aux/bms/capabilities",
+    # The reads of the new battery (KAN-12822). Its writes are all under
+    # /server/aux/bms/control, which is floored above.
+    "/server/aux/bms/overview",
+    "/server/aux/bms/cells",
+    "/server/aux/bms/health",
+    "/server/aux/bms/history",
+    "/server/aux/bms/info",
+    "/server/aux/bms/usb",
+    "/server/aux/bms/dock",
+    "/server/aux/bms/settings",
+    "/server/aux/bms/firmware",
 )
 
 #: Moonraker's own account administration: creating, deleting and re-keying a
