@@ -591,7 +591,7 @@ def test_let_it_makes_the_asking_device_the_holder():
         yes = await h.post(
             "/driver/answer", {"id": shown["id"], "allow": True})
         assert yes["state"]["ask"] is None
-        assert yes["state"]["driver"]["client_id"] == "android-1"
+        assert yes["state"]["driver"]["device"] == "android"
         assert (await claim(h, ANDROID, token=token))["ok"]
         assert (await skip_network(h, token))["ok"]
         # The answer counts for the whole setup, also after a quiet time.
