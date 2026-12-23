@@ -1050,7 +1050,7 @@ class FileManager:
                     is_move = ep == "/server/files/move"
                     staged_path = staged
 
-                    def op_func(src: str, dst: str) -> str:  # type: ignore
+                    def op_func(src: str, dst: str) -> str:  # type: ignore # noqa: F811
                         full = shutil.copy2(staged_path, target)
                         if is_move:
                             os.remove(src)

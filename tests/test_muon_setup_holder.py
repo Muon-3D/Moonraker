@@ -8,7 +8,6 @@ then asks before the next one, and everybody can always stop the printer.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import ipaddress
 import json
 import logging
@@ -27,6 +26,7 @@ from moonraker.components.muon_gateway import GatewayUser
 from moonraker.components.muon_link import MuonLink
 from moonraker.components.muon_setup import holder as holder_mod
 from moonraker.components.muon_setup import lights
+from moonraker.components.muon_setup import remote as remote_mod
 from moonraker.utils import redact
 from moonraker.utils.exceptions import BodyError, ServerError
 
@@ -569,6 +569,51 @@ def test_not_me_after_setup_until_the_first_press_or_print():
         assert late["state"]["state"] == "complete"
 
 
+async def linked_by_a_press(monkeypatch) -> Any:
+    """The iPhone asked for the link, an account took it, and somebody
+    pressed at the printer."""
+    monkeypatch.setattr(remote_mod, "POLL_SECONDS", 0.01)
+    h, token, _ = await linking("lan")
+    link = h.server.components["muon_link"]
+    for phase in ("offer", "linked"):
+        link.last = {"phase": phase, "account": "jed@example.com"}
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            step = h.doc["steps"]["remote"]
+            if (step["link"] or {}).get("phase") == phase:
+                break
+        assert step["link"]["phase"] == phase
+    assert step["status"] == "done"
+    return h, token
+
+
+def test_not_me_stays_during_setup_after_the_press_for_the_account(monkeypatch):
+    """The press was for the account. The device can still be the wrong one,
+    so it can be turned away until setup is over; the account stays."""
+    async def go():
+        h, token = await linked_by_a_press(monkeypatch)
+        state = await h.get()
+        assert state["needs_press"] is False
+        assert state["can_turn_away"] is True
+        state = (await h.post("/driver/turn_away", {}))["state"]
+        assert state["driver"] is None
+        assert state["steps"]["remote"]["link"]["phase"] == "linked"
+        assert state["steps"]["network"]["status"] == "pending"
+    run(go())
+
+
+def test_not_me_ends_with_setup_after_the_press_for_the_account(monkeypatch):
+    async def go():
+        h, token = await linked_by_a_press(monkeypatch)
+        done = await h.post("/finish", {
+            "rev": h.doc["rev"], "driver_token": token}, kind="lan",
+            device="iphone-1")
+        await h.setup.drain()
+        assert done["state"]["can_turn_away"] is False
+        assert code(await h.post("/driver/turn_away", {})) == "invalid_step"
+    run(go())
+
+
 # --------------------------------------------------------------------------
 # The printer asks
 # --------------------------------------------------------------------------
@@ -935,16 +980,16 @@ def test_fast_typing_is_bundled_and_the_last_letter_is_always_shown():
         h.setup.holder.clock = time.monotonic
         token = (await claim(h, IPHONE))["driver_token"]
         h.server.events.clear()
-        for length in range(1, 21):
+        for typed in range(1, 21):
             await live(h, token, {
-                "step": "network", "field": "password", "length": length})
+                "step": "network", "field": "network", "text": "x" * typed})
         await asyncio.sleep(0.2)
-        shown = [s["live"]["length"] for s in Listener("panel").hears(h)]
+        shown = [len(s["live"]["text"]) for s in Listener("panel").hears(h)]
         assert shown[0] == 1 and shown[-1] == 20 and len(shown) <= 4
     run(go())
 
 
-def test_a_password_is_never_taken_only_its_length(caplog):
+def test_a_password_is_never_taken_only_that_somebody_types_it(caplog):
     caplog.set_level(logging.DEBUG)
 
     async def go():
@@ -956,11 +1001,15 @@ def test_a_password_is_never_taken_only_its_length(caplog):
         assert refused.value.status_code == 400
         assert PSK not in str(refused.value)
         assert (await h.get())["live"] is None
-        await live(h, token, {"step": "network", "field": "password",
-                              "length": 21, "choice": "Home"})
-        shown = (await h.get())["live"]
-        assert shown["length"] == 21 and shown["text"] is None
-        assert shown["choice"] == "Home"
+        # With a length or without: until the characters are compared the
+        # screen is told that somebody types, not how much.
+        for length in ({}, {"length": None}, {"length": 21}):
+            answer = await live(h, token, dict(
+                length, step="network", field="password", choice="Home"))
+            assert answer["ok"]
+            assert (await h.get())["live"] == {
+                "step": "network", "field": "password", "text": None,
+                "length": None, "choice": "Home"}
         assert PSK not in json.dumps(h.server.events, default=str)
     run(go())
     assert PSK not in caplog.text
@@ -973,8 +1022,9 @@ def test_a_password_is_never_taken_only_its_length(caplog):
     {"step": "name", "field": "psk", "text": "x"},
     {"step": "name", "field": "name", "text": "x" * 33},
     {"step": "name", "field": "name", "text": 5},
-    {"step": "network", "field": "password"},
     {"step": "network", "field": "password", "length": 65},
+    {"step": "network", "field": "password", "length": -1},
+    {"step": "network", "field": "password", "length": "21"},
     {"step": "network", "field": "password", "length": True},
     {"step": "network", "choice": "x" * 65},
 ])
@@ -1092,8 +1142,8 @@ def test_the_phone_gets_the_code_itself_and_only_a_press_links(finished, kind):
 @pytest.mark.parametrize("finished, kind", [
     (False, "bluetooth"), (False, "hotspot"), (False, "lan"), (True, "lan")])
 def test_a_second_phone_never_gets_the_code(finished, kind):
-    """It reads, listens, claims, starts and guesses, as the public client id
-    of the first phone too, turned away or not."""
+    """Whatever it asks for, under its own client id or that of the first
+    phone."""
     async def go():
         h, token, _ = await linking(kind, finished)
         muon_link = MuonLink(FakeConfig(h.server))
@@ -1102,23 +1152,23 @@ def test_a_second_phone_never_gets_the_code(finished, kind):
         async def call(method: str, path: str) -> Dict[str, Any]:
             return dict(LINK_CODE)
         muon_link.call = call  # type: ignore[method-assign]
-        for thief in (ANDROID, dict(ANDROID, client_id="iphone-1"), OLD_APP,
+        for another in (ANDROID, dict(ANDROID, client_id="iphone-1"), OLD_APP,
                       dict(OLD_APP, client_id="iphone-1")):
             for by in ("lan", "hotspot") + (
                 () if finished else ("bluetooth",)
             ):
                 seen = [
                     await h.get(kind=by),
-                    await claim(h, thief, kind=by, device="thief"),
-                    await claim(h, thief, kind=by, device="thief",
+                    await claim(h, another, kind=by, device="another"),
+                    await claim(h, another, kind=by, device="another",
                                 token="0" * 32),
                     await h.post("/remote", {
                         "rev": h.doc["rev"], "mode": "cloud"}, kind=by,
-                        device="thief"),
+                        device="another"),
                     Listener(by).hears(h),
                     await h.server.endpoints["/server/muon/link"][1](
                         request(by, "/server/muon/link", method="GET",
-                                device="thief")),
+                                device="another")),
                 ]
                 assert "482913" not in json.dumps(seen)
         # The one that sets up reads it at the same place with its token.
@@ -1134,7 +1184,7 @@ def test_a_second_phone_never_gets_the_code(finished, kind):
     run(go())
 
 
-def test_a_waiting_link_of_somebody_else_can_be_told_apart_and_cancelled():
+def test_the_phone_can_cancel_a_link_that_was_waiting_already():
     async def go():
         link = FakeMuonLink([])
         link.last = {"phase": "offer", "account": " Other@Example.com",
@@ -1150,12 +1200,9 @@ def test_a_waiting_link_of_somebody_else_can_be_told_apart_and_cancelled():
             device="iphone-1")
         waiting = asked["state"]["steps"]["remote"]["link"]
         assert waiting["phase"] == "offer"
-        assert waiting["account_check"] == hashlib.sha256(
-            b"other@example.com").hexdigest()[:16]
+        # Whose it is stands on the printer's screen only.
         assert "xample.com" not in json.dumps(asked)
-        # Only for the device that sets up; the screen has the name itself.
-        assert "account_check" not in json.dumps(await h.get(kind="lan"))
-        assert "account_check" not in json.dumps(Listener("lan").hears(h))
+        assert "xample.com" not in json.dumps(Listener("lan").hears(h))
         shown = (await h.get())["steps"]["remote"]["link"]
         assert shown["account"] == " Other@Example.com"
         gone = await h.post("/remote/cancel", mine, kind="lan",
@@ -1166,7 +1213,7 @@ def test_a_waiting_link_of_somebody_else_can_be_told_apart_and_cancelled():
 
 
 # --------------------------------------------------------------------------
-# A second phone that misbehaves
+# A second phone
 # --------------------------------------------------------------------------
 
 def test_the_client_id_is_told_only_to_the_device_it_belongs_to():
@@ -1185,7 +1232,7 @@ def test_the_client_id_is_told_only_to_the_device_it_belongs_to():
 
 
 def test_the_client_id_of_another_device_opens_nothing():
-    """Guessed or overheard: from another connection it is another device."""
+    """From another connection it is another device."""
     async def go():
         for who in (IPHONE, OLD_APP):
             h = await printer()
@@ -1195,35 +1242,35 @@ def test_the_client_id_of_another_device_opens_nothing():
             fake = dict(ANDROID, client_id=who["client_id"])
             for kind in ("bluetooth", "lan"):
                 assert code(await claim(
-                    h, fake, kind=kind, device="thief")) == "held"
+                    h, fake, kind=kind, device="another")) == "held"
                 assert code(await skip_network(
-                    h, kind=kind, device="thief", app_setup=1,
+                    h, kind=kind, device="another", app_setup=1,
                     client_id=who["client_id"])) == "held"
                 assert code(await h.post(
                     "/driver/release", {"client_id": who["client_id"]},
-                    kind=kind, device="thief")) == "held"
+                    kind=kind, device="another")) == "held"
             # Nor when the first one is quiet: a step is done, so it is asked.
             h.clock.now += 31
             assert code(await claim(
-                h, fake, device="thief")) == "ask_at_printer"
+                h, fake, device="another")) == "ask_at_printer"
     run(go())
 
 
-def test_a_no_to_an_impostor_does_not_turn_the_real_phone_away():
+def test_a_no_to_one_phone_does_not_turn_the_other_away():
     async def go():
         h = await printer()
         token = (await claim(h, IPHONE))["driver_token"]
         await skip_network(h, token)
         h.clock.now += 31
         asked = await claim(
-            h, dict(ANDROID, client_id="iphone-1"), device="thief")
+            h, dict(ANDROID, client_id="iphone-1"), device="another")
         await h.post("/driver/answer", {
             "id": asked["error"]["detail"]["id"], "allow": False})
         assert (await claim(h, IPHONE, token=token))["ok"]
     run(go())
 
 
-def test_a_turned_away_phone_with_a_new_name_is_still_turned_away():
+def test_a_turned_away_phone_is_known_by_its_key():
     async def go():
         h = await printer()
         await claim(h, IPHONE)
@@ -1235,14 +1282,14 @@ def test_a_turned_away_phone_with_a_new_name_is_still_turned_away():
     run(go())
 
 
-def test_one_phone_cannot_fill_the_line():
+def test_one_phone_has_one_place_in_the_line():
     async def go():
         h = await printer()
         await asking(h)
         for n in range(20):
-            flood = await claim(h, dict(ANDROID, client_id=f"flood-{n}"),
-                                device="flood")
-            assert flood["error"]["detail"]["place"] == 1
+            again = await claim(h, dict(ANDROID, client_id=f"again-{n}"),
+                                device="again")
+            assert again["error"]["detail"]["place"] == 1
         second = await claim(h, THIRD, kind="lan")
         assert second["error"]["detail"]["place"] == 2
         for n in range(20):
@@ -1261,7 +1308,7 @@ def test_muon_link_is_told_which_phone_keeps_its_place():
         assert not holds(phone_name("iphone-1"))
         token = (await claim(h, IPHONE))["driver_token"]
         assert holds(phone_name("iphone-1"))
-        assert not holds(phone_name("thief"))
+        assert not holds(phone_name("another"))
         # Reading, claiming in vain and standing in line keep no place.
         await claim(h, ANDROID)
         assert not holds(phone_name("android-1"))
@@ -1305,10 +1352,10 @@ def test_the_screen_shows_the_holders_characters_whoever_speaks():
             return (await h.get())["nearby"]
         # Nobody sets up yet: the first one heard, not the last.
         assert await speaks("iphone-1", "AAAAAA") == {"code": "AAAAAA"}
-        assert await speaks("thief", "BBBBBB") == {"code": "AAAAAA"}
+        assert await speaks("another", "BBBBBB") == {"code": "AAAAAA"}
         await claim(h, ANDROID, ble_code="CCCCCC")
         assert (await h.get())["nearby"] == {"code": "CCCCCC"}
-        assert await speaks("thief", "BBBBBB") == {"code": "CCCCCC"}
+        assert await speaks("another", "BBBBBB") == {"code": "CCCCCC"}
         # The same phone on a new connection.
         assert await speaks("android-1", "DDDDDD") == {"code": "DDDDDD"}
     run(go())

@@ -127,8 +127,9 @@ def clean_live(value: Any) -> Optional[Dict[str, Any]]:
         if text is not None:
             raise ServerError(
                 "muon_setup: a password is not sent here, only its length", 400)
-        if isinstance(length, bool) or not isinstance(length, int) or not (
-            0 <= length <= LIVE_LENGTH_MAX
+        if length is not None and (
+            isinstance(length, bool) or not isinstance(length, int)
+            or not 0 <= length <= LIVE_LENGTH_MAX
         ):
             raise ServerError(
                 f"muon_setup: 'length' must be 0 to {LIVE_LENGTH_MAX}", 400)
@@ -212,8 +213,7 @@ class Device:
 
     def is_one(self, record: Optional[Dict[str, Any]]) -> bool:
         """Whether `record` is this device: by its token when it was given
-        one, else by its client id on the same connection. A client id alone
-        is only what a client says."""
+        one, else by its client id on the same connection."""
         if not record:
             return False
         if record.get("token"):
@@ -259,6 +259,10 @@ class Holder:
         #: What the holder's page shows. Only ever here: not in the document.
         self._live: Optional[Dict[str, Any]] = None
         self._live_sent = float("-inf")
+        #: Whether the characters on the phone and on the printer have been
+        #: compared for this holder. The route for it comes with the sealed
+        #: password (KAN-12608); until then nobody has.
+        self.compared = False
         self._timers: Dict[str, asyncio.TimerHandle] = {}
 
     # ------------------------------------------------------------------
@@ -332,8 +336,7 @@ class Holder:
 
         The printer's own screen sees all of it. What is being typed (`live`)
         is for it alone. The account link's code is for it and for requests
-        that carry the holder's token, so nobody else can use a code the
-        person at the printer is waiting for."""
+        that carry the holder's token."""
         if not isinstance(state, dict):
             return state
         if self.setup.doc is not None and state.get("driver") is not None:
@@ -343,9 +346,9 @@ class Holder:
         if viewer.kind in caller.PANEL_ONLY:
             return state
         state = caller.without_live(state)
-        if self.holds_token(viewer):
-            return caller.with_account_check(state)
-        return caller.without_link_secrets(state)
+        if not self.holds_token(viewer):
+            state = caller.without_link_secrets(state)
+        return state
 
     def is_setup_holder(self, origin: str) -> bool:
         """For muon_gateway: whether the holder was last heard on this
@@ -633,6 +636,10 @@ class Holder:
         if not self._is_holder(device):
             return self._held(doc)
         self._renew(doc["driver"], time.time(), device)
+        if value is not None and not self.compared:
+            # "Somebody is typing": how much stays out until the person has
+            # compared the characters.
+            value = dict(value, length=None)
         if value != self._live:
             self._live = value
             wait = self._live_sent + LIVE_GAP - self.clock()

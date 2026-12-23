@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import re
 import socket
@@ -161,11 +160,11 @@ def refuse_if_protected(kind: str, state: str) -> None:
 # KAN-429, KAN-13115: who is shown the account link's code.
 #
 # 02 §5.9 mirrors muon-link's LinkPhase into `steps.remote.link`, `code` and
-# `url` included. The code can be used by whoever has it, so it goes to the
-# printer's own screen, and to the device that sets the printer up, in answers
-# to requests that carry its token (Holder.view). Every other reader, and every
-# notification to anybody but the screen, gets `remote.link` without them. The
-# rest of it, `phase` and `expires_at` included, is unchanged.
+# `url` included. They go to the printer's own screen, and to the device that
+# sets the printer up, in answers to requests that carry its token
+# (Holder.view). Every other reader, and every notification to anybody but the
+# screen, gets `remote.link` without them. The rest of it, `phase` and
+# `expires_at` included, is unchanged.
 # --------------------------------------------------------------------------
 
 LINK_SECRETS = ("code", "url")
@@ -178,29 +177,6 @@ def without_link_code(link: Any) -> Any:
     if not isinstance(link, dict) or not any(k in link for k in LINK_SECRETS):
         return link
     return {k: v for k, v in link.items() if k not in LINK_SECRETS}
-
-
-def account_check(account: Any) -> Optional[str]:
-    """A value a client compares with the same of its own account, to tell
-    whether a waiting link is its own, without being told whose it is."""
-    if not isinstance(account, str) or not account.strip():
-        return None
-    return hashlib.sha256(
-        account.strip().lower().encode()).hexdigest()[:16]
-
-
-def with_account_check(state: Any) -> Any:
-    """`state` for the device that sets the printer up: an account link that
-    waits for the press at the printer says whose it is, as a check value.
-    Never changes `state`."""
-    steps = state.get("steps") if isinstance(state, dict) else None
-    remote = steps.get("remote") if isinstance(steps, dict) else None
-    link = remote.get("link") if isinstance(remote, dict) else None
-    if not isinstance(link, dict) or link.get("phase") != "offer":
-        return state
-    link = dict(link, account_check=account_check(link.get("account")))
-    return dict(state, steps=dict(steps, remote=dict(  # type: ignore[arg-type]
-        remote, link=link)))  # type: ignore[arg-type]
 
 
 def without_link_secrets(state: Any) -> Any:
