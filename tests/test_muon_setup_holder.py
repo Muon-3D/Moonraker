@@ -449,7 +449,8 @@ def test_not_me_after_a_join_forgets_what_the_device_added():
         await h.setup.drain()
         return script
     script = run(go(saved=False))
-    assert script.forgets == ["Home"] and len(script.disconnects) == 1
+    # Not disconnected by request, so a network saved earlier may come back.
+    assert script.forgets == ["Home"] and script.disconnects == []
     script = run(go(saved=True))
     assert script.forgets == [] and script.disconnects == []
 

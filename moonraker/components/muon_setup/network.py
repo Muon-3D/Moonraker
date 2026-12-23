@@ -260,21 +260,17 @@ async def _keep(setup: MuonSetup, ssid: str) -> None:
 
 
 async def forget_added(setup: MuonSetup) -> None:
-    """A join waits while this runs (handle_network), and the reverse."""
-    from . import AuxMissing, AuxRefused, AuxUnavailable
+    """A join waits while this runs (handle_network), and the reverse.
+
+    Forgetting the network in use also leaves it. It is not disconnected
+    first: Aux takes that for somebody's wish to stay offline, and a network
+    saved earlier would not come back."""
     if setup._forget_lock.locked():
         return
     async with setup._forget_lock:
         for ssid in list(setup._internal.get("wifi_to_forget") or []):
             op = (setup.doc or {}).get("op") or {}
             if op.get("kind") == "join":
-                return
-            try:
-                current = await setup.aux("GET", "/wifi/current")
-                if isinstance(current, dict) and current.get("ssid") == ssid:
-                    await setup.aux("POST", "/wifi/disconnect")
-            except (AuxMissing, AuxRefused, AuxUnavailable) as exc:
-                logging.info("muon_setup: Wi-Fi not forgotten yet: %s", exc)
                 return
             if not await _forget_profile(setup, ssid):
                 return
