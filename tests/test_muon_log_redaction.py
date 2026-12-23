@@ -287,3 +287,31 @@ class TestQueryNames:
 
     def test_a_uri_without_a_query_is_unchanged(self):
         assert redact.redact_uri("/printer/info") == "/printer/info"
+
+
+@pytest.mark.parametrize("name", [
+    "apikey", "apiKey", "APIKey", "accessToken", "accesstoken",
+    "refreshToken", "X-Api-Key", "newPassword"])
+def test_other_spellings_are_masked(name):
+    out = redact.redact_uri(f"/server/info?{name}=dummy-value-1")
+    assert "dummy-value-1" not in out and f"{name}=" in out
+
+
+def test_the_database_entry_name_stays_readable():
+    uri = "/server/database/item?namespace=muon&key=friendly_name&token=dummy-2"
+    out = redact.redact_uri(uri)
+    assert "key=friendly_name" in out and "dummy-2" not in out
+    # `key` is still masked everywhere else.
+    assert "dummy-3" not in redact.redact_uri("/server/aux/wifi/ap?key=dummy-3")
+
+
+def test_a_refused_login_token_is_not_logged(caplog):
+    from moonraker.components.authorization import Authorization
+
+    class _Request:
+        headers = {"Authorization": "Bearer dummy-refused-token"}
+
+    with pytest.raises(Exception):
+        Authorization.__new__(Authorization)._check_json_web_token(_Request())
+    assert "JWT Decode Error" in caplog.text
+    assert "dummy-refused-token" not in caplog.text

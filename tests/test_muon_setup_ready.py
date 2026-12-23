@@ -238,6 +238,21 @@ class TestMotionGuards:
         assert result["error"]["code"] == "printer_busy"
         assert h.server.components["klippy_apis"].ran == []
 
+    @pytest.mark.parametrize("answer", ["refused", "no state"])
+    def test_nothing_moves_when_the_print_state_is_unknown(self, answer: str):
+        async def go():
+            h = await harness(at_ready(pre_check="done")).start()
+
+            async def query_objects(objects):
+                if answer == "refused":
+                    raise ServerError("Klippy is not answering", 503)
+                return {}
+            h.server.components["klippy_apis"].query_objects = query_objects
+            return h, await post(h, "self_test", "start")
+        h, result = run(go())
+        assert result["error"]["code"] == "printer_not_ready"
+        assert h.server.components["klippy_apis"].ran == []
+
     def test_the_macro_is_checked_again_at_start(self):
         """Defined when the step loaded, gone by the time of the press."""
         async def go():
