@@ -775,10 +775,10 @@ class Holder:
         if device.kind == caller.BLUETOOTH:
             return "bluetooth"
         named = record.get("surface")
-        if named in (None, "bluetooth"):
-            return "app" if device.current else (
-                caller.SURFACE_FOR_KIND[device.kind])
-        return named
+        if isinstance(named, str) and named != "bluetooth":
+            return named
+        return "app" if device.current else (
+            caller.SURFACE_FOR_KIND[device.kind])
 
     def _record(self, device: Device) -> Dict[str, Any]:
         return {
