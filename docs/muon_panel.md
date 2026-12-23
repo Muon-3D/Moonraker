@@ -108,7 +108,7 @@ In `GET /server/muon/setup/networks`, the `saved` mark is filled in for every
 caller of the route until set-up is complete, and after that for the panel
 (and in-process callers) only. Other callers then get `saved: false`.
 
-This needs a MuonOS image whose Aux API knows the header.
+The Aux API and Moonraker ship together in one image.
 
 ## Confirm a print start at the printer
 

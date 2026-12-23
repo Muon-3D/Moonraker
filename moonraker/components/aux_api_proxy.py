@@ -36,9 +36,9 @@ AUX_TOKEN_HEADER = "X-Aux-Api-Key"
 # it only from a loopback peer, which Moonraker is.
 CLIENT_IP_HEADER = "X-Muon-Client-Ip"
 
-# KAN-12816: set on muon_setup's own reads of the saved Wi-Fi profiles, so the
-# Aux API can tell them from a request forwarded for a client. Only
-# get_for_setup() sends it; no header of a client's request is ever forwarded.
+# KAN-12816: identifies muon_setup's own reads of the saved Wi-Fi profiles to
+# the Aux API. Only get_for_setup() sends it; no header of a client's request
+# is ever forwarded.
 INTERNAL_CALLER_HEADER = "X-Muon-Internal-Caller"
 SETUP_CALLER = "setup"
 SETUP_READ_PATHS = frozenset({"/wifi/saved", "/wifi/show"})
