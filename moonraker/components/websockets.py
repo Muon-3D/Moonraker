@@ -5,6 +5,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license
 
 from __future__ import annotations
+import contextlib
 import logging
 import asyncio
 from tornado.websocket import WebSocketHandler, WebSocketClosedError
@@ -16,9 +17,11 @@ from ..common import (
     TransportType,
 )
 from ..utils import ServerError, parse_ip_address
+from ..utils import json_wrapper as jsonw
 from ..utils.real_ip import validate_real_ip_header
 from .. import muon_access_policy
 from .. import muon_floor
+from .klippy_connection import HELD_MESSAGE, while_held
 from .muon_panel_nav import PANEL_NAME
 
 # Annotation imports
@@ -468,22 +471,38 @@ class BridgeSocket(WebSocketHandler):
         self.klippy_queue_busy = True
         self.eventloop.register_callback(self._write_klippy_messages)
 
-    def _restart_held(self) -> bool:
+    async def _while_held(self, msg: bytes) -> Optional[bytes]:
+        """MUON: while the printer is about to restart, what is refused on
+        every other way to Klipper is refused here too, with an answer. The
+        emergency stop passes, as everywhere."""
         kconn: Klippy = self.server.lookup_component("klippy_connection")
-        return kconn.restart_hold
+        if not kconn.restart_hold:
+            return msg
+        try:
+            request = jsonw.loads(msg)
+        except Exception:
+            request = None
+        if not isinstance(request, dict):
+            return None
+        params = while_held(request.get("method"), request.get("params"))
+        if params is not None:
+            return jsonw.dumps({**request, "params": params})
+        with contextlib.suppress(Exception):
+            await self.write_message(jsonw.dumps({
+                "id": request.get("id"),
+                "error": {"error": "WebRequestError", "message": HELD_MESSAGE}
+            }))
+        return None
 
     async def _write_klippy_messages(self) -> None:
         while self.klippy_write_buf:
             if self.klippy_writer is None or self.is_closed:
                 break
             msg = self.klippy_write_buf.pop(0)
-            if self._restart_held():
-                # MUON: nothing new for Klipper while the printer is about to
-                # restart (components/muon_restart.py). What was sent is
-                # dropped with the connection, not kept.
-                self.klippy_write_buf.clear()
-                self.close(1001, "The printer is restarting")
-                break
+            passed = await self._while_held(msg)
+            if passed is None:
+                continue
+            msg = passed
             try:
                 self.klippy_writer.write(msg + b"\x03")
                 await self.klippy_writer.drain()

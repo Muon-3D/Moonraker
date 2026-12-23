@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 import os
+import re
 import time
 import logging
 import getpass
@@ -56,14 +57,49 @@ PRIVATE_KLIPPY_ENDPOINTS = (
     "machine/start_confirm",
 )
 
-# MUON: what may still reach Klipper while the printer is about to restart
-# (components/muon_restart.py): reads, and the emergency stop. Everything else
-# is refused, not kept.
-HELD_ENDPOINTS = frozenset((
+# MUON: what still reaches Klipper while the printer is about to restart
+# (components/muon_restart.py): reads, and whatever makes the printer safer.
+# Everything else is refused, not kept.
+KLIPPY_READS = frozenset((
     "info", "objects/list", "objects/query", "objects/subscribe",
     "gcode/help", "gcode/subscribe_output", "query_endstops/status",
-    "list_endpoints", "register_remote_method", "emergency_stop",
+    "list_endpoints", "register_remote_method",
 ))
+SAFER_ENDPOINTS = frozenset((
+    "emergency_stop", "pause_resume/pause", "pause_resume/cancel",
+))
+#: As G-code, with a line number or not, whatever follows it on its line.
+ESTOP_GCODE = re.compile(r"(?:N\d+\s*)?M112(?!\d)", re.IGNORECASE)
+#: The others as G-code, and a heater turned off. One whole line each.
+SAFER_GCODE = re.compile(
+    r"PAUSE|CANCEL_PRINT|TURN_OFF_HEATERS"
+    r"|M1(?:04|09|40|90)(?:\s+T\d+)?\s+S0+(?:\.0*)?"
+    r"|SET_HEATER_TEMPERATURE\s+HEATER=\S+(?:\s+TARGET=0+(?:\.0*)?)?",
+    re.IGNORECASE)
+
+
+
+HELD_MESSAGE = "The printer is about to restart."
+
+
+def while_held(rpc_method: Any, params: Any) -> Optional[Dict[str, Any]]:
+    """MUON: what of this request still reaches Klipper while the printer is
+    held: its parameters, or None for nothing. The emergency stop always does.
+    In a longer script it goes alone, ahead of whatever stood before it."""
+    params = params if isinstance(params, dict) else {}
+    if rpc_method in KLIPPY_READS or rpc_method in SAFER_ENDPOINTS:
+        return params
+    script = params.get("script")
+    if rpc_method != "gcode/script" or not isinstance(script, str):
+        return None
+    lines = [line.split(";", 1)[0].strip() for line in script.splitlines()]
+    lines = [line for line in lines if line]
+    if any(ESTOP_GCODE.match(line) for line in lines):
+        return {**params, "script": "M112"}
+    if lines and all(SAFER_GCODE.fullmatch(line) for line in lines):
+        return params
+    return None
+
 
 # Items to exclude from the subscription cache.  They never change and can be
 # quite large.
@@ -629,8 +665,11 @@ class KlippyConnection:
         if not self.is_connected():
             raise ServerError("Klippy Host not connected", 503)
         rpc_method = web_request.get_endpoint()
-        if self.restart_hold and not self._passes_hold(web_request):
-            raise ServerError("The printer is restarting.", 503)
+        if self.restart_hold:
+            params = while_held(rpc_method, web_request.get_args())
+            if params is None:
+                raise ServerError(HELD_MESSAGE, 503)
+            web_request.get_args().update(params)
         if rpc_method == "objects/subscribe":
             return await self._request_subscripton(web_request)
         else:
@@ -641,19 +680,10 @@ class KlippyConnection:
                         "klippy_connection:gcode_received", script)
             return await self._request_standard(web_request)
 
-    @staticmethod
-    def _passes_hold(web_request: WebRequest) -> bool:
-        rpc_method = web_request.get_endpoint()
-        if rpc_method == "gcode/script":
-            # M112 is the emergency stop as G-code
-            script = web_request.get_str("script", "")
-            return script.strip().upper() == "M112"
-        return rpc_method in HELD_ENDPOINTS
-
     def has_pending_command(self) -> bool:
         """MUON: is Klipper still working on something other than a read?"""
         return any(
-            request.rpc_method not in HELD_ENDPOINTS
+            request.rpc_method not in KLIPPY_READS
             for request in self.pending_requests.values()
         )
 

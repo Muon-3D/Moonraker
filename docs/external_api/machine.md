@@ -366,8 +366,10 @@ met to successfully perform this action:
 - Moonraker must not be running inside a container.
 
 On a Muon printer the restart is checked first and is refused unless the
-printer is at rest and cool: `error.data` (over HTTP, the fields beside
-`error`) then carries a `reason` and a `message` to show.
+printer is at rest and cool, and unless this caller may restart it. Then
+`error.data` (over HTTP, the fields beside `error`) carries a `reason` and a
+`message` to show. `server.info` lists `muon_restart` among its `components` on
+such a printer.
 
 | `reason` | Meaning |
 | --- | --- |
@@ -375,14 +377,18 @@ printer is at rest and cool: `error.data` (over HTTP, the fields beside
 | `moving` | Klipper is moving or has not finished a command |
 | `heating` | A heater has a target |
 | `cooling` | The hot end still needs its fan |
-| `starting` | Klipper is still starting |
+| `starting`, `just_started` | Klipper is still starting, or the printer started only minutes ago |
+| `updating`, `update_waiting`, `update_trial` | An update is being installed, would begin at the next start, or is still being checked |
+| `toolhead_silent` | The toolhead does not answer; only at the printer's screen |
+| `restarting` | It has been asked for already |
+| `owner_only`, `paired_only`, `restart_local_only` | This caller may not, or not from here |
 | `unknown` | Something could not be read, so the answer is no |
-| `updating`, `update_waiting`, `update_trial` | An update is being installed, would start with the restart, or is still being checked |
 
 With Klipper stopped (shutdown or error) the printer may restart. The answer
 comes before the restart, which follows about two seconds later. Until then
-only reads and the emergency stop reach Klipper; other commands get a `503`
-and are not carried out later.
+only reads and what makes the printer safer (the emergency stop, pause, cancel,
+heaters off) reach Klipper; other commands get a `503` and are not carried out
+later.
 
 ```{.http .apirequest title="HTTP Request"}
 POST /machine/reboot

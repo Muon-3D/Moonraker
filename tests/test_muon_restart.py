@@ -4,6 +4,8 @@ The real KlippyConnection, KlippyAPI, JobQueue and Machine handler run here;
 only Klipper itself and the Aux API are stand-ins. Klipper's answers have the
 shape and the numbers of the M1's own configuration (core/M1/core.cfg).
 
+    python -m pytest tests/test_muon_restart.py
+
 Plain pytest, no event-loop plugin: each test drives its own loop.
 """
 from __future__ import annotations
@@ -11,18 +13,24 @@ from __future__ import annotations
 import asyncio
 import copy
 import ipaddress
+import json
 from typing import Any, Callable, Dict, List, Optional
 
 import pytest
 
+from moonraker import muon_floor
 from moonraker.common import JobEvent, KlippyState, RequestType, WebRequest
 from moonraker.components import job_queue, klippy_apis, machine
-from moonraker.components import klippy_connection, muon_restart, websockets
+from moonraker.components import klippy_connection, muon_restart, octoprint_compat
+from moonraker.components import websockets
+from moonraker.components.muon_gateway import GatewayUser
 from moonraker.eventloop import EventLoop
 from moonraker.utils.exceptions import BodyError, ServerError
 
 LOOPBACK = ipaddress.ip_address("127.0.0.1")
 LAN = ipaddress.ip_address("192.168.1.50")
+GATEWAY = ipaddress.ip_address("192.0.2.1")
+BLUETOOTH = ipaddress.ip_address("192.0.2.2")
 HEATSINK = "temperature_fan toolhead_heatsink"
 
 M1_SETTINGS: Dict[str, Any] = {
@@ -46,6 +54,14 @@ AT_REST: Dict[str, Any] = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _set_up():
+    # A printer whose first-run setup is done, as every one in use is
+    muon_floor.set_setup_complete_source(lambda: True)
+    yield
+    muon_floor.set_setup_complete_source(None)
+
+
 class Config:
     """What the components read of their configuration."""
 
@@ -65,10 +81,9 @@ class Config:
 
 class Aux:
     """aux_api_proxy, as far as a restart needs it. `answer` is what the Aux
-    API does with POST /system/restart."""
+    API does with the request."""
 
-    def __init__(self, server: "Server") -> None:
-        self.muon_restart = muon_restart.MuonRestart(server, self)
+    def __init__(self) -> None:
         self.asked: List[str] = []
         self.answer: Optional[Callable[[], Any]] = None
 
@@ -156,14 +171,18 @@ class Bench:
         self.machine.system_info = {"service_state": self.services}
         self.rebooted: List[str] = []
         self.machine.sys_provider = type("P", (), {
-            "reboot": self._raw_reboot})()
+            "reboot": self._raw("reboot"), "shutdown": self._raw("shutdown")})()
         server.components["machine"] = self.machine
-        self.aux = Aux(server)
+        self.aux = Aux()
         server.components["aux_api_proxy"] = self.aux
-        self.restart = self.aux.muon_restart
+        self.restart = muon_restart.load_component(Config(server))
+        server.components["muon_restart"] = self.restart
 
-    async def _raw_reboot(self, *_a: Any) -> None:
-        self.rebooted.append("raw")
+    def _raw(self, name: str) -> Callable[..., Any]:
+        """The system provider's own way, which checks nothing."""
+        async def do(*_a: Any) -> None:
+            self.rebooted.append(name)
+        return do
 
     async def _klipper(self, request: Any) -> None:
         """Klipper, at the other end of the socket."""
@@ -223,7 +242,8 @@ def test_a_printer_at_rest_and_cool_may_restart(idle, last):
         bench.status["idle_timeout"]["state"] = idle
         bench.status["print_stats"]["state"] = last
         assert await bench.hold() == {
-            "held": True, "seconds": muon_restart.HOLD_SECONDS}
+            "held": True, "seconds": muon_restart.HOLD_SECONDS,
+            "klipper_stopped": False, "toolhead_silent": False}
         assert bench.klippy.restart_hold is True
         assert bench.sent == [], "looking sends no command"
 
@@ -235,16 +255,22 @@ REFUSED = {
     "the file is being read": ("printing", "virtual_sdcard", {"is_active": True}),
     "a print is paused": ("paused", "print_stats", {"state": "paused"}),
     "pause says so alone": ("paused", "pause_resume", {"is_paused": True}),
+    "a start waits for a part": (
+        "print_waiting", "m1_machine", {"gate": {
+            "action": "print", "state": "waiting", "confirm_id": None}}),
     "a start waits for a yes": (
-        "print_waiting", "m1_machine", {"gate": {"awaiting_start": True}}),
+        "print_waiting", "m1_machine", {"gate": {
+            "action": "print", "state": "confirm", "confirm_id": "5b1f0c7e2a90"}}),
     "it moves": ("moving", "idle_timeout", {"state": "Printing"}),
     "the nozzle is set": ("heating", "extruder", {"temperature": 30., "target": 200.}),
     "the bed is set": ("heating", "heater_bed", {"temperature": 30., "target": 60.}),
     "the nozzle is hot": ("cooling", "extruder", {"temperature": 50., "target": 0.}),
     "the heat sink is warm": ("cooling", HEATSINK, {"temperature": 38.}),
     # What cannot be read, or is not known, is a no
-    "no nozzle temperature": ("unknown", "extruder", {"temperature": None, "target": 0.}),
-    "the nozzle was never read": ("unknown", "extruder", {"temperature": 0., "target": 0.}),
+    "no nozzle temperature": (
+        "unknown", "extruder", {"temperature": None, "target": 0.}),
+    "the nozzle was never read": (
+        "unknown", "extruder", {"temperature": 0., "target": 0.}),
     "the nozzle is not a number": (
         "unknown", "extruder", {"temperature": float("nan"), "target": 0.}),
     "no heat sink": ("unknown", HEATSINK, {}),
@@ -263,6 +289,65 @@ def test_it_does_not_restart_while(name):
     async def test(bench: Bench) -> None:
         bench.status[obj] = value
         assert await bench.refused() == reason
+
+    run(test)
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_asking_while_it_works_disturbs_nothing(name):
+    """Restart pressed in the middle of a print, again and again: not one
+    command is refused because of it."""
+    _reason, obj, value = REFUSED[name]
+
+    async def test(bench: Bench) -> None:
+        bench.status[obj] = value
+
+        def question(_number: int) -> None:
+            assert bench.klippy.restart_hold is False
+
+        bench.on_question = question
+        for _ in range(3):
+            await bench.refused()
+        await bench.apis.run_gcode("G1 X1")
+        assert bench.sent == ["G1 X1"]
+
+    run(test)
+
+
+@pytest.mark.parametrize("temperature", [0., 231.4, 24.])
+@pytest.mark.parametrize("bed_power,silent", [
+    ("toolhead_removed", False),  # taken off: it has had no power since
+    ("ready", True), ("no_plate", True), (None, True),  # or a loose data line
+])
+def test_a_toolhead_that_does_not_answer(temperature, bed_power, silent):
+    """Klipper goes on without the toolhead and keeps what it last read. Only
+    a toolhead that was taken off is known to be cold and unpowered."""
+    async def test(bench: Bench) -> None:
+        conditions = {"toolhead": "disconnected", "bed_power": bed_power}
+        bench.status["m1_machine"] = {"conditions": conditions}
+        bench.status["extruder"]["temperature"] = temperature
+        bench.status[HEATSINK]["temperature"] = temperature
+        answer = await bench.hold()
+        assert answer["toolhead_silent"] is silent
+        assert answer["klipper_stopped"] is False
+        await bench.hold(action="DELETE")
+        bench.status["extruder"]["target"] = 200.
+        assert await bench.refused() == "heating", "everything else still counts"
+        bench.status["extruder"]["target"] = 0.
+        # Back on, its temperatures count again, whatever the bed says.
+        conditions["toolhead"] = "connected"
+        if temperature != 24.:
+            assert await bench.refused() in ("unknown", "cooling")
+
+    run(test)
+
+
+def test_a_resume_that_waits_is_a_paused_print():
+    async def test(bench: Bench) -> None:
+        bench.status["print_stats"]["state"] = "paused"
+        bench.status["m1_machine"] = {"gate": {
+            "action": "resume", "state": "confirm", "confirm_id": "5b1f0c7e2a90"}}
+        assert await bench.refused() == "paused"
 
     run(test)
 
@@ -311,7 +396,7 @@ def test_with_klipper_stopped_it_may_restart_whatever_was_last_read(state):
     async def test(bench: Bench) -> None:
         bench.state = state
         bench.status = {}
-        await bench.hold()
+        assert (await bench.hold())["klipper_stopped"] is True
         assert bench.questions == 0
 
     run(test)
@@ -355,10 +440,16 @@ COMMANDS = {
     "a print": lambda b: b.apis.start_print("cube.gcode"),
     "resume": lambda b: b.apis.resume_print(),
     "heat": lambda b: b.apis.run_gcode("M104 S200"),
+    "heat by name": lambda b: b.apis.run_gcode(
+        "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=200"),
+    "heat that starts like off": lambda b: b.apis.run_gcode("M104 S0200"),
     "a move": lambda b: b.apis.run_gcode("G28"),
-    "a stop with more behind it": lambda b: b.apis.run_gcode("M112\nG28"),
+    "something that only looks like the stop": lambda b: b.apis.run_gcode(
+        "M1120"),
+    "a pause with more on its line": lambda b: b.apis.run_gcode("PAUSE G28"),
+    "nothing at all": lambda b: b.apis.run_gcode("; a comment"),
     "a held start's yes": lambda b: b.klippy.request(
-        WebRequest("machine/start_confirm", {}, transport=b.apis)),
+        WebRequest("m1_machine/confirm_start", {"id": "x"}, transport=b.apis)),
 }
 
 
@@ -379,14 +470,94 @@ def test_while_it_is_held_nothing_new_reaches_klipper_then_or_later(name):
     run(test)
 
 
-def test_reads_and_the_emergency_stop_always_go_through():
+SAFER = [
+    "PAUSE", "CANCEL_PRINT", "TURN_OFF_HEATERS", "M104 S0",
+    "M140 S0", "M104 T0 S0.0", "M109 S0", "M190 S0", "M104 S0\nM140 S0 ; off",
+    "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0",
+    "set_heater_temperature heater=heater_bed",
+]
+
+
+def test_reads_and_whatever_makes_it_safer_always_go_through():
     async def test(bench: Bench) -> None:
         await bench.hold()
         await bench.apis.query_objects({"extruder": None})
         await bench.apis.get_klippy_info()
-        await bench.apis.run_gcode(" m112 ")
+        for script in SAFER:
+            await bench.apis.run_gcode(script)
         await bench.apis.emergency_stop()
-        assert bench.sent == [" m112 ", "emergency_stop"]
+        await bench.apis.pause_print()
+        await bench.apis.cancel_print()
+        assert bench.sent == SAFER + [
+            "emergency_stop", "pause_resume/pause", "pause_resume/cancel"]
+        assert bench.klippy.restart_hold is True
+
+    run(test)
+
+
+#: Every script with the emergency stop in it, wherever it stands.
+STOPS = [
+    "M112", " m112 ", "N10 M112", "N10M112", "M112 ; now", "M112 P0", "M112*37",
+    "G28\nM112", "M112\nG28", "M104 S200\n\n  M112\nG1 X10", "PAUSE\nM112",
+]
+
+
+@pytest.mark.parametrize("script", STOPS)
+def test_the_stop_goes_through_in_every_script_and_nothing_else_of_it(script):
+    async def test(bench: Bench) -> None:
+        await bench.hold()
+        await bench.apis.run_gcode(script)
+        assert bench.sent == ["M112"]
+        assert bench.klippy.restart_hold is True
+        await bench.hold(action="DELETE")
+        await bench.apis.run_gcode(script)
+        assert bench.sent[1:] == [script], "without a hold it is as it was"
+
+    run(test)
+
+
+@pytest.mark.parametrize("name", ["http", "octoprint", "rpc", "panel due"])
+def test_the_stop_goes_through_on_every_way_in(name):
+    """The endpoint and the G-code, from each kind of client Moonraker has."""
+    async def test(bench: Bench) -> None:
+        await bench.hold()
+        if name == "http":  # /printer/emergency_stop and printer.emergency_stop
+            await bench.klippy.request(
+                WebRequest("emergency_stop", {}, transport=bench.apis))
+            assert bench.sent == ["emergency_stop"]
+        elif name == "rpc":  # /printer/gcode/script and printer.gcode.script
+            await bench.klippy.request(WebRequest(
+                "gcode/script", {"script": "G28\nM112"}, transport=bench.apis))
+            assert bench.sent == ["M112"]
+        elif name == "octoprint":  # /api/printer/command, one line at a time
+            compat = octoprint_compat.OctoPrintCompat.__new__(
+                octoprint_compat.OctoPrintCompat)
+            compat.server = bench.server
+            compat.klippy_apis = bench.apis
+            await compat._post_command(WebRequest(
+                "/api/printer/command", {"commands": ["G28", "M112"]}))
+            assert bench.sent == ["M112"]
+        else:  # paneldue.py asks for the endpoint itself
+            await bench.apis.emergency_stop()
+            assert bench.sent == ["emergency_stop"]
+
+    run(test)
+
+
+def test_a_pause_that_klipper_still_works_on_calls_the_restart_off():
+    async def test(bench: Bench) -> None:
+        async def slow(_request: Any) -> None:
+            pass
+
+        await bench.hold()
+        answering = bench.klippy._write_request
+        bench.klippy._write_request = slow  # type: ignore
+        waiting = asyncio.ensure_future(bench.apis.pause_print())
+        await asyncio.sleep(0)
+        bench.klippy._write_request = answering  # type: ignore
+        assert await bench.refused() == "moving"
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
 
     run(test)
 
@@ -395,14 +566,15 @@ def test_a_print_that_slips_in_before_the_last_question_is_seen():
     """The hold is on before the first question, and the answer that counts
     is the last one."""
     async def test(bench: Bench) -> None:
+        # Two questions for the look before the hold, two for the one after.
         def question(number: int) -> None:
-            assert bench.klippy.restart_hold is True
-            if number == 2:
+            assert bench.klippy.restart_hold is (number > 2)
+            if number == 4:
                 bench.status["print_stats"]["state"] = "printing"
 
         bench.on_question = question
         assert await bench.refused() == "printing"
-        assert bench.questions == 2
+        assert bench.questions == 4
 
     run(test)
 
@@ -447,6 +619,26 @@ def test_a_hold_that_is_forgotten_ends_by_itself(monkeypatch):
     run(test)
 
 
+@pytest.mark.parametrize("at", [1, 2, 3, 4])
+def test_a_call_off_during_the_look_leaves_nothing_held(at):
+    """The Aux API stopped waiting: what it asked for must not begin later."""
+    async def test(bench: Bench) -> None:
+        def question(number: int) -> None:
+            if number == at:
+                asyncio.ensure_future(bench.hold(action="DELETE"))
+
+        answering = bench.klippy._write_request
+
+        async def a_little_later(request: Any) -> None:
+            await answering(request)
+
+        bench.on_question = question
+        bench.klippy._write_request = a_little_later  # type: ignore
+        assert await bench.refused() == "unknown"
+
+    run(test)
+
+
 def test_only_the_machine_itself_may_hold_or_lift():
     async def test(bench: Bench) -> None:
         for ip in (LAN, ipaddress.ip_address("192.0.2.1"), None):
@@ -463,9 +655,10 @@ def test_only_the_machine_itself_may_hold_or_lift():
     run(test)
 
 
-def test_the_raw_klipper_socket_is_closed_and_what_it_sent_is_dropped():
+def test_the_raw_klipper_socket_follows_the_same_rule():
     async def test(bench: Bench) -> None:
         written: List[bytes] = []
+        answers: List[Dict[str, Any]] = []
 
         class Writer:
             def write(self, data: bytes) -> None:
@@ -479,21 +672,65 @@ def test_the_raw_klipper_socket_is_closed_and_what_it_sent_is_dropped():
         socket.is_closed = False
         socket.klippy_writer = Writer()
         socket.klippy_queue_busy = True
-        closed: List[int] = []
-        socket.close = lambda code, _why: closed.append(code)  # type: ignore
-        socket.klippy_write_buf = [b"before"]
-        await socket._write_klippy_messages()
+
+        async def answer(data: Any) -> None:
+            answers.append(json.loads(data))
+
+        socket.write_message = answer  # type: ignore
+
+        async def send(*messages: Any) -> List[bytes]:
+            written.clear()
+            socket.klippy_write_buf = [
+                m if isinstance(m, bytes) else json.dumps(m).encode()
+                for m in messages]
+            await socket._write_klippy_messages()
+            return [data[:-1] for data in written]
+
+        move = {"id": 7, "method": "gcode/script", "params": {"script": "G28"}}
+        stop = {"id": 8, "method": "emergency_stop"}
+        assert len(await send(move, b"not json")) == 2, "as it was, without a hold"
         await bench.hold()
-        socket.klippy_write_buf = [b"one", b"two"]
-        await socket._write_klippy_messages()
-        assert written == [b"before\x03"]
-        assert socket.klippy_write_buf == []
-        assert closed == [1001]
+        passed = await send(move, stop, b"not json", b"[]", {"method": "info"})
+        assert [json.loads(p)["method"] for p in passed] == ["emergency_stop", "info"]
+        assert [a["id"] for a in answers] == [7]
+        for script in STOPS:
+            line = {"id": 9, "method": "gcode/script", "params": {"script": script}}
+            passed = await send(line)
+            assert [json.loads(p) for p in passed] == [
+                {"id": 9, "method": "gcode/script", "params": {"script": "M112"}}]
+        assert [a["id"] for a in answers] == [7], "no refusal beside the stop"
+        assert "restart" in answers[0]["error"]["message"]
+        await bench.hold(action="DELETE")
+        assert await send() == [], "and it is not kept"
 
     run(test)
 
 
 # --- nothing starts by itself after the restart ------------------------------
+
+
+def test_with_klipper_stopped_nothing_old_stands_in_the_way():
+    """A command it never finished, and a queued print, will not go on."""
+    async def test(bench: Bench) -> None:
+        async def never(_request: Any) -> None:
+            pass
+
+        answering = bench.klippy._write_request
+        bench.klippy._write_request = never  # type: ignore
+        waiting = asyncio.ensure_future(bench.apis.run_gcode("G28"))
+        await asyncio.sleep(0)
+        bench.klippy._write_request = answering  # type: ignore
+        await bench.queue.queue_job("cube.gcode", check_exists=False)
+        for state in ("shutdown", "error"):
+            bench.state = state
+            assert (await bench.hold())["klipper_stopped"] is True
+            await bench.hold(action="DELETE")
+        bench.state = "ready"
+        assert await bench.refused() == "print_waiting"
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+    run(test)
 
 
 def test_a_queued_print_is_a_no():
@@ -534,22 +771,60 @@ def test_after_the_restart_nothing_starts_by_itself():
 # --- /machine/reboot ----------------------------------------------------------
 
 
-async def reboot(bench: Bench) -> Any:
+def user(**fields: Any) -> GatewayUser:
+    return GatewayUser(
+        "gateway:ab12", "", source=muon_floor.GATEWAY_USER_SOURCE, **fields)
+
+
+#: Who asks, as Moonraker tells it to the Aux API.
+CALLERS = {
+    "the printer's screen": (LOOPBACK, None, "screen"),
+    "a browser at home": (LAN, None, "home"),
+    "the owner's device": (GATEWAY, dict(
+        access_level="admin", access_role="operator",
+        may_edit_calibration=True), "owner"),
+    "the owner's device over Bluetooth": (BLUETOOTH, dict(
+        access_level="admin", access_role="operator",
+        may_edit_calibration=True), "owner"),
+    "another device of the same level": (GATEWAY, dict(
+        access_level="admin", access_role="operator"), "away"),
+    "a device that is not named": (GATEWAY, {}, "away"),
+    "muon-link without a word on who": (GATEWAY, None, "away"),
+}
+
+
+async def ask(bench: Bench, what: str, ip: Any = LAN,
+              fields: Optional[Dict[str, Any]] = None) -> Any:
+    path = f"/machine/{what}"
+    who = user(**fields) if fields is not None else None
     return await bench.machine._handle_machine_request(
-        WebRequest("/machine/reboot", {}, RequestType.POST, ip_addr=LAN))
+        WebRequest(path, {}, RequestType.POST, ip_addr=ip, user=who))
 
 
-def test_reboot_asks_the_aux_api_and_never_restarts_by_itself():
+@pytest.mark.parametrize("what,route", [("reboot", "/system/restart")])
+@pytest.mark.parametrize("name", CALLERS)
+def test_the_aux_api_is_asked_and_told_who_asks(name, what, route):
+    ip, fields, kind = CALLERS[name]
+
     async def test(bench: Bench) -> None:
-        assert await reboot(bench) == "ok"
-        await bench.machine._reboot_machine()  # Klipper's remote method
-        assert bench.aux.asked == ["/system/restart"] * 2
+        assert await ask(bench, what, ip, fields) == "ok"
+        assert bench.aux.asked == [f"{route}?caller={kind}"]
+        assert bench.rebooted == [], "never past the check"
+
+    run(test)
+
+
+def test_a_macro_is_no_person_at_the_screen():
+    async def test(bench: Bench) -> None:
+        await bench.machine._reboot_machine()
+        assert bench.aux.asked == ["/system/restart?caller=home"]
         assert bench.rebooted == []
 
     run(test)
 
 
-def test_a_refusal_reaches_the_client_with_its_reason_and_sentence():
+@pytest.mark.parametrize("what", ["reboot"])
+def test_a_refusal_reaches_the_client_with_its_reason_and_sentence(what):
     async def test(bench: Bench) -> None:
         def no() -> None:
             err = ServerError("Still cooling, try again in a few minutes.", 409)
@@ -560,7 +835,7 @@ def test_a_refusal_reaches_the_client_with_its_reason_and_sentence():
 
         bench.aux.answer = no
         with pytest.raises(BodyError) as err:
-            await reboot(bench)
+            await ask(bench, what)
         assert err.value.status_code == 409
         assert err.value.body == {
             "reason": "cooling",
@@ -570,14 +845,18 @@ def test_a_refusal_reaches_the_client_with_its_reason_and_sentence():
     run(test)
 
 
-def test_without_an_answer_from_the_aux_api_it_does_not_restart():
+@pytest.mark.parametrize("what", ["reboot"])
+@pytest.mark.parametrize("error", [
+    ServerError("HTTP Request Error", 500), ServerError("Not Found", 404)])
+def test_with_only_this_half_it_does_not_happen(what, error):
+    """An Aux API that does not answer, or one from before it had the route."""
     async def test(bench: Bench) -> None:
         def silent() -> None:
-            raise ServerError("HTTP Request Error", 500)
+            raise error
 
         bench.aux.answer = silent
         with pytest.raises(BodyError) as err:
-            await reboot(bench)
+            await ask(bench, what)
         assert err.value.status_code == 503
         assert err.value.body["reason"] == "unknown"
         assert bench.rebooted == []
@@ -585,10 +864,24 @@ def test_without_an_answer_from_the_aux_api_it_does_not_restart():
     run(test)
 
 
-def test_a_printer_without_the_aux_api_restarts_as_upstream():
+@pytest.mark.parametrize("what", ["reboot"])
+def test_a_muon_printer_without_its_guard_refuses(what):
+    async def test(bench: Bench) -> None:
+        del bench.server.components["muon_restart"]
+        with pytest.raises(ServerError) as err:
+            await ask(bench, what)
+        assert err.value.status_code == 503
+        assert bench.rebooted == []
+
+    run(test)
+
+
+@pytest.mark.parametrize("what", ["reboot"])
+def test_a_printer_without_the_aux_api_does_what_upstream_does(what):
     async def test(bench: Bench) -> None:
         del bench.server.components["aux_api_proxy"]
-        assert await reboot(bench) == "ok"
-        assert bench.rebooted == ["raw"]
+        del bench.server.components["muon_restart"]
+        assert await ask(bench, what) == "ok"
+        assert bench.rebooted == [what]
 
     run(test)

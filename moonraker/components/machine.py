@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from dbus_fast.signature import Variant
     SudoReturn = Union[Awaitable[Tuple[str, bool]], Tuple[str, bool]]
     SudoCallback = Callable[[], SudoReturn]
+    from .muon_restart import MuonRestart
 
 CGROUP_PATH = "/proc/1/cgroup"
 SCHED_PATH = "/proc/1/sched"
@@ -311,19 +312,29 @@ class Machine:
         if ep == "/machine/shutdown":
             await self.sys_provider.shutdown()
         elif ep == "/machine/reboot":
-            await self._reboot_machine()
+            await self._reboot_machine(web_request)
         else:
             raise self.server.error("Unsupported machine request")
         return "ok"
 
-    async def _reboot_machine(self) -> None:
-        # MUON: on a Muon printer a restart is checked first, and the Aux API
-        # does it. See components/muon_restart.py.
-        aux = self.server.lookup_component("aux_api_proxy", None)
-        if aux is not None:
-            await aux.muon_restart.restart()
+    # MUON: on a Muon printer a restart is checked first, and the Aux API does
+    # it. See components/muon_restart.py.
+    async def _reboot_machine(
+        self, web_request: Optional[WebRequest] = None
+    ) -> None:
+        guard = self._restart_guard()
+        if guard is not None:
+            await guard.restart(web_request)
             return
         await self.sys_provider.reboot()
+
+    def _restart_guard(self) -> Optional[MuonRestart]:
+        guard = self.server.lookup_component("muon_restart", None)
+        if guard is None and self.server.lookup_component("aux_api_proxy", None):
+            # A Muon printer whose guard did not load: not without it.
+            raise self.server.error(
+                "Not available: components/muon_restart.py is not loaded", 503)
+        return guard
 
     async def do_service_action(self,
                                 action: str,
