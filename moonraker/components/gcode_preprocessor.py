@@ -88,8 +88,10 @@ import hashlib
 import logging
 import tempfile
 import contextlib
+import contextvars
 
 from moonraker.confighelper import ConfigHelper
+from typing import Any, List, Optional
 
 # Create a module-level logger
 LOG = logging.getLogger(__name__)
@@ -104,6 +106,72 @@ MARKER_RE = re.compile(
 
 DEFAULT_TIMEOUT = 120.0
 KEY_BYTES = 32
+
+
+# The script a caller has just checked with check_print_start and is now
+# sending, so that the file is not read a second time.
+CHECKED_SCRIPT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "muon_checked_script", default=None)
+
+
+def _m23_file(root: str, filename: str) -> Optional[str]:
+    """The file M23 opens for a name, or None: virtual_sdcard.py _load_file
+    with get_file_list(check_subdirs=False), Muon3D_Klipper 43f502c7.  The top
+    folder only, any ending, no hidden files."""
+    try:
+        names = sorted(os.listdir(root), key=str.lower)
+    except OSError:
+        return None
+    files = [n for n in names if not n.startswith(".")
+             and os.path.isfile(os.path.join(root, n))]
+    if filename in files:
+        return filename
+    return {n.lower(): n for n in files}.get(filename.lower())
+
+
+async def check_print_start(server: Any, filename: str, m23: bool = False) -> None:
+    """The one check made before a print is started from a file, however it is
+    started.  ``filename`` is as Klipper is given it.  Raises to refuse."""
+    if filename.startswith("/"):
+        filename = filename[1:]
+    guard = server.lookup_component("gcode_preprocessor", None)
+    if guard is None:
+        logging.error(
+            "[gcode_preprocessor] no gcode_preprocessor component: starting "
+            "'%s' without a G-code safety check", filename
+        )
+        return
+    files = server.lookup_component("file_manager", None) if m23 else None
+    if files is not None:
+        found = await server.get_event_loop().run_in_thread(
+            _m23_file, files.get_directory("gcodes"), filename)
+        if found is None:
+            # Klipper opens nothing for it
+            return
+        filename = found
+    await guard.ensure_verified(filename)
+
+
+# virtual_sdcard.py: the endings SDCARD_PRINT_FILE opens, case and all
+_KLIPPER_EXTS = ("gcode", "g", "gco")
+
+
+def _klipper_lists(path: str) -> bool:
+    name = os.path.basename(path)
+    return name[name.rfind(".") + 1:] in _KLIPPER_EXTS
+
+
+def _other_case(root: str, filename: str) -> List[str]:
+    """Files Klipper would open for a name that differs only in case."""
+    wanted = filename.lower()
+    found: List[str] = []
+    for folder, _, names in os.walk(root, followlinks=True):
+        for name in names:
+            path = os.path.join(folder, name)
+            relative = os.path.relpath(path, root).replace(os.sep, "/")
+            if relative.lower() == wanted and _klipper_lists(name):
+                found.append(path)
+    return found
 
 
 def split_marker(data: bytes) -> tuple[bytes, tuple[str, str] | None]:
@@ -357,10 +425,19 @@ class GCodePreprocessorComponent:
             raise self.server.error(
                 f"gcode_preprocessor: '{filename}' is outside the gcodes root", 400
             )
-        if not os.path.isfile(full_path):
-            # Not our error to raise -- let Klipper report the missing file.
-            return
         eventloop = self.server.get_event_loop()
+        exists = os.path.isfile(full_path)
+        if not exists or not _klipper_lists(full_path):
+            # Klipper may open another file for this name: it matches without
+            # regard to case among the files with an ending it knows.
+            for path in await eventloop.run_in_thread(
+                    _other_case, gc_path, filename):
+                if path != full_path:
+                    await self.ensure_verified(os.path.relpath(path, gc_path))
+        if not exists:
+            # Not our error to raise -- Klipper reports the missing file.
+            return
+        # M23 opens the exact name whatever its ending
         data = await eventloop.run_in_thread(self._read, full_path)
         if self.verify_bytes(data):
             return

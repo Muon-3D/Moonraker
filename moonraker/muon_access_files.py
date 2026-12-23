@@ -44,6 +44,7 @@ import re
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from . import muon_access_policy as policy
+from .muon_gcode_line import klipper_line
 
 DRIVES = "a"
 SHARED = "shared"
@@ -225,21 +226,28 @@ READ_BY_FILENAME = (
     "/server/analysis/process", "/printer/print/start",
 )
 
-_PRINT_FILE = re.compile(r"^\s*SDCARD_PRINT_FILE\b(.*)$", re.IGNORECASE)
-_FILENAME_ARG = re.compile(r"FILENAME\s*=\s*(\"[^\"]*\"|\S+)", re.IGNORECASE)
+def print_starts(script: Any) -> list:
+    """(command, file) for each line of a G-code script that names a file to
+    print: SDCARD_PRINT_FILE and M23.  Lines are read the way Klipper reads
+    them (muon_gcode_line)."""
+    found = []
+    for line in str(script or "").split("\n"):
+        command, params, raw = klipper_line(line)
+        if command == "M23":
+            # virtual_sdcard.py cmd_M23
+            name: Optional[str] = raw.strip()
+        elif command == "SDCARD_PRINT_FILE":
+            name = (params or {}).get("FILENAME")
+        else:
+            continue
+        if name:
+            found.append((command, name))
+    return found
 
 
 def printed_files(script: Any) -> list:
-    """The files a G-code script prints with SDCARD_PRINT_FILE."""
-    found = []
-    for line in str(script or "").splitlines():
-        match = _PRINT_FILE.match(line.split(";", 1)[0])
-        if match is None:
-            continue
-        arg = _FILENAME_ARG.search(match.group(1))
-        if arg is not None:
-            found.append(arg.group(1).strip('"'))
-    return found
+    """The files a G-code script names to print."""
+    return [name for _, name in print_starts(script)]
 
 
 class FileGuard:

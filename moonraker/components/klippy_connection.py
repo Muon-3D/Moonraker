@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 import os
+import copy
 import re
 import time
 import logging
@@ -18,6 +19,9 @@ import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
 from ..common import KlippyState, RequestType
+from ..muon_access_files import print_starts
+from ..muon_gcode_line import klipper_line
+from .gcode_preprocessor import CHECKED_SCRIPT, check_print_start
 
 # Annotation imports
 from typing import (
@@ -70,8 +74,11 @@ UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 # gets that time with the request (`start_by`, on this host's time.monotonic())
 # and also refuses one that it only read when it was over.
 START_TIME = 15.
-START_SCRIPT = re.compile(
-    r"\b(SDCARD_PRINT_FILE|M24|PRINT_START|RESUME)\b", re.IGNORECASE)
+TOO_SLOW = ("Getting the file ready took too long, so the print was not "
+            "started. Start it again.")
+RESTART_COMMANDS = frozenset({"RESTART", "FIRMWARE_RESTART"})
+START_COMMANDS = frozenset({
+    "SDCARD_PRINT_FILE", "M24", "PRINT_START", "RESUME"})
 
 # How often a request with no timeout re-checks itself, and the least time
 # between two "pending" log lines for the same Klippy method (KAN-2243).
@@ -667,14 +674,80 @@ class KlippyConnection:
                 return await self._request_subscripton(web_request)
         elif rpc_method == SCRIPT_METHOD:
             script = web_request.get_str('script', "")
-            if is_stop_script(script):
-                self._script_received(script)
-                return await self._request_standard(web_request)
-            with self._script_slot(script_client(web_request)):
-                self._script_received(script)
-                return await self._request_standard(web_request)
+            # start_print has checked the file of its own script already
+            starts = (print_starts(script)
+                      if script != CHECKED_SCRIPT.get() else [])
+            if starts:
+                return await self._start_from_script(web_request, script, starts)
+            return await self._send_script(web_request, script)
         else:
             return await self._request_standard(web_request)
+
+    async def _send_script(self, web_request: WebRequest, script: str) -> Any:
+        if is_stop_script(script):
+            self._script_received(script)
+            return await self._request_standard(web_request)
+        with self._script_slot(script_client(web_request)):
+            self._script_received(script)
+            return await self._request_standard(web_request)
+
+    async def _start_from_script(
+        self, web_request: WebRequest, script: str,
+        starts: List[Tuple[str, str]]
+    ) -> Any:
+        # MUON, KAN-1794: a script that names a file to print gets the same
+        # check as /printer/print/start before the start reaches Klipper.  Its
+        # stop lines do not wait for that: they go first, and are never refused.
+        lines = script.split("\n")
+        stops = [ln.split(";", 1)[0].strip() for ln in lines if is_stop_line(ln)]
+        sent = ""
+        if stops:
+            stop_script = "\n".join(stops)
+            stop_request = _with_script(web_request, stop_script)
+            stop_request.get_args().pop("start_by", None)
+            await self._send_script(stop_request, stop_script)
+            sent = ", ".join(stops)
+            # A stop written after the start has to act after it too, so it
+            # is sent again in its place; twice does no harm
+            first = next(i for i, ln in enumerate(lines)
+                         if starts_print(ln) or print_starts(ln))
+            script = "\n".join(
+                ln for i, ln in enumerate(lines)
+                if ln.strip() and (i > first or not is_stop_line(ln)))
+            web_request = _with_script(web_request, script)
+        sending = False
+        try:
+            commands = [klipper_line(ln)[0] for ln in stops]
+            if any(map(_is_emergency_stop, commands)):
+                raise ServerError("the printer was stopped", 503)
+            # A start checked while Klipper restarts could run after it
+            if any(c.split()[0] in RESTART_COMMANDS for c in commands):
+                raise ServerError("the printer was restarted", 503)
+            with self._script_slot(script_client(web_request)):
+                await self._check_start(web_request, script, starts)
+                sending = True
+                self._script_received(script)
+                return await self._request_standard(web_request)
+        except ServerError as e:
+            if sending or not sent:
+                raise
+            reason = re.sub("^Not sent: ", "", str(e))
+            raise ServerError(
+                f"Sent: {sent}. Not sent: the print start: {reason}",
+                e.status_code)
+
+    async def _check_start(
+        self, web_request: WebRequest, script: str,
+        starts: List[Tuple[str, str]]
+    ) -> None:
+        start_by = time.monotonic() + START_TIME
+        for command, filename in starts:
+            await check_print_start(self.server, filename, m23=command == "M23")
+        if starts_print(script):
+            # The time of KAN-13018 runs from the request, the check included
+            if time.monotonic() >= start_by:
+                raise ServerError(TOO_SLOW, 400)
+            web_request.get_args().setdefault("start_by", start_by)
 
     def _script_received(self, script: str) -> None:
         if script:
@@ -698,7 +771,6 @@ class KlippyConnection:
                 self._waiting_scripts[client] = left
             else:
                 del self._waiting_scripts[client]
-
     async def _request_subscripton(self, web_request: WebRequest) -> Dict[str, Any]:
         async with self.subscription_lock:
             args = web_request.get_args()
@@ -820,7 +892,7 @@ class KlippyConnection:
         args = web_request.get_args()
         if rpc_method == "pause_resume/resume" or (
             rpc_method == "gcode/script"
-            and START_SCRIPT.search(str(args.get("script", "")))
+            and starts_print(str(args.get("script", "")))
         ):
             args = {"start_by": time.monotonic() + START_TIME, **args}
         # Create a base klippy request
@@ -957,42 +1029,63 @@ def script_client(web_request: WebRequest) -> Hashable:
 
 def is_stop_script(script: str) -> bool:
     """True for a script that is never refused (KAN-2304): one that holds an
-    emergency stop anywhere, or whose every command only stops. Anything that
-    cannot be read as such is not a stop, so it is counted like any other."""
-    lines = []
-    for line in script.split("\n"):
-        line = _NUMBERED.sub("", line.split(";", 1)[0].strip().upper())
-        if not line:
-            continue
-        if _is_emergency_stop(line):
-            return True
-        lines.append(line)
-    if not lines:
+    emergency stop anywhere, or whose every command only stops. Lines are read
+    the way Klipper reads them (muon_gcode_line); one that may be a stop is
+    taken as one."""
+    lines = script.split("\n")
+    if any(_is_emergency_stop(klipper_line(ln)[0]) for ln in lines):
+        return True
+    commands = [ln for ln in lines if klipper_line(ln)[0]]
+    return bool(commands) and all(map(is_stop_line, commands))
+
+
+def starts_print(script: str) -> bool:
+    """True for a script with a line that starts or resumes a print."""
+    return any(klipper_line(ln)[0] in START_COMMANDS
+               for ln in script.split("\n"))
+
+
+def is_stop_line(line: str) -> bool:
+    """True for one line of a script that only stops.  A line that names a file
+    to print is never one."""
+    command, params, _ = klipper_line(line)
+    if _is_emergency_stop(command):
+        return True
+    words = command.split()
+    if not words:
         return False
-    return all(_only_stops(line) for line in lines)
+    return words[0] in STOP_COMMANDS or _heaters_off(words[0], params)
 
 
-_NUMBERED = re.compile(r"^N\d+\s*")
-# Heaters set to 0, in the one plain form each: anything more (another
-# value, a quote, a checksum) is counted like any other script.
-_HEATER_OFF = re.compile(
-    r"^(M104|M140)(\s+(S0+(\.0*)?|T\d+))*$"
-    r"|^SET_HEATER_TEMPERATURE(\s+(HEATER=[A-Z0-9_]+|TARGET=0+(\.0*)?))*$"
-)
-
-
-def _is_emergency_stop(line: str) -> bool:
-    # Wider than Klipper on purpose ("M112*33", and "M 112", which Klipper
-    # rejects): a line read as a stop is only ever sent, never refused.
-    joined = "".join(line.split("*", 1)[0].split())
+def _is_emergency_stop(command: str) -> bool:
+    # Wider than Klipper on purpose ("M 112", which Klipper rejects): a line
+    # read as a stop is only ever sent, never refused.
+    joined = "".join(command.split())
     return joined.startswith("M112") and not joined[4:5].isdigit()
 
 
-def _only_stops(line: str) -> bool:
-    words = line.split("*", 1)[0].split()
-    if words and words[0] in STOP_COMMANDS:
-        return True
-    return _HEATER_OFF.match(line) is not None
+def _heaters_off(command: str, params: Optional[Dict[str, str]]) -> bool:
+    # What the command will do: every target it takes is 0, or none is given
+    # (Klipper's default is 0)
+    if params is None:
+        return False
+    if command in ("M104", "M140"):
+        target = params.get("S")
+    elif command == "SET_HEATER_TEMPERATURE":
+        target = params.get("TARGET")
+    else:
+        return False
+    try:
+        return target is None or float(target) == 0.
+    except ValueError:
+        return False
+
+
+def _with_script(web_request: WebRequest, script: str) -> WebRequest:
+    """The same request from the same client, carrying another script."""
+    request = copy.copy(web_request)
+    request.args = dict(web_request.get_args(), script=script)
+    return request
 
 
 # Basic KlippyRequest class, easily converted to dict for json encoding

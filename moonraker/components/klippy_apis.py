@@ -9,7 +9,8 @@ import logging
 import time
 from ..utils import Sentinel
 from ..common import WebRequest, APITransport, RequestType
-from .klippy_connection import START_TIME
+from .klippy_connection import START_TIME, TOO_SLOW
+from .gcode_preprocessor import CHECKED_SCRIPT, check_print_start
 
 # Annotation imports
 from typing import (
@@ -173,14 +174,7 @@ class KlippyAPI(APITransport):
         # job_queue.py:139-141's start_print(filename, wait_klippy_started=True,
         # user=job.user), and job_queue.py:142 catches only server.error, so a
         # queued job start raised TypeError out of the queue worker.
-        guard = self.server.lookup_component("gcode_preprocessor", None)
-        if guard is None:
-            logging.error(
-                "[klippy_apis] no gcode_preprocessor component: starting "
-                "'%s' without a G-code safety check", filename
-            )
-        else:
-            await guard.ensure_verified(filename)
+        await check_print_start(self.server, filename)
         # Escape existing double quotes in the file name
         filename = filename.replace("\"", "\\\"")
         script = f'SDCARD_PRINT_FILE FILENAME="{filename}"'
@@ -189,12 +183,13 @@ class KlippyAPI(APITransport):
         if time.monotonic() >= start_by:
             # Most likely the check above had to process the file.  That is
             # done now and is not repeated, so a new start is quick.
-            raise self.server.error(
-                "Getting the file ready took too long, so the print was not "
-                "started. Start it again.", 400
-            )
+            raise self.server.error(TOO_SLOW, 400)
         logging.info(f"Requesting Job Start, filename = {filename}")
-        ret = await self.run_gcode(script, start_by=start_by)
+        token = CHECKED_SCRIPT.set(script)
+        try:
+            ret = await self.run_gcode(script, start_by=start_by)
+        finally:
+            CHECKED_SCRIPT.reset(token)
         self.server.send_event("klippy_apis:job_start_complete", user)
         return ret
 

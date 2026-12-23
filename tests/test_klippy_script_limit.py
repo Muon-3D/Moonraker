@@ -192,6 +192,8 @@ STOPS = [
     "RESTART",
     "FIRMWARE_RESTART",
     "M104 S0",
+    # Klipper reads no S here (the word is "SABC"), so the target is 0
+    "M104 Sabc",
     "M104",
     "M140 S0",
     "M104 T0 S0.0",
@@ -238,7 +240,6 @@ NOT_STOPS = [
     "M104 S200",
     "M140 S60",
     "M109 S0",
-    "M104 Sabc",
     "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=210",
     "TURN_OFF_HEATERS\nG28",
     "PAUSE",
