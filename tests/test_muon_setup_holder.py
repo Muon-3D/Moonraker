@@ -30,7 +30,7 @@ from moonraker.utils import redact
 from moonraker.utils.exceptions import ServerError
 
 from muon_setup_fakes import (
-    GATEWAY_IP, HOTSPOT_IP, LAN_IP, PANEL_IP, FakeConfig, FakeMuonLink,
+    BLUETOOTH_IP, GATEWAY_IP, HOTSPOT_IP, LAN_IP, PANEL_IP, FakeConfig, FakeMuonLink,
     Harness, JoinScript, fresh_aux, request, run, state_with, user
 )
 
@@ -1288,7 +1288,7 @@ MEMBER = GatewayUser(
     principal="device:abcd", access_level="admin", access_role="operator",
     access_home=True)
 WAYS = [(LAN_IP, TRUSTED), (HOTSPOT_IP, TRUSTED), (GATEWAY_IP, MEMBER),
-        (BLUETOOTH, MEMBER)]
+        (BLUETOOTH_IP, MEMBER)]
 OPEN_EARLY = [
     ("emergency_stop", RequestType.POST),
     ("/server/muon/setup", RequestType.GET),
@@ -1339,7 +1339,7 @@ async def all_ways(h: Harness) -> None:
     for ip, who in WAYS:
         for endpoint, rtype in OPEN_EARLY:
             assert await reached(endpoint, rtype, ip, who) or (
-                ip == BLUETOOTH and endpoint in (
+                ip == BLUETOOTH_IP and endpoint in (
                     "/server/muon/identity", "/server/info")), (endpoint, ip)
         for endpoint, rtype in CLOSED_EARLY:
             assert not await reached(endpoint, rtype, ip, who), (endpoint, ip)

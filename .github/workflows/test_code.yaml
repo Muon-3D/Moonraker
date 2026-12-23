@@ -70,4 +70,7 @@ jobs:
       - name: Test
         run: |
           . "$RUNNER_TEMP/venv/bin/activate"
-          python -m pytest -q --tb=short tests/test_muon_setup*.py tests/test_muon_floor.py tests/test_muon_link.py tests/test_muon_access*.py tests/test_muon_password_guest.py tests/test_muon_log_redaction.py tests/test_muon_gateway.py tests/test_zeroconf_muon.py
+          set -o pipefail
+          report() { awk 'BEGIN{printf "::error::"}{gsub(/%/,"%25");printf "%s%%0A",$0}END{print ""}'; }
+          trap 'code=$?; [ $code = 0 ] || { grep -E "^(FAILED|ERROR|E  )|passed|failed" out.txt | tail -n 45 | cut -c1-230 | report; tail -n 25 out.txt | cut -c1-230 | report; }' EXIT
+          python -m pytest -q --tb=short tests/test_muon_setup*.py tests/test_muon_floor.py tests/test_muon_link.py tests/test_muon_access*.py tests/test_muon_password_guest.py tests/test_muon_log_redaction.py tests/test_muon_gateway.py tests/test_zeroconf_muon.py tests/test_muon_contact_scope.py 2>&1 | tee out.txt
