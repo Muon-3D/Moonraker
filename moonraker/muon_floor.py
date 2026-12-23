@@ -628,6 +628,29 @@ def setup_complete() -> bool:
         return False
 
 
+_setup_incomplete_source: Optional[Callable[[], bool]] = None
+
+
+def set_setup_incomplete_source(source: Optional[Callable[[], bool]]) -> None:
+    """KAN-9320: where ``setup_known_incomplete`` asks. Only muon_setup calls
+    this."""
+    global _setup_incomplete_source
+    _setup_incomplete_source = source
+
+
+def setup_known_incomplete() -> bool:
+    """Has muon_setup POSITIVELY said first-run setup is not complete (the
+    printer has no owner yet)? Unlike ``setup_complete``, "not known" is False
+    here: this answers a question whose narrower side is "no". Fails closed."""
+    source = _setup_incomplete_source
+    if source is None:
+        return False
+    try:
+        return source() is True
+    except Exception:
+        return False
+
+
 def is_bluetooth_address(ip_addr: Optional[Any]) -> bool:
     if ip_addr is None:
         return False

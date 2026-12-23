@@ -10,7 +10,7 @@ import logging
 import ipaddress
 from ..common import BaseRemoteConnection, RequestType, TransportType
 from ..utils import get_unix_peer_credentials
-from .muon_panel_nav import NAVIGATE_METHOD
+from .muon_panel_nav import KEYBOARD_METHOD, NAVIGATE_METHOD
 
 # Annotation imports
 from typing import (
@@ -111,7 +111,7 @@ class ExtensionManager:
         # MUON, KAN-4812: registering a method also registers it with
         # Klippy, where a G-code macro could call it. The panel is sent its
         # navigations directly (muon_panel_nav), so nobody registers this.
-        if method_name == NAVIGATE_METHOD:
+        if method_name in (NAVIGATE_METHOD, KEYBOARD_METHOD):
             raise self.server.error(
                 f"The method '{method_name}' is reserved", 403
             )

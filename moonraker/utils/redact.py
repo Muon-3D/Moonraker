@@ -11,6 +11,8 @@
 #   * psk -- the Wi-Fi PSK that POST /server/muon/setup/network carries
 #     (07 S2), which the field list above does not cover.
 #   * reentry_token -- the token that lets a phone back into setup.
+#   * text -- what a phone types into the panel's keyboard, which may be a
+#     Wi-Fi password (KAN-9320, server.muon.panel.keyboard_text).
 #
 # Matched by field name, case-insensitively, at any depth.
 
@@ -21,7 +23,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 SENSITIVE_FIELDS = frozenset(
-    ("signer_name", "password", "key", "psk", "reentry_token"))
+    ("signer_name", "password", "key", "psk", "reentry_token", "text"))
 REDACTED = "<redacted>"
 
 

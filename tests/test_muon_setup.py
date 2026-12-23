@@ -298,6 +298,17 @@ class TestFreshStartAndMigration:
             assert h.stored() == stored
         run(go())
 
+    def test_incomplete_for_guard_is_true_only_for_a_known_unfinished_setup(self):
+        """KAN-9320: the Wi-Fi guard's `setup` role needs a positive answer."""
+        async def go(stored):
+            h = await Harness(stored=stored).start()
+            return h.setup.incomplete_for_guard()
+        assert run(go(state_with(language={"status": "done", "value": "en"})))
+        assert not run(go({"version": 2, "rev": 9, "state": "in_progress"}))
+        done = state_with(language={"status": "done", "value": "en"})
+        done["state"] = "complete"
+        assert not run(go(done))
+
     def test_an_operation_cut_short_by_a_power_loss_is_marked_interrupted(self):
         stored = state_with(language={"status": "done", "value": "en"})
         stored["op"] = {"kind": "join", "id": "op_3", "started": 1.0,
