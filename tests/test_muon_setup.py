@@ -424,14 +424,6 @@ class TestRevAndDriver:
             assert len(h.server.changes()) == announced
         run(go())
 
-    def test_a_claim_lapses_after_the_lease_but_the_panels_never_does(self):
-        doc = {"kind": "phone", "client_id": "x", "since": 100.0,
-               "renewed": 100.0}
-        assert model.driver_public(doc, 30., now=129.0)["lapsed"] is False
-        assert model.driver_public(doc, 30., now=131.0)["lapsed"] is True
-        panel = dict(doc, kind="panel")
-        assert model.driver_public(panel, 30., now=10_000.0)["lapsed"] is False
-
     def test_a_lapse_is_announced_once_without_changing_rev(self):
         """02 §6: renewals are silent, so the panel learns of a lapse only
         from this notification."""

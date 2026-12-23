@@ -273,11 +273,6 @@ class TestDriver:
             assert changes_since(h, mark) == []
         run(go())
 
-    def test_a_bluetooth_claim_lapses_like_a_phones(self):
-        doc = {"kind": "bluetooth", "client_id": "b1", "since": 100.0,
-               "renewed": 100.0}
-        assert model.driver_public(doc, 30., now=131.0)["lapsed"] is True
-
     def test_a_bluetooth_write_takes_the_driver_as_bluetooth(self):
         async def go():
             h = await Harness(stored=in_setup()).start()

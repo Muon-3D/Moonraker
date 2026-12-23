@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import copy
-import time
 from typing import Any, Dict, List, Optional
 
 SCHEMA_VERSION = 1
@@ -162,23 +161,6 @@ def reconcile_ready_items(
         return False
     ready["items"] = items
     return True
-
-
-def driver_public(
-    driver: Optional[Dict[str, Any]], lease: float, now: Optional[float] = None
-) -> Optional[Dict[str, Any]]:
-    """The driver claim with `lapsed` computed (02 §6).
-
-    Only a phone or web claim lapses. The panel does not renew -- it is
-    always there -- so its claim never goes stale.
-    """
-    if driver is None:
-        return None
-    now = time.time() if now is None else now
-    public = dict(driver)
-    renewed = driver.get("renewed") or driver.get("since") or 0.0
-    public["lapsed"] = driver.get("kind") != "panel" and now - renewed > lease
-    return public
 
 
 def error(code: str, message: str, **detail: Any) -> Dict[str, Any]:

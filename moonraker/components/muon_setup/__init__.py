@@ -1154,7 +1154,11 @@ class MuonSetup:
                 self.doc["state"] = "in_progress"
                 self.holder.turn_away()
                 await self._commit()
-            await self._stop_join()
+            try:
+                await self._stop_join()
+            except Exception:
+                # The device is out already; the steps still start again.
+                logging.exception("muon_setup: the join was not stopped")
             async with self._lock:
                 doc = self.doc
                 record = holder.access(doc)

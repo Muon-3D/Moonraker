@@ -781,9 +781,9 @@ def note_name(doc: Dict[str, Any], before: Optional[str], kind: str) -> None:
 
 def settle(doc: Dict[str, Any]) -> bool:
     """Somebody pressed at the printer, or a print started. True when that
-    changes anything."""
+    changes anything: it only counts after a device has set something up."""
     record = access(doc)
-    if record["settled"]:
+    if record["settled"] or record["last"] is None:
         return False
     record["settled"] = True
     return True
@@ -811,5 +811,5 @@ def restart_steps(doc: Dict[str, Any], ready_item_ids: List[str]) -> None:
     record = access(doc)
     record.update(wifi=[], joining=None)
     record.pop("name_was", None)
-    record["settled"] = steps["remote"]["status"] == model.DONE or bool(done)
+    record["settled"] = steps["remote"]["status"] == model.DONE
     model.advance(doc)
