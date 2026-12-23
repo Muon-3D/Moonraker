@@ -26,6 +26,7 @@ from moonraker.components.muon_gateway import GatewayUser
 from moonraker.components.muon_link import MuonLink
 from moonraker.components.muon_setup import holder as holder_mod
 from moonraker.components.muon_setup import lights
+from moonraker.components.muon_setup import remote as remote_mod
 from moonraker.utils import redact
 from moonraker.utils.exceptions import BodyError, ServerError
 
@@ -566,6 +567,51 @@ def test_not_me_after_setup_until_the_first_press_or_print():
         assert code(late) == "invalid_step"
         assert late["state"]["can_turn_away"] is False
         assert late["state"]["state"] == "complete"
+
+
+async def linked_by_a_press(monkeypatch) -> Any:
+    """The iPhone asked for the link, an account took it, and somebody
+    pressed at the printer."""
+    monkeypatch.setattr(remote_mod, "POLL_SECONDS", 0.01)
+    h, token, _ = await linking("lan")
+    link = h.server.components["muon_link"]
+    for phase in ("offer", "linked"):
+        link.last = {"phase": phase, "account": "jed@example.com"}
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            step = h.doc["steps"]["remote"]
+            if (step["link"] or {}).get("phase") == phase:
+                break
+        assert step["link"]["phase"] == phase
+    assert step["status"] == "done"
+    return h, token
+
+
+def test_not_me_stays_during_setup_after_the_press_for_the_account(monkeypatch):
+    """The press was for the account. The device can still be the wrong one,
+    so it can be turned away until setup is over; the account stays."""
+    async def go():
+        h, token = await linked_by_a_press(monkeypatch)
+        state = await h.get()
+        assert state["needs_press"] is False
+        assert state["can_turn_away"] is True
+        state = (await h.post("/driver/turn_away", {}))["state"]
+        assert state["driver"] is None
+        assert state["steps"]["remote"]["link"]["phase"] == "linked"
+        assert state["steps"]["network"]["status"] == "pending"
+    run(go())
+
+
+def test_not_me_ends_with_setup_after_the_press_for_the_account(monkeypatch):
+    async def go():
+        h, token = await linked_by_a_press(monkeypatch)
+        done = await h.post("/finish", {
+            "rev": h.doc["rev"], "driver_token": token}, kind="lan",
+            device="iphone-1")
+        await h.setup.drain()
+        assert done["state"]["can_turn_away"] is False
+        assert code(await h.post("/driver/turn_away", {})) == "invalid_step"
+    run(go())
 
 
 # --------------------------------------------------------------------------
