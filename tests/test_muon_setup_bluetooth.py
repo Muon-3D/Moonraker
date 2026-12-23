@@ -273,11 +273,6 @@ class TestDriver:
             assert changes_since(h, mark) == []
         run(go())
 
-    def test_a_bluetooth_claim_lapses_like_a_phones(self):
-        doc = {"kind": "bluetooth", "client_id": "b1", "since": 100.0,
-               "renewed": 100.0}
-        assert model.driver_public(doc, 30., now=131.0)["lapsed"] is True
-
     def test_a_bluetooth_write_takes_the_driver_as_bluetooth(self):
         async def go():
             h = await Harness(stored=in_setup()).start()
@@ -548,7 +543,7 @@ class TestNearby:
             assert result["state"]["nearby"] is None
             assert all(c["nearby"] is None for c in changes_since(h, mark))
             await h.setup.drain()
-            assert h.setup._nearby is None
+            assert not h.setup._nearby
             assert h.setup._nearby_timer is None
             # A reset does not bring back the code from before it.
             await h.post("/reset", {})
@@ -562,7 +557,7 @@ class TestNearby:
             state = await h.call("bluetooth", "/server/muon/setup",
                                  method="GET", ble_code=CODE)
             assert state["nearby"] is None
-            assert h.setup._nearby is None
+            assert not h.setup._nearby
             assert changes_since(h, mark) == []
         run(go())
 

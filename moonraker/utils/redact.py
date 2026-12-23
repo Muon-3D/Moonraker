@@ -11,6 +11,8 @@
 #   * psk -- the Wi-Fi PSK that POST /server/muon/setup/network carries
 #     (07 S2), which the field list above does not cover.
 #   * reentry_token -- the token that lets a phone back into setup.
+#   * driver_token -- says which device sets the printer up (KAN-13115).
+#   * live -- what somebody setting it up is typing (KAN-13115).
 #
 # Matched by field name, case-insensitively, at any depth.
 
@@ -22,7 +24,8 @@ from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 SENSITIVE_FIELDS = frozenset(
-    ("signer_name", "password", "key", "psk", "reentry_token"))
+    ("signer_name", "password", "key", "psk", "reentry_token", "driver_token",
+     "live"))
 REDACTED = "<redacted>"
 
 # Query-string parameters (HTTP access log, Aux API proxy URL, KAN-9410). A
@@ -53,7 +56,10 @@ def is_sensitive_query_name(name: Any) -> bool:
 def redact(value: Any) -> Any:
     """A copy with every sensitive field's value replaced, at any depth."""
     if isinstance(value, dict):
-        return {key: _redact_field(key, item) for key, item in value.items()}
+        # The account link's phase (muon_link, muon_setup).
+        secret = ("code", "url") if "phase" in value else ()
+        return {key: REDACTED if key in secret and item
+                else _redact_field(key, item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return type(value)(redact(item) for item in value)
     return value

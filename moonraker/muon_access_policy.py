@@ -1066,7 +1066,10 @@ def check_access(
         # KAN-436: the setup routes, by endpoint, and nothing else. Their
         # reads classify as "read", which the table could refuse under a
         # strict preset; muon_setup and muon_link decide their own callers.
-        if muon_floor.is_bluetooth_setup_endpoint(endpoint):
+        # The emergency stop is there for them too (KAN-13115).
+        if muon_floor.is_bluetooth_setup_endpoint(
+            endpoint
+        ) or muon_floor.is_bluetooth_stop(endpoint, request_type):
             return
         raise refusal(Decision(False, actions[0].name, BLUETOOTH_REASON))
     if principal is None and at_home_unadmitted(actions, ip_addr, current):
@@ -1165,11 +1168,12 @@ def filter_notification(name: str, data: Any, connection: Any) -> Any:
         if data is None:
             return None
     current = _state
-    if (
-        current is not None
-        and muon_floor.bluetooth_setup_caller(
+    if name not in BLUETOOTH_NOTIFICATIONS and (
+        # KAN-13115: nobody has pressed at the printer yet.
+        muon_floor.awaits_first_press(
+            connection, getattr(connection, "ip_addr", None))
+        or current is not None and muon_floor.bluetooth_setup_caller(
             connection, connection.ip_addr, connection.user_info)
-        and name not in BLUETOOTH_NOTIFICATIONS
     ):
         # KAN-436: muon_floor refuses a Bluetooth phone a websocket while
         # setup is open; were one ever open, it hears muon_setup and no more.

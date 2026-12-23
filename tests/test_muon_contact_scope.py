@@ -14,7 +14,9 @@ from moonraker.components.muon_link import MuonLink
 from moonraker.components.muon_setup import caller as setup_caller
 
 from muon_access_fakes import GatewayUser, HTTP, caller as access_caller
-from muon_setup_fakes import FakeMuonLink, Harness, request, run, state_with
+from muon_setup_fakes import (
+    FakeMuonLink, FakeServer, Harness, request, run, state_with
+)
 
 CASES = json.loads(
     (pathlib.Path(__file__).parent / "assets" / "muon_access_contract.json")
@@ -45,6 +47,9 @@ def stored(state: str = "in_progress") -> Dict[str, Any]:
 
 
 class _Link(MuonLink):
+    #: No muon_setup on it: nobody is setting this printer up.
+    server = FakeServer()
+
     def __init__(self, phase: Dict[str, Any]) -> None:
         self.phase = phase
 

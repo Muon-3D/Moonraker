@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from . import model
+from . import holder, model
 from ...utils.exceptions import ServerError
 
 if TYPE_CHECKING:
@@ -40,6 +40,19 @@ async def stored_name(setup: MuonSetup) -> Optional[str]:
     return name if isinstance(name, str) and name else None
 
 
+async def restore(setup: MuonSetup, before: Optional[str]) -> None:
+    """Back to the name from before setup (KAN-13115); None is the printer's
+    own."""
+    proxy = setup.server.lookup_component("aux_api_proxy", None)
+    if proxy is None:
+        return
+    try:
+        await proxy.store_friendly_name(before or "")
+        await setup._refresh_printer()
+    except Exception as exc:
+        logging.info("muon_setup: the earlier name is not back: %s", exc)
+
+
 async def handle_name(setup: MuonSetup, webreq: WebRequest) -> Dict[str, Any]:
     """POST /server/muon/setup/name {rev, name}. Empty or absent is "Keep"."""
     async def handler(ctx: WriteContext) -> Optional[Dict[str, Any]]:
@@ -58,7 +71,9 @@ async def handle_name(setup: MuonSetup, webreq: WebRequest) -> Dict[str, Any]:
                     "aux_unavailable", "aux_api_proxy is not loaded")
             # Raises 400 for a name over 32 characters; write() then drops
             # the change and the caller sees the refusal.
+            before = await stored_name(setup)
             value = await proxy.store_friendly_name(name)
+            holder.note_name(ctx.doc, before, ctx.kind)
         else:
             # Keep never clears an earlier rename (02 §5.7): the stored
             # name, else the identity's, else the derived one.

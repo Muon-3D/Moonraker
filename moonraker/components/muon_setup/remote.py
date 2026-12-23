@@ -35,7 +35,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from . import caller, model
+from . import caller, holder, model
 
 if TYPE_CHECKING:
     from . import MuonSetup, WriteContext
@@ -75,6 +75,9 @@ async def refresh(setup: MuonSetup) -> None:
         else:
             capable = (isinstance(status, dict)
                        and status.get("phase") != "unavailable")
+            if isinstance(status, dict) and status.get("phase") == "linked":
+                # Linking takes a press at the printer (LINK-3).
+                await setup.note_press()
     setup._live["capabilities"]["cloud_link"] = capable
     if _waiting(setup):
         _ensure_poller(setup)
@@ -118,6 +121,9 @@ async def handle_remote(
 ) -> Dict[str, Any]:
     async def handler(ctx: WriteContext) -> Optional[Dict[str, Any]]:
         doc = ctx.doc
+        refusal = setup.holder.refusal(ctx.device, link=True)
+        if refusal is not None:
+            return refusal
         if doc["state"] != "complete" and not model.reachable(doc, "remote"):
             return model.error("invalid_step", "the remote step is not open")
         step = doc["steps"]["remote"]
@@ -166,6 +172,7 @@ async def handle_remote(
         if isinstance(status, dict) and status.get("phase") == "linked":
             step.update(link=copy.deepcopy(status), status="done",
                         account=status.get("account"), error=None)
+            holder.settle(doc)
             if doc["state"] != "complete":
                 setup.advance()
             return None
@@ -197,6 +204,9 @@ async def handle_cancel(
         # The same Level 1 check network/cancel makes (02 §3): at Level 1 the
         # LAN may not decline a link the panel started.
         caller.refuse_if_protected(kind, setup.doc["state"])
+        refusal = setup.other_device_error(webreq, link=True)
+        if refusal is not None:
+            return setup.envelope(refusal)
         doc = setup.doc
         step = doc["steps"]["remote"]
         if step["status"] == "done":
@@ -221,6 +231,24 @@ async def handle_cancel(
                     mode=None, link=None, error=None)
                 await setup._commit()
         return setup.envelope()
+
+
+async def stop_pending(setup: MuonSetup) -> None:
+    """Drop a link nobody has confirmed (KAN-13115: the device that asked
+    for it was turned away). A finished link stays."""
+    doc = setup.doc
+    if doc is None or doc["steps"]["remote"]["status"] == "done":
+        return
+    _next_attempt(setup)
+    link = _link(setup)
+    if link is None:
+        return
+    try:
+        status = await link.status()
+        if status.get("phase") in ("connecting", "code", "offer"):
+            await link.cancel()
+    except Exception as exc:
+        logging.info("muon_setup: the pending link was not stopped: %s", exc)
 
 
 # --------------------------------------------------------------------------
@@ -328,6 +356,8 @@ async def _linked(setup: MuonSetup, status: Dict[str, Any], generation: int) -> 
         doc["steps"]["remote"].update(
             link=copy.deepcopy(status), status="done",
             account=status.get("account"), error=None)
+        holder.settle(doc)  # Somebody pressed at the printer (LINK-3).
+        holder.access(doc)["pressed"] = True
         if doc["state"] != "complete":
             setup.advance()
         await setup._commit()

@@ -103,7 +103,8 @@ OUTSIDE: List[Tuple[str, RequestType, Dict[str, Any]]] = [
     ("/printer/objects/query", RequestType.GET, {}),
     ("/server/info", RequestType.GET, {}),
     ("objects/query", RequestType.POST, {}),
-    ("emergency_stop", RequestType.POST, {}),
+    # The stop itself is a POST (KAN-13115, STOP below).
+    ("emergency_stop", RequestType.GET, {}),
     ("/printer/print/start", RequestType.POST, {"filename": "a.gcode"}),
     ("/server/files/copy", RequestType.POST,
      {"source": "gcodes/a.gcode", "dest": "gcodes/b.gcode"}),

@@ -27,13 +27,16 @@ SECRETS = {
     "key": "hotspot-key-123",
     "reentry_token": "tok-456",
     "psk": PSK,
+    "driver_token": "00112233445566778899aabbccddeeff",
+    "live": "Jack's wal",
 }
 
 
 class TestTheHelper:
     def test_the_fields(self):
         assert redact.SENSITIVE_FIELDS == {
-            "signer_name", "password", "key", "psk", "reentry_token"}
+            "signer_name", "password", "key", "psk", "reentry_token",
+            "driver_token", "live"}
 
     def test_every_field_at_any_depth_and_case(self):
         value = {

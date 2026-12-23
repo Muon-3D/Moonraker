@@ -149,7 +149,14 @@ class MuonLink:
     def _answer(
         self, web_request: WebRequest, phase: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """The phase answer for this caller."""
+        """The phase answer for this caller. The code is for the printer's
+        own screen and for the device that sets the printer up."""
+        setup = self.server.lookup_component("muon_setup", None)
+        kind = caller.caller_kind(web_request)
+        if kind not in caller.PANEL_ONLY and (
+            setup is None or not setup.sees_link_code(web_request)
+        ):
+            phase = caller.without_link_code(phase)
         if policy.caller_sees_owner_contact(
             web_request.get_subscribable(), web_request.get_ip_address(),
             web_request.get_current_user(),
@@ -161,6 +168,12 @@ class MuonLink:
         caller.check_hygiene(
             web_request, caller.printer_hosts(self.server), "muon_link",
             CONSOLE_ORIGINS)
+        # KAN-13115: while one device sets the printer up, the others wait.
+        setup = self.server.lookup_component("muon_setup", None)
+        if setup is not None:
+            error = setup.other_device_error(web_request, link=True)
+            if error is not None:
+                raise ServerError(f"muon_link: {error['message']}", 409)
 
     def _count_start(self, web_request: WebRequest) -> None:
         transport = web_request.get_subscribable()

@@ -31,11 +31,15 @@ class _Authorization:
 
 class _Server:
     error = RuntimeError
+    #: The muon_setup component, for the tests that have one.
+    setup: Any = None
 
     def __init__(self) -> None:
         self.authorization = _Authorization()
 
     def lookup_component(self, name: str, default: Any = None) -> Any:
+        if name == "muon_setup" and self.setup is not None:
+            return self.setup
         return self.authorization if name == "authorization" else default
 
 
@@ -246,6 +250,25 @@ class TokenHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ip, BLUETOOTH)
         self.assertEqual(user.source, "muon_gateway")
         self.assertEqual(user.username, "muon-link:ab12")
+
+    async def test_a_bluetooth_answer_says_who_sets_the_printer_up(self) -> None:
+        """KAN-13115: by the name the device's own key gives it. Only over
+        Bluetooth, where muon-link has places to give."""
+        class _Setup:
+            @staticmethod
+            def holds_setup(username: str) -> bool:
+                return username == "muon-link:ab12"
+        _Server.setup = _Setup()
+        try:
+            for client, holder in (("ab12", True), ("cd34", False)):
+                answer, _ = await self._ask(
+                    b'{"client":"%s","transport":"bluetooth"}\n'
+                    % client.encode())
+                self.assertIs(answer["setup_holder"], holder)
+            answer, _ = await self._ask(b'{"client":"ab12"}\n')
+            self.assertNotIn("setup_holder", answer)
+        finally:
+            _Server.setup = None
 
     async def test_a_plain_request_still_gets_the_sentinel(self) -> None:
         answer, server = await self._ask(b'{"client":"ab12"}\n')

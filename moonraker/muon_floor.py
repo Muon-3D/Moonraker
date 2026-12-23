@@ -66,7 +66,7 @@ from __future__ import annotations
 import ipaddress
 from typing import Any, Callable, Optional
 
-from .utils.exceptions import ServerError
+from .utils.exceptions import BodyError, ServerError
 
 # Endpoint prefixes denied to network callers.  Matched against the registered
 # endpoint, not against a URL, so the RPC method names derived from these
@@ -603,8 +603,12 @@ def check_protection(
 
 #: What a Bluetooth phone reaches while setup is not complete: the same two
 #: surfaces as muon-link's BLUETOOTH_SETUP_RULES, matched on a path-segment
-#: boundary like the other prefix lists here.
+#: boundary like the other prefix lists here. Besides them, the emergency
+#: stop and nothing else (is_bluetooth_stop).
 BLUETOOTH_SETUP_PREFIXES = ("/server/muon/setup", "/server/muon/link")
+#: Klipper registers the stop without a path; the HTTP path is its other name.
+EMERGENCY_STOP_ENDPOINTS = frozenset((
+    "emergency_stop", "/printer/emergency_stop"))
 
 _setup_complete_source: Optional[Callable[[], bool]] = None
 
@@ -641,6 +645,17 @@ def is_bluetooth_setup_endpoint(endpoint: str) -> bool:
     return _matches(endpoint, BLUETOOTH_SETUP_PREFIXES)
 
 
+def is_bluetooth_stop(endpoint: str, request_type: Optional[Any]) -> bool:
+    """KAN-13115: the emergency stop is there for everybody, on every way, all
+    the time, so also for a phone in Bluetooth setup -- the one that sets up,
+    a second one, and one that was turned away. A POST to exactly that
+    endpoint; its only effect is to make the machine safer."""
+    return (
+        endpoint in EMERGENCY_STOP_ENDPOINTS
+        and getattr(request_type, "name", None) == "POST"
+    )
+
+
 def bluetooth_setup_caller(
     transport: Optional[Any] = None, ip_addr: Optional[Any] = None,
     user: Optional[Any] = None,
@@ -670,11 +685,15 @@ def check_bluetooth(
     transport: Optional[Any] = None,
     ip_addr: Optional[Any] = None,
     user: Optional[Any] = None,
+    request_type: Optional[Any] = None,
 ) -> None:
-    """Hold an unenrolled Bluetooth caller to the setup routes."""
+    """Hold an unenrolled Bluetooth caller to the setup routes and the
+    emergency stop."""
     if not bluetooth_setup_caller(transport, ip_addr, user):
         return
     if is_bluetooth_setup_endpoint(endpoint):
+        return
+    if is_bluetooth_stop(endpoint, request_type):
         return
     raise ServerError(
         f"'{endpoint}' is not available over Bluetooth while this printer is "
@@ -682,3 +701,109 @@ def check_bluetooth(
         "routes only.",
         403,
     )
+
+
+# ---------------------------------------------------------------------------
+# KAN-13115: nobody has pressed at the printer yet.
+#
+# A new printer, or one that was reset, belongs to nobody and says so on its
+# screen. Until a person has pressed the knob once -- any press of setup counts
+# -- every way but the printer's own screen reaches the setup routes and the
+# emergency stop: nothing else that moves, heats or changes it. After that an
+# open printer is open to everybody again.
+#
+# ``muon_setup`` says whether there was a press (``set_first_press_source``).
+# Without that component this rule does nothing; while the component does not
+# know yet, there was none.
+# ---------------------------------------------------------------------------
+
+#: What besides setup and the stop stays open: finding the printer, knowing
+#: what it is, and opening the connection setup is followed on. (endpoint,
+#: verb).
+FIRST_PRESS_OPEN = frozenset((
+    ("/server/muon/identity", "GET"),
+    ("/server/info", "GET"),
+    ("/access/info", "GET"),
+    ("/access/oneshot_token", "GET"),
+    ("/server/connection/identify", "POST"),
+))
+#: What clients know the refusal by: `reason` beside the `error` of an HTTP
+#: answer, `error.data.reason` in JSON-RPC.
+NOBODY_PRESSED_YET = "nobody_pressed_yet"
+#: muon-link's own reads (its alerts, the entry), which are no device's.
+MUON_LINK_ITSELF = "muon-link:0"
+#: A print is started, or its start is answered.
+PRINT_START_ENDPOINTS = frozenset((
+    "/printer/print/start", "/printer/print/confirm"))
+
+_first_press_source: Optional[Callable[[], bool]] = None
+_print_start_sink: Optional[Callable[[bool], None]] = None
+
+
+def set_first_press_source(source: Optional[Callable[[], bool]]) -> None:
+    """Where ``awaits_first_press`` asks. Only muon_setup calls this."""
+    global _first_press_source
+    _first_press_source = source
+
+
+def set_print_start_sink(sink: Optional[Callable[[bool], None]]) -> None:
+    """Who is told that a print start was asked for: True at the printer's
+    own screen, False from anywhere else."""
+    global _print_start_sink
+    _print_start_sink = sink
+
+
+def _at_the_printer(transport: Optional[Any], ip_addr: Optional[Any]) -> bool:
+    return _is_internal(transport) or local_address(ip_addr)
+
+
+def awaits_first_press(
+    transport: Optional[Any] = None, ip_addr: Optional[Any] = None
+) -> bool:
+    """Is this caller held to setup because nobody has pressed yet?"""
+    source = _first_press_source
+    if source is None or _at_the_printer(transport, ip_addr):
+        return False
+    try:
+        return source() is not True
+    except Exception:
+        return True
+
+
+def check_first_press(
+    endpoint: str,
+    transport: Optional[Any] = None,
+    ip_addr: Optional[Any] = None,
+    user: Optional[Any] = None,
+    request_type: Optional[Any] = None,
+) -> None:
+    if not awaits_first_press(transport, ip_addr):
+        return
+    if is_bluetooth_setup_endpoint(endpoint):
+        return
+    if is_bluetooth_stop(endpoint, request_type):
+        return
+    verb = getattr(request_type, "name", None)
+    if (endpoint, verb) in FIRST_PRESS_OPEN:
+        return
+    if (
+        verb == "GET"
+        and getattr(user, "source", None) == GATEWAY_USER_SOURCE
+        and getattr(user, "username", None) == MUON_LINK_ITSELF
+    ):
+        return
+    raise BodyError(
+        f"'{endpoint}' is not available yet: this printer is new, and nobody "
+        "has pressed its knob. Press it once at the printer.",
+        403, {"reason": NOBODY_PRESSED_YET},
+    )
+
+
+def note_print_start(
+    endpoint: str, transport: Optional[Any] = None,
+    ip_addr: Optional[Any] = None,
+) -> None:
+    """Every request passes here; only a print start is passed on."""
+    if endpoint in PRINT_START_ENDPOINTS and _print_start_sink is not None:
+        _print_start_sink(
+            local_address(ip_addr) and not _is_internal(transport))

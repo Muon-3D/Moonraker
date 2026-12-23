@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import logging
 import os
 import re
@@ -37,8 +38,8 @@ from typing import (
 from urllib.parse import urlencode
 
 from . import (
-    caller, clock, language, manifest, model, name, network, ready, region,
-    remote, update)
+    caller, clock, holder, language, lights, manifest, model, name, network,
+    ready, region, remote, update)
 from .model import DONE, FINISH, HIDDEN, PENDING, SKIPPED
 from ... import muon_access_policy, muon_floor
 from ...utils.exceptions import ServerError
@@ -102,6 +103,10 @@ NEARBY_TTL = 20.0
 #: A migration signal that cannot say yet (01 §7), as distinct from "no".
 UNSURE = "unsure"
 
+def origin_digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
 Handler = Callable[["WriteContext"], Awaitable[Optional[Dict[str, Any]]]]
 OpRunner = Callable[["OpHandle"], Awaitable[None]]
 
@@ -137,11 +142,13 @@ class WriteContext:
     """What a step handler gets: who called, with what, and when."""
 
     def __init__(
-        self, setup: MuonSetup, kind: str, args: Dict[str, Any], now: float
+        self, setup: MuonSetup, kind: str, args: Dict[str, Any], now: float,
+        device: holder.Device,
     ) -> None:
         self.setup = setup
         self.kind = kind
         self.args = args
+        self.device = device
         self.now = now
         #: Set by a handler whose change lives outside the document (the
         #: time zone's `tz_source`), so it is still committed and announced.
@@ -216,10 +223,10 @@ class MuonSetup:
         self.database = self.server.lookup_component("database")
         self.database.register_local_namespace(NAMESPACE, forbidden=True)
         self.server.register_notification("muon_setup:muon_setup_changed")
-        # KAN-429: a remote connection is sent the state without the link
-        # code and url, as _handle_get answers a remote read.
+        # KAN-429, KAN-13115: each connection is sent the state as it may see
+        # it, as answers to requests are.
         muon_access_policy.register_notification_filter(
-            caller.CHANGED_NOTIFICATION, caller.filter_changed_notification)
+            caller.CHANGED_NOTIFICATION, self._filter_changed)
 
         #: The stored document. None until the migration check has decided
         #: what this printer is (see _startup).
@@ -231,6 +238,7 @@ class MuonSetup:
         self._lock = asyncio.Lock()
         self._reset_lock = asyncio.Lock()
         self._internal_lock = asyncio.Lock()
+        self._forget_lock = asyncio.Lock()
         self._region_missing = False
         self._region_state_missing = False
         self._region_options_missing = False
@@ -255,12 +263,15 @@ class MuonSetup:
             "capabilities": {
                 "ethernet": False, "enterprise": False, "cloud_link": False,
                 "self_hosted": False, "bluetooth": False,
+                # KAN-13115: this build knows driver_token, turn_away, show.
+                "app_setup": 1,
             },
         }
         self._op_task: Optional[asyncio.Task] = None
         self._pending_op: Optional[Tuple[str, OpRunner]] = None
         self._tasks: Set[asyncio.Task] = set()
-        self._lapse_timer: Optional[asyncio.TimerHandle] = None
+        #: KAN-13115: which device sets the printer up.
+        self.holder = holder.Holder(self)
         self._poll_task: Optional[asyncio.Task] = None
         #: remote.py's link-phase poller (MR-5), while the remote step
         #: waits on muon-link.
@@ -274,14 +285,23 @@ class MuonSetup:
         self._stations_route = True
         self._clock_from_phone = False
         self._closed = False
-        #: KAN-436: the code from the latest Bluetooth request that carried
-        #: one, and when it came (`nearby_clock`, injectable for tests).
-        self._nearby: Optional[Dict[str, Any]] = None
+        #: KAN-436: the codes of the Bluetooth connections heard lately, by
+        #: connection: {code, seen} (`nearby_clock`, injectable for tests).
+        #: The first one is shown while nobody sets the printer up.
+        self._nearby: Dict[str, Dict[str, Any]] = {}
+        self._first_nearby: Optional[str] = None
         self._nearby_timer: Optional[asyncio.TimerHandle] = None
         self.nearby_clock: Callable[[], float] = time.monotonic
         # KAN-436: muon_floor holds a phone on Bluetooth to the setup routes
         # until setup is complete, and asks this component when it is.
         muon_floor.set_setup_complete_source(self.complete_for_floor)
+        # KAN-13115: and whether somebody has pressed at the printer yet.
+        muon_floor.set_first_press_source(self.pressed_for_floor)
+        # The next print was asked for at the printer (can_turn_away).
+        self._start_asked_here = False
+        muon_floor.set_print_start_sink(self._note_print_start)
+        self.server.register_event_handler(
+            "job_state:started", self._on_print_started)
 
         #: Hooks for the step packages. `hide_when_current[step](doc)` decides
         #: whether a step is hidden at the moment it becomes current (01 §2);
@@ -298,6 +318,13 @@ class MuonSetup:
         reg("/server/muon/setup", ["GET"], self._handle_get)
         reg("/server/muon/setup/options", ["GET"], self._handle_options)
         reg("/server/muon/setup/driver", ["POST"], self._handle_driver)
+        reg("/server/muon/setup/driver/release", ["POST"], self._handle_release)
+        reg("/server/muon/setup/driver/turn_away", ["POST"],
+            self._handle_turn_away)
+        reg("/server/muon/setup/driver/answer", ["POST"], self._handle_answer)
+        reg("/server/muon/setup/driver/live", ["POST"], self._handle_live)
+        reg("/server/muon/setup/show", ["POST"], self._handle_show)
+        reg("/server/muon/setup/press", ["POST"], self._handle_press)
         reg("/server/muon/setup/goto", ["POST"], self._handle_goto)
         reg("/server/muon/setup/skip", ["POST"], self._handle_skip)
         reg("/server/muon/setup/finish", ["POST"], self._handle_finish)
@@ -323,7 +350,10 @@ class MuonSetup:
         """Every muon_setup route answers through here, so that the state is
         shaped for the caller."""
         async def answer(webreq: WebRequest) -> Any:
-            return caller.answer_for(await handler(webreq), webreq)
+            result = await handler(webreq)
+            device = self.device(webreq, caller.caller_kind(webreq))
+            return caller.answer_for(
+                result, webreq, lambda state: self.holder.view(state, device))
 
         self.server.register_endpoint(path, verbs, answer)
 
@@ -370,11 +400,15 @@ class MuonSetup:
             self.read_only_version = stored.get("version")
             doc = model.migrated_document(manifest.item_ids(self.manifest))
             doc["steps"]["language"]["source"] = None
+            holder.note_stored(doc)
             self.doc = doc
             self._resolved.set()
             return
         doc = copy.deepcopy(stored)
         changed = model.reconcile_ready_items(doc, manifest.item_ids(self.manifest))
+        # Not a change to save by itself: it comes out the same at every start
+        # until the next change saves it.
+        holder.note_stored(doc)
         op = doc.get("op")
         if op is not None:
             handler = self.boot_op_handlers.get(op.get("kind"))
@@ -386,6 +420,8 @@ class MuonSetup:
             changed = True
         self.doc = doc
         self._resolved.set()
+        if doc.get("driver") is not None:
+            self.holder.loaded()
         if changed:
             self._spawn(self._persist_quietly())
 
@@ -430,6 +466,7 @@ class MuonSetup:
                     doc = model.migrated_document(ids)
                 else:
                     doc = model.new_document(ids)
+                holder.note_stored(doc)
                 self.doc = doc
                 await self._persist()
                 self._resolved.set()
@@ -543,8 +580,11 @@ class MuonSetup:
         self._closed = True
         if muon_floor._setup_complete_source == self.complete_for_floor:
             muon_floor.set_setup_complete_source(None)
-        if self._lapse_timer is not None:
-            self._lapse_timer.cancel()
+        if muon_floor._first_press_source == self.pressed_for_floor:
+            muon_floor.set_first_press_source(None)
+        if muon_floor._print_start_sink == self._note_print_start:
+            muon_floor.set_print_start_sink(None)
+        self.holder.close()
         if self._nearby_timer is not None:
             self._nearby_timer.cancel()
         tasks = list(self._tasks)
@@ -632,7 +672,8 @@ class MuonSetup:
             doc["state"] = "complete"
             doc["cursor"] = FINISH
         public = copy.deepcopy(doc)
-        public["driver"] = model.driver_public(doc.get("driver"), self.driver_lease)
+        public["driver"] = self.holder.driver_public(doc)
+        public.update(self.holder.public(doc))
         public["nearby"] = (
             None if public["state"] == "complete" else self._nearby_public())
         live = self._live
@@ -658,13 +699,20 @@ class MuonSetup:
         public["region"] = copy.deepcopy(live["region"])
         public["capabilities"] = dict(live["capabilities"])
         # Key order as in 02 §6, for anyone reading a dump.
-        order = ("version", "rev", "state", "cursor", "driver", "nearby", "op",
+        order = ("version", "rev", "state", "cursor", "driver", "nearby",
+                 "ask_first", "ask", "turned_away", "show", "can_turn_away",
+                 "needs_press", "live", "op",
                  "printer", "hotspot", "clock", "region", "capabilities",
                  "card_dismissed", "steps")
         return {k: public[k] for k in order if k in public}
 
     def _notify(self) -> None:
         self.server.send_event("muon_setup:muon_setup_changed", self.public_state())
+
+    def notify_live(self) -> None:
+        """Only `live` changed: for the printer's own screen."""
+        self.server.send_event(
+            "muon_setup:muon_setup_changed", caller.LiveState(self.public_state()))
 
     async def _persist(self) -> None:
         assert self.doc is not None
@@ -722,16 +770,19 @@ class MuonSetup:
         a Bluetooth phone held to the setup routes."""
         return self.doc is not None and self.doc["state"] == "complete"
 
+    def pressed_for_floor(self) -> bool:
+        """For muon_floor.check_first_press: whether somebody has pressed at
+        the printer since it was new. Not known yet is not pressed."""
+        return self.doc is not None and holder.pressed(self.doc)
+
     def classify(self, webreq: WebRequest) -> str:
-        """The caller's kind (02 §3). A `bluetooth` caller's code also
-        refreshes `nearby` here, so every muon_setup request counts: the
-        state read, the options, the driver claim and every write, over
-        HTTP or the websocket."""
+        """The caller's kind (02 §3). A `bluetooth` caller's code is also
+        noted here, so every muon_setup request counts: the state read, the
+        options, the driver claim and every write, over HTTP or the
+        websocket."""
         kind = caller.caller_kind(webreq)
         if kind == caller.BLUETOOTH:
-            code = caller.ble_code(webreq)
-            if code is not None:
-                self._note_nearby(code)
+            self._note_nearby(self.device(webreq, kind))
         return kind
 
     def authorise(self, webreq: WebRequest, allowed: FrozenSet[str]) -> str:
@@ -782,14 +833,16 @@ class MuonSetup:
 
         The order of refusals: who you are (403), what you sent (415/403/400),
         then the domain -- read-only, not yet resolved, protected (403, SEC-8
-        Level 1 once setup is complete), complete, `busy`, `stale_rev` -- and
-        only then the step's own handler. A handler returns None for success
-        or a model.error() dict; on an error, any change it made is thrown
-        away. `protection_exempt` is for the one write here that Level 1
-        leaves open, dismissing the card.
+        Level 1 once setup is complete), complete, another device's setup
+        (`held`, see holder.py), `busy`, `stale_rev` -- and only then the
+        step's own handler. A handler returns None for success or a
+        model.error() dict; on an error, any change it made is thrown away.
+        `protection_exempt` is for the one write here that Level 1 leaves
+        open, dismissing the card.
         """
         kind = self.begin(webreq, allowed)
         args = webreq.get_args()
+        device = self.device(webreq, kind)
         rev = self.parse_rev(args) if needs_rev else None
         if self.read_only_version is not None:
             raise ServerError(
@@ -809,6 +862,9 @@ class MuonSetup:
             if doc["state"] == "complete" and not after_complete:
                 return self.envelope(model.error(
                     "invalid_step", "setup is complete"))
+            refusal = self.holder.refusal(device)
+            if refusal is not None:
+                return self.envelope(refusal)
             if doc["op"] is not None and not busy_exempt:
                 return self.envelope(model.error(
                     "busy", f"{doc['op']['kind']} is running",
@@ -818,7 +874,7 @@ class MuonSetup:
                     "stale_rev", f"rev {rev} is stale; current is {doc['rev']}",
                     current_rev=doc["rev"]))
             before = copy.deepcopy(doc)
-            ctx = WriteContext(self, kind, args, time.time())
+            ctx = WriteContext(self, kind, args, time.time(), device)
             self._pending_op = None
             try:
                 err = await handler(ctx)
@@ -831,7 +887,9 @@ class MuonSetup:
                 self._pending_op = None
                 return self.envelope(err)
             if self.doc != before or ctx.changed:
-                self._take_driver(ctx)
+                self.holder.took(device, ctx.now)
+                if kind == caller.PANEL:
+                    holder.access(self.doc)["pressed"] = True
                 if self.doc["state"] == "new":
                     self.doc["state"] = "in_progress"
                 try:
@@ -845,26 +903,61 @@ class MuonSetup:
             self._op_task = asyncio.ensure_future(self._run_op(*started_op))
         return self.envelope()
 
-    def _take_driver(self, ctx: WriteContext) -> None:
-        """01 §3: a write from a surface that is not the driver makes it the
-        driver. Part of the same change, so it rides the same `rev`."""
-        surface = caller.SURFACE_FOR_KIND.get(ctx.kind)
-        if surface is None:
-            return
-        doc = ctx.doc
-        driver = doc.get("driver")
-        client_id = ctx.args.get("client_id")
+    def device(self, webreq: WebRequest, kind: str) -> holder.Device:
+        """The device behind a request, for holder.py."""
+        args = webreq.get_args()
+        client_id = args.get("client_id")
         if not (isinstance(client_id, str) and _CLIENT_ID_RE.match(client_id)):
             client_id = None
-        if driver is not None and driver.get("kind") == surface:
-            driver["renewed"] = ctx.now
-            if client_id is not None:
-                driver["client_id"] = client_id
-            return
-        doc["driver"] = {
-            "kind": surface, "client_id": client_id,
-            "since": ctx.now, "renewed": ctx.now,
-        }
+        code = caller.ble_code(webreq) if kind == caller.BLUETOOTH else None
+        origin, proven = self.origin_of(
+            kind, webreq.get_ip_address(), webreq.get_current_user())
+        return holder.Device(kind, args, client_id, origin, proven, code)
+
+    @staticmethod
+    def origin_of(kind: str, ip: Any, user: Any) -> Tuple[Optional[str], bool]:
+        """The connection a request came on, as a digest, and whether it is
+        proven to be one device: muon-link names each one by its own key. On
+        a network it is the address."""
+        name = str(getattr(user, "username", "") or "")
+        if kind in (caller.BLUETOOTH, caller.REMOTE):
+            if not name.startswith(caller.GATEWAY_USER_PREFIX):
+                return None, False
+            return origin_digest(name), True
+        if kind in caller.PANEL_ONLY:
+            return origin_digest("printer"), True
+        return (None if ip is None else origin_digest(str(ip))), False
+
+    def _filter_changed(self, data: Any, connection: Any) -> Any:
+        kind = caller.connection_kind(connection)
+        origin, proven = self.origin_of(
+            kind, getattr(connection, "ip_addr", None),
+            getattr(connection, "user_info", None))
+        device = holder.Device(kind, {}, None, origin, proven)
+        return caller.filter_changed_notification(
+            data, connection, lambda state: self.holder.view(state, device))
+
+    def holds_setup(self, username: str) -> bool:
+        """For muon_gateway: whether the device muon-link names like this is
+        the one that sets the printer up."""
+        return self.holder.is_setup_holder(origin_digest(username))
+
+    def other_device_error(
+        self, webreq: WebRequest, link: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """Why this caller may not change setup because of another device, or
+        None. For the writes that do not go through write()."""
+        if self.doc is None or self.read_only_version is not None:
+            return None
+        kind = caller.caller_kind(webreq)
+        return self.holder.refusal(self.device(webreq, kind), link)
+
+    def sees_link_code(self, webreq: WebRequest) -> bool:
+        """For muon_link: the printer's own screen, and requests that carry
+        the holder's token."""
+        kind = caller.caller_kind(webreq)
+        return kind in caller.PANEL_ONLY or self.holder.holds_token(
+            self.device(webreq, kind))
 
     def advance(self) -> None:
         """Move the cursor on, hiding steps that are not wanted when they come
@@ -966,13 +1059,9 @@ class MuonSetup:
     # ------------------------------------------------------------------
 
     async def _handle_get(self, webreq: WebRequest) -> Dict[str, Any]:
-        kind = self.authorise(webreq, caller.READ_STATE)
+        self.authorise(webreq, caller.READ_STATE)
         await self.wait_resolved(STARTUP_WAIT)
-        state = self.public_state()
-        if caller.withholds_link_secrets(kind, self.is_complete()):
-            # KAN-429: a remote read gets remote.link without code and url.
-            state = caller.without_link_secrets(state)
-        return state
+        return self.public_state()
 
     async def _handle_options(self, webreq: WebRequest) -> Dict[str, Any]:
         self.authorise(webreq, caller.READ)
@@ -1030,45 +1119,215 @@ class MuonSetup:
                 "aux_unavailable", "setup state is not ready yet"))
         async with self._lock:
             caller.require(kind, caller.WRITE, self.is_complete())
-            doc = self.doc
-            now = time.time()
-            driver = doc.get("driver")
-            if (
-                driver is not None and driver.get("kind") == surface
-                and driver.get("client_id") == client_id
-            ):
-                was_lapsed = model.driver_public(driver, self.driver_lease, now)
-                driver["renewed"] = now
-                if was_lapsed and was_lapsed["lapsed"]:
-                    self._notify()
-            else:
-                doc["driver"] = {
-                    "kind": surface, "client_id": client_id,
-                    "since": now, "renewed": now,
-                }
+            result = self.holder.claim(
+                self.device(webreq, kind), surface, time.time())
+            if kind == caller.PANEL and not holder.pressed(self.doc):
+                holder.access(self.doc)["pressed"] = True
+                result = result._replace(changed=True)
+            if result.changed:
                 await self._persist()
                 self._notify()
-            self._arm_lapse_timer()
+        if result.started:
+            self._spawn(lights.pulse(self, self.holder.show_seconds))
+        answer = self.envelope(result.error)
+        if result.token is not None:
+            answer["driver_token"] = result.token
+        return answer
+
+    async def _setup_write(
+        self, webreq: WebRequest, allowed: FrozenSet[str],
+        change: Callable[[], Optional[Dict[str, Any]]],
+    ) -> Dict[str, Any]:
+        """A change to who sets up. No `rev`, and not refused while an
+        operation runs, like the claim itself."""
+        kind = self.begin(webreq, allowed)
+        if self.read_only_version is not None or not await self.wait_resolved(
+            STARTUP_WAIT
+        ) or self.doc is None:
+            return self.envelope(model.error(
+                "aux_unavailable", "setup state is not ready yet"))
+        async with self._lock:
+            caller.require(kind, allowed, self.is_complete())
+            before = copy.deepcopy(self.doc)
+            if self.doc["state"] == "complete":
+                return self.envelope(model.error(
+                    "invalid_step", "setup is complete"))
+            error = change()
+            if error is None:
+                if self.doc != before:
+                    await self._persist()
+                self._notify()
+        return self.envelope(error)
+
+    async def _handle_release(self, webreq: WebRequest) -> Dict[str, Any]:
+        """The holder lets go. The steps stay as they are."""
+        device = self.device(webreq, caller.caller_kind(webreq))
+        return await self._setup_write(
+            webreq, caller.WRITE, lambda: self.holder.release(device))
+
+    async def _handle_answer(self, webreq: WebRequest) -> Dict[str, Any]:
+        """The person at the printer answers `ask`, or lets a turned-away
+        device in after all."""
+        args = webreq.get_args()
+        allow = args.get("allow")
+
+        def change() -> Optional[Dict[str, Any]]:
+            if not isinstance(allow, bool):
+                raise ServerError("muon_setup: 'allow' must be true or false", 400)
+            return self.holder.answer(args.get("id"), allow, time.time())
+        return await self._setup_write(webreq, caller.PANEL_ONLY, change)
+
+    async def _handle_live(self, webreq: WebRequest) -> Dict[str, Any]:
+        """What the holder's page shows right now, for the printer's screen.
+        Comes several times a second, so it waits for nothing, changes no
+        `rev`, saves nothing, and answers without the state."""
+        kind = self.begin(webreq)
+        value = holder.clean_live(webreq.get_args().get("live"))
+        if self.doc is None or self.read_only_version is not None:
+            return self.envelope(model.error(
+                "aux_unavailable", "setup state is not ready yet"))
+        if self.doc["state"] == "complete":
+            return self.envelope(model.error(
+                "invalid_step", "setup is complete"))
+        error = self.holder.show_live(self.device(webreq, kind), value)
+        if error is not None:
+            return self.envelope(error)
+        return {"ok": True, "error": None}
+
+    async def _handle_show(self, webreq: WebRequest) -> Dict[str, Any]:
+        """Show me which one: the lights, and the name on the screen."""
+        answer = await self._setup_write(
+            webreq, caller.WRITE, self.holder.show)
+        if answer["ok"]:
+            self._spawn(lights.pulse(self, self.holder.show_seconds))
+        return answer
+
+    async def _handle_turn_away(self, webreq: WebRequest) -> Dict[str, Any]:
+        """The person at the printer says "not me": the device that set the
+        printer up is out at once, what it added is taken back, and setup
+        starts again after the language. A running update or check goes on."""
+        self.begin(webreq, caller.PANEL_ONLY)
+        if self.read_only_version is not None or not await self.wait_resolved(
+            STARTUP_WAIT
+        ) or self.doc is None:
+            return self.envelope(model.error(
+                "aux_unavailable", "setup state is not ready yet"))
+        async with self._reset_lock:
+            async with self._lock:
+                if not self.holder.can_turn_away(self.doc):
+                    return self.envelope(model.error(
+                        "invalid_step", "nobody to turn away"))
+                was_complete = self.doc["state"] == "complete"
+                self.doc["state"] = "in_progress"
+                self.holder.turn_away()
+                await self._commit()
+            try:
+                await self._stop_join()
+            except Exception:
+                # The device is out already; the steps still start again.
+                logging.exception("muon_setup: the join was not stopped")
+            async with self._lock:
+                doc = self.doc
+                record = holder.access(doc)
+                network.forget_later(self, record["wifi"])
+                rename = "name_was" in record
+                name_was = record.get("name_was")
+                holder.restart_steps(doc, manifest.item_ids(self.manifest))
+                ready.settle(self, doc)
+                self.advance()
+                if was_complete:
+                    self._internal["marker_written"] = False
+                    self._internal["marker_clear_pending"] = True
+                await self._persist_internal()
+                if rename:
+                    await name.restore(self, name_was)
+                await self._commit()
+            self._spawn(network.forget_added(self))
+            self._spawn(remote.stop_pending(self))
+        if was_complete and await self._marker_once() == "retry":
+            self._start_marker_sync()
+        logging.info("muon_setup: the last device was turned away")
         return self.envelope()
+
+    async def _stop_join(self) -> None:
+        """Stop a running region change or join; a profile that the join
+        added goes too (02 §5.6a)."""
+        ssid, forget = network.cancel_cleanup_info(self)
+        if ssid is not None and forget and network.cleanup_possible(self, ssid):
+            await network.remember_cleanup(self, ssid)
+        await self.cancel_op(("region_apply", "join"))
+        await network.cancel_cleanup(self, ssid, forget)
+
+    async def _handle_press(self, webreq: WebRequest) -> Dict[str, Any]:
+        """Somebody pressed the knob, for a screen that waits for just that
+        (`needs_press`)."""
+        self.begin(webreq, caller.PANEL_ONLY)
+        if not await self.wait_resolved(STARTUP_WAIT) or self.doc is None:
+            return self.envelope(model.error(
+                "aux_unavailable", "setup state is not ready yet"))
+        await self.note_press()
+        return self.envelope()
+
+    def _note_print_start(self, here: bool) -> None:
+        self._start_asked_here = here
+
+    async def _on_print_started(self, *args: Any) -> None:
+        """A print that somebody at the printer started: what was set up is in
+        use now, so the last device stays (can_turn_away)."""
+        here, self._start_asked_here = self._start_asked_here, False
+        if here:
+            await self.note_press(settle=True)
+
+    async def note_press(self, settle: bool = False) -> None:
+        async with self._lock:
+            if self.doc is None or self.read_only_version is not None:
+                return
+            changed = settle and holder.settle(self.doc)
+            if not holder.pressed(self.doc):
+                holder.access(self.doc)["pressed"] = changed = True
+            if changed:
+                await self._persist()
+                self._notify()
 
     # ------------------------------------------------------------------
     # `nearby`: a phone connecting over Bluetooth (ADR 0032 D7 "State")
     # ------------------------------------------------------------------
 
-    def _nearby_public(self) -> Optional[Dict[str, Any]]:
-        record = self._nearby
-        if record is None or self.nearby_clock() - record["seen"] >= NEARBY_TTL:
+    def _nearby_shown(self) -> Optional[Dict[str, Any]]:
+        """The code to show: the device's that is asked about, else the
+        holder's. While neither is there, the first one that was heard, for
+        as long as it is heard: never whoever spoke last."""
+        if self.doc is None:
             return None
-        return {"code": record["code"]}
+        decided, origin = self.holder.shown_origin(self.doc)
+        if not decided:
+            origin = self._first_nearby
+        record = self._nearby.get(origin) if origin is not None else None
+        if record is None or self._nearby_age(record) >= NEARBY_TTL:
+            return None
+        return record
 
-    def _note_nearby(self, code: str) -> None:
-        """A `bluetooth` request carried `code`. Announce it if `nearby`
-        changes; a repeat of the same code only moves the 20 s on, and is
-        not announced (like a driver renewal)."""
-        if self.is_complete():
+    def _nearby_age(self, record: Dict[str, Any]) -> float:
+        return self.nearby_clock() - record["seen"]
+
+    def _nearby_public(self) -> Optional[Dict[str, Any]]:
+        record = self._nearby_shown()
+        return None if record is None else {"code": record["code"]}
+
+    def _note_nearby(self, device: holder.Device) -> None:
+        """A `bluetooth` request came with its connection's code. Announce it
+        if `nearby` changes; a repeat of the same code only moves the 20 s
+        on, and is not announced (like a driver renewal)."""
+        if self.is_complete() or device.code is None or device.origin is None:
             return
         before = self._nearby_public()
-        self._nearby = {"code": code, "seen": self.nearby_clock()}
+        self._nearby = {
+            origin: record for origin, record in self._nearby.items()
+            if self._nearby_age(record) < NEARBY_TTL}
+        if self._first_nearby not in self._nearby:
+            self._first_nearby = device.origin
+        self._nearby[device.origin] = {
+            "code": device.code, "seen": self.nearby_clock()}
         self._arm_nearby_timer(NEARBY_TTL)
         if self._nearby_public() != before:
             self._notify()
@@ -1080,42 +1339,28 @@ class MuonSetup:
         self._nearby_timer = loop.call_later(delay, self._on_nearby_timer)
 
     def _on_nearby_timer(self) -> None:
-        """Clear `nearby` once NEARBY_TTL has passed since the last code, and
-        announce it: nothing else would tell the panel the phone has gone."""
+        """Forget the codes not heard for NEARBY_TTL, and say so: nothing else
+        would tell the panel that a phone has gone."""
         self._nearby_timer = None
-        record = self._nearby
-        if record is None or self._closed:
+        if not self._nearby or self._closed:
             return
-        remaining = record["seen"] + NEARBY_TTL - self.nearby_clock()
-        if remaining > 0:
-            self._arm_nearby_timer(remaining)
-            return
-        self._nearby = None
-        if not self.is_complete():
+        ages = {origin: self._nearby_age(record)
+                for origin, record in self._nearby.items()}
+        gone = [origin for origin, age in ages.items() if age >= NEARBY_TTL]
+        for origin in gone:
+            del self._nearby[origin]
+        if self._nearby:
+            self._arm_nearby_timer(NEARBY_TTL - max(
+                age for age in ages.values() if age < NEARBY_TTL))
+        if gone and not self.is_complete():
             self._notify()
 
     def _clear_nearby(self) -> None:
-        self._nearby = None
+        self._nearby = {}
+        self._first_nearby = None
         if self._nearby_timer is not None:
             self._nearby_timer.cancel()
             self._nearby_timer = None
-
-    def _arm_lapse_timer(self) -> None:
-        # Tell the panel when a phone's claim lapses, since renewals are not
-        # announced. One timer, re-armed on every renewal.
-        if self._lapse_timer is not None:
-            self._lapse_timer.cancel()
-        loop = asyncio.get_event_loop()
-        self._lapse_timer = loop.call_later(
-            self.driver_lease + 0.5, self._on_lapse)
-
-    def _on_lapse(self) -> None:
-        self._lapse_timer = None
-        if self.doc is None or self.doc.get("driver") is None:
-            return
-        public = model.driver_public(self.doc["driver"], self.driver_lease)
-        if public and public["lapsed"]:
-            self._notify()
 
     async def _handle_goto(self, webreq: WebRequest) -> Dict[str, Any]:
         async def handler(ctx: WriteContext) -> Optional[Dict[str, Any]]:
@@ -1196,6 +1441,7 @@ class MuonSetup:
                     step["status"] = SKIPPED
             doc["state"] = "complete"
             doc["cursor"] = FINISH
+            self.holder.finished()
             self._spawn(self._on_complete(webreq))
             return None
         return await self.write(webreq, handler, after_complete=True)
@@ -1332,13 +1578,10 @@ class MuonSetup:
             # Not through write(), so the Level 1 check is made here: at Level 1
             # the LAN may not stop a join the panel started.
             caller.refuse_if_protected(kind, self.doc["state"])
-            ssid, forget = network.cancel_cleanup_info(self)
-            if ssid is not None and forget and network.cleanup_possible(self, ssid):
-                await network.remember_cleanup(self, ssid)
-            await self.cancel_op(("region_apply", "join"))
-            # 02 §5.6a: the partial profile goes too (only when the join made
-            # it -- an owner's saved profile is never deleted).
-            await network.cancel_cleanup(self, ssid, forget)
+            refusal = self.other_device_error(webreq)
+            if refusal is not None:
+                return self.envelope(refusal)
+            await self._stop_join()
             return self.envelope()
 
     async def _handle_reset(self, webreq: WebRequest) -> Dict[str, Any]:
@@ -1384,13 +1627,18 @@ class MuonSetup:
                     except Exception:
                         pass
                 self.read_only_version = None
+                waiting = self._internal.get("wifi_to_forget")
                 self._internal = {
                     "marker_written": False, "tz_source": None,
                     "marker_clear_pending": True,
                 }
+                if waiting:
+                    self._internal["wifi_to_forget"] = waiting
                 doc = model.new_document(manifest.item_ids(self.manifest))
+                holder.note_stored(doc)
                 doc["rev"] = old_rev + 1
                 self.doc = doc
+                self.holder.forget()
                 await self._persist()
                 await self._persist_internal()
                 self._resolved.set()

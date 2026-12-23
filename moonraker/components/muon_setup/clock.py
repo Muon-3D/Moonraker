@@ -191,6 +191,9 @@ async def handle_clock(setup: MuonSetup, webreq: WebRequest) -> Dict[str, Any]:
             "aux_unavailable", "setup state is not ready yet"))
     # Not through write(), so the Level 1 check is made here (02 §3).
     caller.refuse_if_protected(kind, setup.doc["state"])
+    refusal = setup.other_device_error(webreq)
+    if refusal is not None:
+        return setup.envelope(refusal)
     if setup.doc["op"] is not None:
         return setup.envelope(model.error(
             "busy", f"{setup.doc['op']['kind']} is running",

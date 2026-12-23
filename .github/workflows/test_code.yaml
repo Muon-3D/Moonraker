@@ -49,3 +49,25 @@ jobs:
           mypy-version: "==1.5.1"
           extra-flake8-options: "--ignore=E226,E301,E302,E303,W503,W504 --max-line-length=88 --max-doc-length=88"
           extra-mypy-options: "--ignore-missing-imports --follow-imports=silent"
+
+  # The tests of the setup flow and of who may call what. Not the whole suite:
+  # parts of it need fixtures that are not ported yet (KAN-1306).
+  test-setup-flow:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(vars.LINUX_RUNS_ON || '["self-hosted","muon-ci"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install -r scripts/moonraker-requirements.txt pytest "pytest-asyncio>=1.0.0" pytest-timeout lmdb
+          python -c "import libnacl" || { sudo apt-get update && sudo apt-get install -y libsodium23; }
+      - name: Test
+        run: |
+          . "$RUNNER_TEMP/venv/bin/activate"
+          python -m pytest -q --tb=short tests/test_muon_setup*.py tests/test_muon_floor.py tests/test_muon_link.py tests/test_muon_access*.py tests/test_muon_password_guest.py tests/test_muon_log_redaction.py tests/test_muon_gateway.py tests/test_zeroconf_muon.py tests/test_muon_contact_scope.py
