@@ -522,7 +522,7 @@ def test_no_file_is_started_over_a_paused_print(
     assert printer.sent == []
 
 
-@pytest.mark.parametrize("state", ["printing", "standby", "complete"])
+@pytest.mark.parametrize("state", ["standby", "complete", "cancelled", "error"])
 @pytest.mark.parametrize("script", START_SCRIPTS)
 def test_other_states_leave_the_script_to_klipper(
     tmp_path: Any, script: str, state: str
@@ -533,7 +533,20 @@ def test_other_states_leave_the_script_to_klipper(
     assert printer.sent == [script]
 
 
-@pytest.mark.parametrize("stats", ["paused", None])
+@pytest.mark.parametrize("script", START_SCRIPTS)
+def test_a_start_script_while_printing_is_refused(
+    tmp_path: Any, script: str
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = "printing"
+    with pytest.raises(ServerError) as err:
+        asyncio.run(printer.request("gcode/script", script=script))
+    assert (err.value.status_code, str(err.value)) == (
+        409, "A print is running.")
+    assert printer.sent == []
+
+
+@pytest.mark.parametrize("stats", ["paused", "printing", None])
 @pytest.mark.parametrize("script", PASSING_SCRIPTS)
 def test_stops_and_resume_pass_unasked(
     tmp_path: Any, script: str, stats: Any
@@ -545,7 +558,8 @@ def test_stops_and_resume_pass_unasked(
     assert printer.sent == (["emergency_stop"] if script == "M112" else [script])
 
 
-@pytest.mark.parametrize("stats,code", [("paused", 409), (None, 503)])
+@pytest.mark.parametrize(
+    "stats,code", [("paused", 409), ("printing", 409), (None, 503)])
 def test_print_start_is_refused_before_the_file_is_read(
     tmp_path: Any, stats: Any, code: int
 ) -> None:

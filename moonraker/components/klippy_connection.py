@@ -87,6 +87,7 @@ FILE_LINE_RE = re.compile(
 )
 PAUSE_QUERY_TIMEOUT = 5.
 PAUSED_REFUSAL = "A print is paused. Resume or cancel it first."
+PRINTING_REFUSAL = "A print is running."
 UNREAD_REFUSAL = "The printer's state could not be read. Try again."
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
@@ -653,8 +654,8 @@ class KlippyConnection:
             self.stop_count += 1
 
     async def check_not_paused(self) -> None:
-        """Ask Klippy now whether a print is paused, for a start.  A state that
-        cannot be read refuses the start too."""
+        """Ask Klippy now whether a print is paused or running, for a start.
+        A state that cannot be read refuses the start too."""
         query = WebRequest(
             "objects/query", {"objects": {"print_stats": ["state"]}})
         try:
@@ -664,6 +665,8 @@ class KlippyConnection:
             raise ServerError(UNREAD_REFUSAL, 503) from None
         if state == "paused":
             raise ServerError(PAUSED_REFUSAL, 409)
+        if state == "printing":
+            raise ServerError(PRINTING_REFUSAL, 409)
 
     async def _check_file_script(self, script: str) -> None:
         start = FILE_LINE_RE.search(script)
