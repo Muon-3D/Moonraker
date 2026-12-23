@@ -1084,11 +1084,10 @@ def _open_sealed(
         secret, enc = setup.psk_sealer.open(
             sealed, field=field, security=security, ssid=ssid)
     except psk_seal.KeyRotated:
-        # The client reads the state again and seals to the new key.
+        # The client compares again (compare.py), then seals to the new key.
         return None, model.error(
-            "key_rotated", "the seal key changed; seal again to the key "
-            "in the state (a key from the panel's QR is replaced only by "
-            "scanning the panel again)", field=field)
+            "key_rotated", "the seal key changed; compare again, then seal "
+            "to the new key", field=field)
     except psk_seal.SealError:
         return None, _invalid(field)
     ctx.after_commit.append(lambda: setup.record_sealed(enc))

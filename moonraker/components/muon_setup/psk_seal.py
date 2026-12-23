@@ -16,10 +16,10 @@
 # `rotate()`). The private half is held in this object only: it is never
 # written to the database, a file or a log, is not in the image, and is not
 # in `repr()`. The public half is published as `capabilities.psk_seal` in
-# GET /server/muon/setup; the panel puts it in the set-up QR. The key is
-# stable for a whole set-up session (HPKE already gives every message its own
-# sender key), so a wrong-password retry still matches the scanned QR. It
-# rotates when Moonraker starts, when set-up completes or is reset, and when
+# GET /server/muon/setup. The key is stable while one device sets the printer
+# up (HPKE already gives every message its own sender key), so a retry after a
+# wrong password needs no new comparison (compare.py). It rotates when
+# Moonraker starts, when set-up completes or is reset, on "Not me", and when
 # the replay set below fills.
 #
 # THE ENVELOPE (one per secret; sent instead of the plaintext field)
