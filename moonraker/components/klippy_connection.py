@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 import os
+import re
 import time
 import logging
 import getpass
@@ -62,6 +63,15 @@ INIT_TIME = .25
 LOG_ATTEMPT_INTERVAL = int(2. / INIT_TIME + .5)
 MAX_LOG_ATTEMPTS = 10 * LOG_ATTEMPT_INTERVAL
 UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
+# MUON, KAN-13018: a print start and a resume are for now.  This many seconds
+# after it was asked for it has begun or it is refused, so that a caller that
+# has stopped waiting does not find heat and motion starting later.  Klipper
+# gets that time with the request (`start_by`, on this host's time.monotonic())
+# and also refuses one that it only read when it was over.
+START_TIME = 15.
+START_SCRIPT = re.compile(
+    r"\b(SDCARD_PRINT_FILE|M24|PRINT_START|RESUME)\b", re.IGNORECASE)
+
 # How often a request with no timeout re-checks itself, and the least time
 # between two "pending" log lines for the same Klippy method (KAN-2243).
 PENDING_CHECK_INTERVAL = 60.
@@ -779,6 +789,11 @@ class KlippyConnection:
             ):
                 return await self._request_read(rpc_method, args)
             self._check_pending_limit(rpc_method)
+        if rpc_method == "pause_resume/resume" or (
+            rpc_method == "gcode/script"
+            and START_SCRIPT.search(str(args.get("script", "")))
+        ):
+            args = {"start_by": time.monotonic() + START_TIME, **args}
         if rpc_method == "gcode/script":
             script = web_request.get_str('script', "")
             if script:
