@@ -734,8 +734,7 @@ NOBODY_PRESSED_YET = "nobody_pressed_yet"
 MUON_LINK_ITSELF = "muon-link:0"
 #: A print is started, or its start is answered.
 PRINT_START_ENDPOINTS = frozenset((
-    "/printer/print/start", "/printer/print/confirm",
-    "/server/muon/panel/confirm_start"))
+    "/printer/print/start", "/printer/print/confirm"))
 
 _first_press_source: Optional[Callable[[], bool]] = None
 _print_start_sink: Optional[Callable[[bool], None]] = None
