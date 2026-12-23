@@ -432,13 +432,17 @@ Executes a gcode command.  Multiple commands may be executed by separating
 them with a newline (`\n`).  The request returns when the command or series
 of commands have completed, or when the command results in an error.
 
-/// warning
-When `M112`(emergency stop) is requested via this endpoint it will not
-immediately stop the printer. `M112` will be placed on the gcode queue and
-executed after all previous gcodes are complete.  If a frontend detects
-`M112` via user input (such as a console) it should request the
-`/printer/emergency_stop` endpoint to immediately halt the printer.  This
-may be done in addition to sending the `M112` gcode if desired.
+/// note
+A script with an `M112` line is sent to the emergency stop at once. Nothing
+else in that script is run.
+///
+
+/// note
+While Klipper does not answer, a command already sent keeps waiting and may
+run later. After 10 seconds without an answer, a script that could move or
+heat (and a resume or a start confirmation) is refused with status 503 and
+"Not sent"; it is not kept or retried. The emergency stop, pause, cancel,
+heaters off, motors off and restarts still pass.
 ///
 
 ```{.http .apirequest title="HTTP Request"}
@@ -470,6 +474,35 @@ Content-Type: application/json
 
 ```{.text .apiresponse title="Response"}
 "ok"
+```
+
+### Commands waiting on Klipper
+
+What has been sent and not yet answered, and whether Klipper is answering.
+`not_answering` is true after 3 seconds without an answer, `refusing` after 10.
+The same object is sent as the `notify_klippy_waiting_changed` notification
+when this changes. Commands are listed by their command words only.
+
+```{.http .apirequest title="HTTP Request"}
+GET /server/muon/klippy_waiting
+```
+
+```{.json .apirequest title="JSON-RPC Request"}
+{
+    "jsonrpc": "2.0",
+    "method": "server.muon.klippy_waiting",
+    "id": 7467}
+```
+
+```{.json .apiresponse title="Example Response"}
+{
+    "not_answering": true,
+    "refusing": false,
+    "silent_for": 4.2,
+    "waiting": [
+        {"command": "G28", "sender": "fluidd", "waiting_for": 3.9}
+    ]
+}
 ```
 
 ### Get GCode Help

@@ -235,7 +235,7 @@ class KlippyAPI(APITransport):
         try:
             result = await self.run_gcode(gc)
         except self.server.error as e:
-            if str(e) == "Klippy Disconnected":
+            if str(e).startswith("Klippy Disconnected"):
                 result = "ok"
             else:
                 raise

@@ -7,6 +7,7 @@
 from __future__ import annotations
 import logging
 from ..common import RequestType, TransportType, KlippyState
+from .klippy_connection import has_estop
 
 # Annotation imports
 from typing import (
@@ -315,6 +316,8 @@ class OctoPrintCompat:
         Request to run some gcode command
         """
         commands: List[str] = web_request.get('commands', [])
+        # MUON: an emergency stop does not wait for the commands before it
+        commands = [c for c in commands if has_estop(c)][:1] or commands
         for command in commands:
             logging.info(f'Executing GCode: {command}')
             try:

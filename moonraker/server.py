@@ -129,6 +129,13 @@ class Server:
         self.register_notification("server:klippy_disconnect",
                                    "klippy_disconnected")
         self.register_notification("server:gcode_response")
+        # MUON, KAN-2304: commands waiting on a Klippy that does not answer
+        self.register_endpoint(
+            "/server/muon/klippy_waiting", RequestType.GET,
+            self.klippy_connection.handle_waiting_request
+        )
+        self.register_notification(
+            "klippy_connection:waiting_changed", "klippy_waiting_changed")
 
     def get_app_args(self) -> Dict[str, Any]:
         return dict(self.app_args)
