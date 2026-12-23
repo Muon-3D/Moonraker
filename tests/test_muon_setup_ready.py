@@ -185,6 +185,35 @@ class TestItems:
         assert result["state"]["steps"]["ready"]["items"][1]["status"] == "skipped"
         assert result["state"]["steps"]["ready"]["status"] == "pending"
 
+    @pytest.mark.parametrize("before", [
+        # otter, 25 Nov 2026: the self-test was skipped.
+        {"pre_check": "done", "self_test": "skipped"},
+        # smew, 25 Nov 2026: the clips were skipped (self-test hidden there).
+        {"pre_check": "skipped", "self_test": "skipped"},
+        {"pre_check": "skipped", "self_test": "failed"},
+    ])
+    def test_skipping_the_last_item_moves_on_when_a_required_one_was_skipped(
+            self, before: Dict[str, str]):
+        """Skip on the last item used to change nothing the panel could see:
+        the step stayed pending with no item pending, so the panel stayed on
+        "Load your first filament" and Skip seemed dead."""
+        async def go():
+            h = await harness(at_ready(**before)).start()
+            return await post(h, "load_filament", "skip")
+        result = run(go())
+        assert result["error"] is None
+        assert result["state"]["steps"]["ready"]["status"] == "skipped"
+        assert result["state"]["cursor"] != "ready"
+
+    def test_skipping_only_the_optional_item_still_finishes_it_done(self):
+        async def go():
+            h = await harness(at_ready(
+                pre_check="done", self_test="done")).start()
+            return await post(h, "load_filament", "skip")
+        result = run(go())
+        assert result["state"]["steps"]["ready"]["status"] == "done"
+        assert result["state"]["cursor"] != "ready"
+
 
 class TestMotionGuards:
     """02 §5.10: the self-test moves the printer."""
@@ -480,6 +509,39 @@ class TestShippedDefault:
         state = run(go())["state"]
         assert state["state"] == "complete"
         assert state["steps"]["ready"]["status"] == "done"
+
+    @pytest.mark.parametrize("others,status", [
+        # Only the clips were left: everything else had been dealt with.
+        ({"self_test": "done", "load_filament": "done"}, "done"),
+        ({"self_test": "hidden", "load_filament": "done"}, "done"),
+        ({"self_test": "hidden", "load_filament": "skipped"}, "done"),
+        ({"self_test": "skipped", "load_filament": "skipped"}, "skipped"),
+        ({"self_test": "skipped", "load_filament": "done"}, "skipped"),
+    ])
+    def test_a_printer_waiting_on_the_clips_is_not_left_there(
+            self, others: Dict[str, str], status: str):
+        """Updated in the middle of set-up, with nothing left to press."""
+        async def go():
+            stored = self.at_ready()
+            for state in stored["steps"]["ready"]["items"]:
+                state["status"] = others[state["id"]]
+            stored["steps"]["ready"]["items"].insert(0, {
+                "id": "transport_clips", "status": "pending", "error": None})
+            h = await self.start(stored).start()
+            return h
+        h = run(go())
+        assert h.doc["steps"]["ready"]["status"] == status
+        assert h.doc["cursor"] == "finish"
+
+    def test_a_printer_with_an_item_left_stays_on_the_step(self):
+        async def go():
+            stored = self.at_ready()
+            stored["steps"]["ready"]["items"].insert(0, {
+                "id": "transport_clips", "status": "pending", "error": None})
+            return await self.start(stored).start()
+        h = run(go())
+        assert h.doc["cursor"] == "ready"
+        assert h.doc["steps"]["ready"]["status"] == "pending"
 
 
 class TestNothingOffered:

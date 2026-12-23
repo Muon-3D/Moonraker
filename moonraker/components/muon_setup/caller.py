@@ -21,7 +21,7 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
-from ... import muon_floor
+from ... import muon_access_policy, muon_floor
 from ...common import TransportType
 from ...utils.exceptions import ServerError
 
@@ -210,6 +210,38 @@ def without_link_secrets(state: Any) -> Any:
     return out
 
 
+def without_owner_account(state: Any) -> Any:
+    """`state` for a caller without the contact details. Under steps.remote,
+    the step and the mirrored link phase carry an empty `account` and a
+    `linked` boolean taken from what is stored. Never changes `state`."""
+    if not isinstance(state, dict):
+        return state
+    steps = state.get("steps")
+    remote = steps.get("remote") if isinstance(steps, dict) else None
+    if not isinstance(remote, dict):
+        return state
+    link = remote.get("link")
+    linked = bool(remote.get("account")) or (
+        isinstance(link, dict) and link.get("phase") == "linked")
+    step = dict(remote, account="", linked=linked)
+    if isinstance(link, dict):
+        step["link"] = muon_access_policy.without_account(link)
+    return dict(state, steps=dict(steps, remote=step))  # type: ignore[arg-type]
+
+
+def answer_for(result: Any, webreq: WebRequest) -> Any:
+    """A muon_setup answer, a state or an envelope around one, shaped for
+    this caller."""
+    if muon_access_policy.caller_sees_owner_contact(
+        webreq.get_subscribable(), webreq.get_ip_address(),
+        webreq.get_current_user(),
+    ):
+        return result
+    if isinstance(result, dict) and isinstance(result.get("state"), dict):
+        return dict(result, state=without_owner_account(result["state"]))
+    return without_owner_account(result)
+
+
 def filter_changed_notification(data: Any, connection: Any) -> Any:
     """muon_setup_changed as one connection may be sent it.
 
@@ -225,9 +257,14 @@ def filter_changed_notification(data: Any, connection: Any) -> Any:
     if not isinstance(state, dict):
         return data
     complete = state.get("state") not in ("new", "in_progress")
-    if not withholds_link_secrets(connection_kind(connection), complete):
-        return data
-    trimmed = without_link_secrets(state)
+    trimmed = state
+    if withholds_link_secrets(connection_kind(connection), complete):
+        trimmed = without_link_secrets(trimmed)
+    if not muon_access_policy.caller_sees_owner_contact(
+        connection, getattr(connection, "ip_addr", None),
+        getattr(connection, "user_info", None),
+    ):
+        trimmed = without_owner_account(trimmed)
     if trimmed is state:
         return data
     return [trimmed, *data[1:]]

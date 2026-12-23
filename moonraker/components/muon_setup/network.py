@@ -45,6 +45,9 @@ REGION_TIMEOUT = 60.0
 #: GET /wifi/device/status while a join runs (03 §4).
 STATUS_POLL = 0.5
 
+#: The interface behind each `kind` of the network step.
+UPLINK_INTERFACES = {"wifi": "wlan0", "ethernet": "eth0"}
+
 JOIN_PHASES = ("saving", "region", "associating", "authenticating",
                "dhcp", "internet_check", "update_check")
 
@@ -150,7 +153,7 @@ _HEX64 = set("0123456789abcdefABCDEF")
 
 
 def register(setup: MuonSetup) -> None:
-    reg = setup.server.register_endpoint
+    reg = setup.register_endpoint
     reg("/server/muon/setup/networks", ["GET"],
         lambda webreq: handle_networks(setup, webreq))
     reg("/server/muon/setup/network", ["POST"],
@@ -325,6 +328,27 @@ def interface_ipv4(setup: MuonSetup, ifname: str) -> Optional[str]:
     # fallback for test rigs where the interface does not exist.
     """
     return _ipv4_ioctl(ifname) or _ipv4_machine(setup, ifname)
+
+
+def moved_address(setup: MuonSetup, step: Dict[str, Any]) -> Optional[str]:
+    """KAN-12581: the uplink's address now, if it is not the stored one.
+
+    The step stores the address its join got, and nothing wrote it again: a
+    new DHCP lease or another network left GET /server/muon/setup naming an
+    address the printer no longer had. This only ever replaces an address.
+    An empty list means "nothing joined yet" to the setup screens, so a step
+    without one stays empty, and an uplink that is down keeps its last one:
+    `_live["moved_address"]` is the (stored, live) pair the poll last saw.
+    """
+    ifname = UPLINK_INTERFACES.get(step.get("kind") or "")
+    if ifname is None or not step.get("addresses"):
+        return None
+    stored = step["addresses"][0]
+    address = interface_ipv4(setup, ifname)
+    if address is None:
+        seen = setup._live["moved_address"]
+        return seen[1] if seen is not None and seen[0] == stored else None
+    return address if address != stored else None
 
 
 # --------------------------------------------------------------------------

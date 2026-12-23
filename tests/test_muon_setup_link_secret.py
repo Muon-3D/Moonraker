@@ -59,7 +59,16 @@ async def read(kind: str, state: str = "in_progress") -> Dict[str, Any]:
 
 
 def link_of(state: Dict[str, Any]) -> Dict[str, Any]:
-    return state["steps"]["remote"]["link"]
+    # The account fields have their own tests (test_muon_contact_scope).
+    link = state["steps"]["remote"]["link"]
+    return {k: v for k, v in link.items() if k not in ("account", "linked")}
+
+
+def without_account_fields(state: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(state)
+    for key in ("account", "linked"):
+        out["steps"]["remote"].pop(key, None)
+    return out
 
 
 class TestGet:
@@ -92,7 +101,7 @@ class TestGet:
                 language={"status": "done", "value": "en"})).start()
             remote = await h.get(kind="remote")
             panel = await h.get(kind="panel")
-            assert remote == panel
+            assert without_account_fields(remote) == panel
         run(go())
 
 
@@ -198,4 +207,6 @@ class TestNotification:
                         [{"steps": {"remote": {"link": None}}}]):
             out = muon_access_policy.filter_notification(
                 NOTIFICATION, payload, CONNECTIONS["remote"])
+            if payload and payload[0] and "steps" in payload[0]:
+                out = [without_account_fields(out[0])]
             assert out == payload

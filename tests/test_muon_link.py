@@ -225,7 +225,7 @@ class TestARefusedStart:
         }
         answer, _ = _call(
             routes, lambda link: _handle(link, request("lan", START_EP)))
-        assert answer == {"phase": "offer"}
+        assert answer == {"phase": "offer", "account": "", "linked": False}
 
     @pytest.mark.parametrize("status_answer", [
         (200, {"phase": "idle"}),
@@ -382,7 +382,8 @@ class TestWriteHygiene:
     def test_reading_the_link_is_not_a_write(self) -> None:
         answer, _ = _call(CONNECTING, lambda link: _handle(
             link, request("lan", "/server/muon/link", method="GET")))
-        assert answer == {"phase": "connecting"}
+        assert answer == {
+            "phase": "connecting", "account": "", "linked": False}
 
 
 class TestTheStartRateLimit:

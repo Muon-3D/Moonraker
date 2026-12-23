@@ -250,6 +250,7 @@ class MuonSetup:
                 "up": False, "ssid": None, "clients": 0, "auto_off_at": None,
                 "address": caller.HOTSPOT_ADDRESS,
             },
+            "moved_address": None,
             "clock": {"synced": False, "source": None, "tz": None,
                       "tz_source": None},
             "region": None,
@@ -295,7 +296,7 @@ class MuonSetup:
         #: Extra live refreshes a step module needs (MR-4: Aux's OTA status).
         self.live_refreshers: List[Callable[[], Awaitable[None]]] = []
 
-        reg = self.server.register_endpoint
+        reg = self.register_endpoint
         reg("/server/muon/setup", ["GET"], self._handle_get)
         reg("/server/muon/setup/options", ["GET"], self._handle_options)
         reg("/server/muon/setup/driver", ["POST"], self._handle_driver)
@@ -316,6 +317,17 @@ class MuonSetup:
     # ------------------------------------------------------------------
     # Startup, migration and shutdown
     # ------------------------------------------------------------------
+
+    def register_endpoint(
+        self, path: str, verbs: List[str],
+        handler: Callable[[WebRequest], Awaitable[Any]],
+    ) -> None:
+        """Every muon_setup route answers through here, so that the state is
+        shaped for the caller."""
+        async def answer(webreq: WebRequest) -> Any:
+            return caller.answer_for(await handler(webreq), webreq)
+
+        self.server.register_endpoint(path, verbs, answer)
 
     async def component_init(self) -> None:
         # Never blocks on Aux and never raises because of it (02 §1): the
@@ -376,6 +388,9 @@ class MuonSetup:
                 self._mark_interrupted(doc, op)
             changed = True
         self.doc = doc
+        before = (doc["steps"]["ready"]["status"], doc["cursor"])
+        ready.settle_loaded(self, doc)
+        changed |= (doc["steps"]["ready"]["status"], doc["cursor"]) != before
         self._resolved.set()
         if changed:
             self._spawn(self._persist_quietly())
@@ -639,6 +654,12 @@ class MuonSetup:
                 name_step["value"] = live["printer"]["name"]
             if live.get("derived_name"):
                 name_step["derived"] = live["derived_name"]
+        # KAN-12581: the stored address is the one the join got; say the one
+        # the printer has now.
+        network_step = public["steps"]["network"]
+        moved = network.moved_address(self, network_step)
+        if moved is not None:
+            network_step["addresses"] = [moved]
         public["hotspot"] = dict(live["hotspot"])
         clock = dict(live["clock"])
         clock["tz_source"] = self._internal.get("tz_source")
@@ -1415,6 +1436,12 @@ class MuonSetup:
         """Refresh the computed fields. Returns True if any changed."""
         before = copy.deepcopy(self._live)
         await self._refresh_hotspot(check_up=full or not self._live["hotspot"]["up"])
+        if self.doc is not None:
+            # Compared below, so a moved address is announced (KAN-12581).
+            network_step = self.doc["steps"]["network"]
+            moved = network.moved_address(self, network_step)
+            self._live["moved_address"] = (
+                None if moved is None else (network_step["addresses"][0], moved))
         if full:
             await self._refresh_printer()
             await self._refresh_region()

@@ -24,7 +24,7 @@ FRIENDLY_NAME_KEY = "friendly_name"
 
 
 def register(setup: MuonSetup) -> None:
-    setup.server.register_endpoint(
+    setup.register_endpoint(
         "/server/muon/setup/name", ["POST"],
         lambda webreq: handle_name(setup, webreq))
 

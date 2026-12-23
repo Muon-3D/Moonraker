@@ -52,7 +52,7 @@ SETTLED = ("idle", "commit_pending", "failed")
 
 
 def register(setup: MuonSetup) -> None:
-    setup.server.register_endpoint(
+    setup.register_endpoint(
         "/server/muon/setup/update", ["POST"],
         lambda webreq: handle_update(setup, webreq))
     setup.hide_when_current["update"] = lambda doc: hide_update(setup, doc)
