@@ -751,6 +751,10 @@ class KlippyConnection:
         if rpc_method == "gcode/script" and has_estop(
             web_request.get_args().get("script")
         ):
+            # for the console history, as any other script
+            self.server.send_event(
+                "klippy_connection:gcode_received",
+                web_request.get_args()["script"])
             return await self._send_request(
                 WebRequest(ESTOP_ENDPOINT, {}), None)
         # MUON, KAN-2304: refused here, before anything is sent or queued
@@ -806,7 +810,10 @@ class KlippyConnection:
         if warned and not self._warned:
             self._tell(
                 f"// The printer has not answered for {silent:.0f} s. Commands "
-                "sent now may run later. The emergency stop still works.")
+                "sent now may run later, and a Cancel may then park the head. "
+                "The emergency stop is sent at once, but may not act until the "
+                "printer answers. If it isn't safe, switch the printer off at "
+                "its switch.")
         elif self._warned and not warned:
             labels = self._waiting_labels()
             self._tell("// The printer is answering again." + (

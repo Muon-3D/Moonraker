@@ -434,15 +434,18 @@ of commands have completed, or when the command results in an error.
 
 /// note
 A script with an `M112` line is sent to the emergency stop at once. Nothing
-else in that script is run.
+else in that script is run. While the printer does not answer, the emergency
+stop is sent at once, but may not act until the printer answers. If it isn't
+safe, switch the printer off at its switch.
 ///
 
 /// note
 While Klipper does not answer, a command already sent keeps waiting and may
-run later. After 10 seconds without an answer, a script that could move or
-heat (and a resume or a start confirmation) is refused with status 503 and
-"Not sent"; it is not kept or retried. The emergency stop, pause, cancel,
-heaters off, motors off and restarts still pass.
+run later; a cancel that runs late may then park the head. After 10 seconds
+without an answer, a script that could move or heat (and a resume or a start
+confirmation) is refused with status 503 and "Not sent"; it is not kept or
+retried. The emergency stop, pause, cancel, heaters off, motors off and
+restarts are still sent, but may not act until Klipper answers.
 ///
 
 ```{.http .apirequest title="HTTP Request"}

@@ -2,7 +2,7 @@
 
 The rules: a command already sent waits, with no time limit; clients are told
 first; only after REFUSE_AFTER is a command that could move or heat refused,
-and then it is never sent; the emergency stop and off commands always pass.
+and then it is never sent; the emergency stop and off commands are always sent.
 
 Plain pytest, no event-loop plugin: each test drives its own loop, and moves
 the clock by hand.
@@ -176,7 +176,10 @@ def test_it_warns_first_and_still_sends(run):
         assert bench.said("//") == []
         bench.now += .2
         bench.conn.check_answering()
-        assert "may run later" in bench.said("//")[0]
+        warning = bench.said("//")[0]
+        assert "may run later" in warning and "park the head" in warning
+        assert "may not act until the printer answers" in warning
+        assert "switch the printer off at its switch" in warning
         bench.now += 6.8  # 9.9 s
         task = await bench.script("G28")
         assert bench.sent == ["G28"] and not task.done()
@@ -230,6 +233,9 @@ def test_the_stop_in_a_script_goes_to_the_emergency_stop(run, silent, script):
         await bench.script(script)
         await bench.send("emergency_stop")
         assert bench.sent == ["emergency_stop", "emergency_stop"]
+        history = [a[0] for n, a in bench.server.events
+                   if n == "klippy_connection:gcode_received"]
+        assert history == [script]
 
     run(test)
 
