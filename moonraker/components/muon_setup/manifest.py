@@ -25,12 +25,6 @@ DEFAULT_MANIFEST: Dict[str, Any] = {
     "version": MANIFEST_VERSION,
     "items": [
         {
-            "id": "transport_clips", "kind": "confirm", "required": True,
-            "title_key": "setup.ready.transport_clips.title",
-            "body_key": "setup.ready.transport_clips.body",
-            "image": "transport_clips.webp",
-        },
-        {
             "id": "self_test", "kind": "macro", "required": True,
             "macro": "MUON_SELF_TEST", "est_seconds": 120,
             "title_key": "setup.ready.self_test.title",
