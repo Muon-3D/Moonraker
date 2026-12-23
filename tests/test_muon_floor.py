@@ -192,6 +192,8 @@ class TestWhatIsOnTheFloor:
             "/server/aux/bms/control/policy",
             "/server/aux/bms/control/keep-on",
             "/server/aux/bms/control/firmware-install",
+            "/server/aux/bms/control/usb-swap",
+            "/server/aux/bms/control/language",
         ],
     )
     def test_every_mutating_battery_route_is_floored(self, endpoint: str):
@@ -221,6 +223,7 @@ class TestWhatIsOnTheFloor:
             "/server/aux/bms/dock",
             "/server/aux/bms/settings",
             "/server/aux/bms/firmware",
+            "/server/aux/bms/language",
         ],
     )
     def test_battery_telemetry_stays_open(self, endpoint: str):

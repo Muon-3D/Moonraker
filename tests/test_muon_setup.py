@@ -1475,6 +1475,15 @@ class TestOptions:
             return await h.get("/options")
         assert [x["code"] for x in run(go())["languages"]] == ["fr", "en"]
 
+    def test_ukrainian_has_its_name_and_is_offered_only_when_listed(self):
+        """KAN-12822: the battery's screen can speak it; the panel cannot yet."""
+        async def go(options):
+            h = await Harness(options=options).start()
+            return (await h.get("/options"))["languages"]
+        assert "uk" not in [x["code"] for x in run(go({}))]
+        assert run(go({"languages": "en, uk"}))[1] == {
+            "code": "uk", "endonym": "Українська"}
+
     def test_a_malformed_language_is_a_config_error(self):
         with pytest.raises(ValueError):
             Harness(options={"languages": "en, english"})

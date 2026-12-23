@@ -85,6 +85,9 @@ ENDONYMS = {
     "it": "Italiano", "nl": "Nederlands", "pl": "Polski", "pt": "Português",
     "sv": "Svenska", "da": "Dansk", "nb": "Norsk bokmål", "fi": "Suomi",
     "cs": "Čeština", "ja": "日本語", "ko": "한국어", "zh-Hans": "简体中文",
+    # KAN-12822: has a name, and is offered only by a `languages` list that names
+    # it. The panel has no Ukrainian yet.
+    "uk": "Українська",
 }
 _LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z][a-z]{3})?(-[A-Z]{2})?$")
 _CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
