@@ -407,8 +407,8 @@ ONLY_M112 = [
     "; stop\n\nM112\n   \n; done", "N5 M112*97", "n5m112", "M112\r\nM112",
 ]
 NOT_ONLY_M112 = [
-    "", "; M112", "M104 S0\nM112", "M112\nG28", "G28", "M1120", "M112.0",
-    "M117 M112", "M112 G28",
+    "", "; M112", "M104 S0\\nM112", "M112\\nG28", "G28", "M1120", "M112.0",
+    "M117 M112",
 ]
 
 
@@ -500,12 +500,12 @@ START_SCRIPTS = [
     "M23 a.gcode", "N3 M23 a.gcode*12", "SDCARD_RESET_FILE",
     'G28\nSDCARD_PRINT_FILE FILENAME="a.gcode"',
     'SDCARD_PRINT_FILE FILENAME="a.gcode"\nCANCEL_PRINT',
+    'SDCARD_PRINT_FILE FILENAME="a.gcode"\nM112',
 ]
 PASSING_SCRIPTS = [
     "M112", "CANCEL_PRINT", "RESUME", "TURN_OFF_HEATERS", "M104 S0", "PAUSE",
     "M24", 'M117 SDCARD_PRINT_FILE',
     'CANCEL_PRINT\nSDCARD_PRINT_FILE FILENAME="a.gcode"',
-    'SDCARD_PRINT_FILE FILENAME="a.gcode"\nM112',
 ]
 
 

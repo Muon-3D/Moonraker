@@ -16,6 +16,7 @@ import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
 from ..common import KlippyState, RequestType, WebRequest
+from ..muon_estop_script import is_emergency_stop_script
 
 # Annotation imports
 from typing import (
@@ -76,10 +77,6 @@ STOP_LINE_RE = re.compile(
     r"^[ \t]*(?:N[ \t]*\d+[ \t]*)?(?:M112|CANCEL_PRINT|CANCEL_AND_CLOSE)(?![0-9A-Z_])",
     re.IGNORECASE | re.MULTILINE
 )
-# A line of G-code that is M112 and nothing else, with or without a line number
-# and checksum
-M112_LINE_RE = re.compile(
-    r"(?:N[ \t]*\d+[ \t]*)?M112(?:[ \t]*\*[ \t]*\d+)?", re.IGNORECASE)
 # KAN-13311: a script line that starts a file, or takes the loaded one away.
 # Refused while a print is paused, as /printer/print/start is.
 FILE_LINE_RE = re.compile(
@@ -644,9 +641,13 @@ class KlippyConnection:
 
     def _note_stop(self, web_request: WebRequest) -> None:
         rpc_method = web_request.get_endpoint()
-        if rpc_method in ("emergency_stop", "pause_resume/cancel") or (
-            rpc_method == "gcode/script" and
-            STOP_LINE_RE.search(str(web_request.get_args().get("script", "")))
+        script = ""
+        if rpc_method == "gcode/script":
+            script = str(web_request.get_args().get("script", ""))
+        if (
+            rpc_method in ("emergency_stop", "pause_resume/cancel")
+            or STOP_LINE_RE.search(script)
+            or is_emergency_stop_script(script)
         ):
             self.stop_count += 1
 
@@ -667,10 +668,9 @@ class KlippyConnection:
         start = FILE_LINE_RE.search(script)
         if start is None:
             return
-        # A script that stops first is a stop, and is not held up
-        if any(map(M112_LINE_RE.fullmatch, (
-            line.split(";", 1)[0].strip() for line in script.split("\n")
-        ))) or STOP_LINE_RE.search(script, 0, start.start()):
+        # A script that stops or cancels first is not held up: by the time it
+        # starts anything, the paused print is gone
+        if STOP_LINE_RE.search(script, 0, start.start()):
             return
         stops_before = self.stop_count
         await self.check_not_paused()
@@ -895,15 +895,6 @@ class KlippyConnection:
                 self.writer = None
                 await self._on_connection_closed()
         self.closing = False
-
-def is_emergency_stop_script(script: str) -> bool:
-    """True for a script that is the emergency stop: at least one line says
-    M112 and no line says anything else.  Blank lines and comments do not
-    count."""
-    lines = [line.split(";", 1)[0].strip() for line in script.split("\n")]
-    lines = [line for line in lines if line]
-    return bool(lines) and all(map(M112_LINE_RE.fullmatch, lines))
-
 
 # Basic KlippyRequest class, easily converted to dict for json encoding
 class KlippyRequest:

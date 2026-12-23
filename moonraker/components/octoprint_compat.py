@@ -7,7 +7,7 @@
 from __future__ import annotations
 import logging
 from ..common import RequestType, TransportType, KlippyState
-from .klippy_connection import is_emergency_stop_script
+from ..muon_estop_script import is_emergency_stop_script
 
 # Annotation imports
 from typing import (
