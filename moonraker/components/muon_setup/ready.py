@@ -274,6 +274,10 @@ async def handle_ready(setup: MuonSetup, webreq: WebRequest) -> Dict[str, Any]:
         if kconn is None or not kconn.is_ready():
             return model.error("printer_not_ready", "Klippy is not ready")
         printing = await print_state(setup)
+        if printing is None:
+            # The self-test moves the printer, so unknown means no.
+            return model.error(
+                "printer_not_ready", "Klippy cannot say if a print is running")
         if kconn.is_printing() or printing in BUSY_PRINT_STATES:
             return model.error("printer_busy", "a print is running or paused")
         state["error"] = None
