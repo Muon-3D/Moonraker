@@ -96,3 +96,23 @@ back, across panel reconnects too.
 connections whose principal may read the state by GET (the `read` row). That
 is every admitted client, so the panel must never put secrets in `params`
 or `modal`.
+
+## Confirm a print start at the printer
+
+`POST /server/muon/panel/confirm_start` (JSON-RPC `server.muon.panel.confirm_start`),
+body `{"hold_id": <int>}` (optional). Loaded by `muon_panel` (`components/muon_panel_start.py`).
+
+Klipper's `m1_machine` can hold a print start until it is confirmed at the printer. Clients see the
+hold in Klipper's status, which needs nothing from Moonraker: `m1_machine.gate.awaiting_start` (true
+while it holds), `gate.hold_id` (the hold a confirmation names) and `gate.start_hold` (this wait will
+hold once ready; absent on firmware without the feature).
+
+This endpoint forwards to Klipper's `machine/start_confirm` and returns its answer:
+`{"released": true, "hold_id": n}`, or `{"released": false, "reason": "not holding" | "stale" |
+"already released" | "not ready" | "shutdown", "missing"?: [...], "hold_id"?: n}`.
+
+Who may confirm is decided in one place, `may_confirm_start()`: today the printer's own screen only,
+a request whose real address is loopback. Anyone else gets 403 with
+`{"reason": "not_here", "message": "Press Start on the printer's screen."}`. Firmware without the
+webhook gives 501 `{"reason": "not_available"}`. Moonraker reaches Klipper's `machine/start_confirm` through this endpoint
+(`klippy_connection.PRIVATE_KLIPPY_ENDPOINTS`).
