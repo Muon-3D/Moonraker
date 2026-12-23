@@ -80,6 +80,16 @@ STOP_LINE_RE = re.compile(
 # and checksum
 M112_LINE_RE = re.compile(
     r"(?:N[ \t]*\d+[ \t]*)?M112(?:[ \t]*\*[ \t]*\d+)?", re.IGNORECASE)
+# KAN-13311: a script line that starts a file, or takes the loaded one away.
+# Refused while a print is paused, as /printer/print/start is.
+FILE_LINE_RE = re.compile(
+    r"^[ \t]*(?:N[ \t]*\d+[ \t]*)?(?:SDCARD_PRINT_FILE(?![0-9A-Z_])"
+    r"|SDCARD_RESET_FILE(?![0-9A-Z_])|M23(?![0-9]))",
+    re.IGNORECASE | re.MULTILINE
+)
+PAUSE_QUERY_TIMEOUT = 5.
+PAUSED_REFUSAL = "A print is paused. Resume or cancel it first."
+UNREAD_REFUSAL = "The printer's state could not be read. Try again."
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
 PY_EXEC_KEY = "klippy_connection.executable"
@@ -640,6 +650,34 @@ class KlippyConnection:
         ):
             self.stop_count += 1
 
+    async def check_not_paused(self) -> None:
+        """Ask Klippy now whether a print is paused, for a start.  A state that
+        cannot be read refuses the start too."""
+        query = WebRequest(
+            "objects/query", {"objects": {"print_stats": ["state"]}})
+        try:
+            result = await self._request_standard(query, PAUSE_QUERY_TIMEOUT)
+            state = result["status"]["print_stats"]["state"]
+        except (ServerError, KeyError, TypeError):
+            raise ServerError(UNREAD_REFUSAL, 503) from None
+        if state == "paused":
+            raise ServerError(PAUSED_REFUSAL, 409)
+
+    async def _check_file_script(self, script: str) -> None:
+        start = FILE_LINE_RE.search(script)
+        if start is None:
+            return
+        # A script that stops first is a stop, and is not held up
+        if any(map(M112_LINE_RE.fullmatch, (
+            line.split(";", 1)[0].strip() for line in script.split("\n")
+        ))) or STOP_LINE_RE.search(script, 0, start.start()):
+            return
+        stops_before = self.stop_count
+        await self.check_not_paused()
+        if self.stop_count != stops_before:
+            raise ServerError(
+                "Not sent: a stop or cancel arrived meanwhile", 409)
+
     async def request(self, web_request: WebRequest) -> Any:
         # Noted on arrival, however long the command then takes
         self._note_stop(web_request)
@@ -651,6 +689,7 @@ class KlippyConnection:
         else:
             if rpc_method == "gcode/script":
                 script = web_request.get_str('script', "")
+                await self._check_file_script(script)
                 if script:
                     self.server.send_event(
                         "klippy_connection:gcode_received", script)

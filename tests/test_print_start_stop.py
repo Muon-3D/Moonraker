@@ -94,6 +94,9 @@ class _Printer:
         self.server = server = _Server()
         self.sent: List[str] = []
         self.print_state = "standby"
+        # what Klippy answers when asked; None fails the query
+        self.stats: Any = "standby"
+        self.queries = 0
         self.root = tmp_path / "gcodes"
         self.root.mkdir()
         binary = tmp_path / "postprocessor"
@@ -112,6 +115,14 @@ class _Printer:
         klippy.subscription_cache = {}
 
         async def write(request: Any) -> None:
+            if request.rpc_method == "objects/query":
+                self.queries += 1
+                if self.stats is None:
+                    request.set_exception(ServerError("no answer", 500))
+                else:
+                    request.set_result(
+                        {"status": {"print_stats": {"state": self.stats}}})
+                return
             self.sent.append(request.params.get("script", request.rpc_method))
             request.set_result("ok")
 
@@ -482,6 +493,89 @@ def test_a_stop_during_an_upload_calls_off_its_print(tmp_path: Any) -> None:
     asyncio.run(run())
     assert printer.sent == ["emergency_stop"]
     assert (printer.root / "a.gcode").exists()
+
+
+START_SCRIPTS = [
+    'SDCARD_PRINT_FILE FILENAME="a.gcode"', "sdcard_print_file FILENAME=a.gcode",
+    "M23 a.gcode", "N3 M23 a.gcode*12", "SDCARD_RESET_FILE",
+    'G28\nSDCARD_PRINT_FILE FILENAME="a.gcode"',
+    'SDCARD_PRINT_FILE FILENAME="a.gcode"\nCANCEL_PRINT',
+]
+PASSING_SCRIPTS = [
+    "M112", "CANCEL_PRINT", "RESUME", "TURN_OFF_HEATERS", "M104 S0", "PAUSE",
+    "M24", 'M117 SDCARD_PRINT_FILE',
+    'CANCEL_PRINT\nSDCARD_PRINT_FILE FILENAME="a.gcode"',
+    'SDCARD_PRINT_FILE FILENAME="a.gcode"\nM112',
+]
+
+
+@pytest.mark.parametrize("script", START_SCRIPTS)
+def test_no_file_is_started_over_a_paused_print(
+    tmp_path: Any, script: str
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = "paused"
+    with pytest.raises(ServerError) as err:
+        asyncio.run(printer.request("gcode/script", script=script))
+    assert (err.value.status_code, str(err.value)) == (
+        409, "A print is paused. Resume or cancel it first.")
+    assert printer.sent == []
+
+
+@pytest.mark.parametrize("state", ["printing", "standby", "complete"])
+@pytest.mark.parametrize("script", START_SCRIPTS)
+def test_other_states_leave_the_script_to_klipper(
+    tmp_path: Any, script: str, state: str
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = state
+    asyncio.run(printer.request("gcode/script", script=script))
+    assert printer.sent == [script]
+
+
+@pytest.mark.parametrize("stats", ["paused", None])
+@pytest.mark.parametrize("script", PASSING_SCRIPTS)
+def test_stops_and_resume_pass_unasked(
+    tmp_path: Any, script: str, stats: Any
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = stats
+    asyncio.run(printer.request("gcode/script", script=script))
+    assert printer.queries == 0
+    assert printer.sent == (["emergency_stop"] if script == "M112" else [script])
+
+
+@pytest.mark.parametrize("stats,code", [("paused", 409), (None, 503)])
+def test_print_start_is_refused_before_the_file_is_read(
+    tmp_path: Any, stats: Any, code: int
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.make_marked("a.gcode")
+    printer.stats = stats
+    printer.guard.verify_file = None  # type: ignore
+    with pytest.raises(ServerError) as err:
+        asyncio.run(printer.kapis.start_print("a.gcode"))
+    assert err.value.status_code == code
+    assert printer.sent == []
+    # the stop is served all the same
+    asyncio.run(printer.request("emergency_stop"))
+    assert printer.sent == ["emergency_stop"]
+
+
+def test_a_stop_while_the_state_is_asked_holds_the_script_back(
+    tmp_path: Any
+) -> None:
+    printer = _Printer(tmp_path)
+    real = printer.klippy.check_not_paused
+
+    async def stopped_meanwhile() -> None:
+        await real()
+        await printer.request("emergency_stop")
+
+    printer.klippy.check_not_paused = stopped_meanwhile  # type: ignore
+    with pytest.raises(ServerError):
+        asyncio.run(printer.request("gcode/script", script=START_SCRIPTS[0]))
+    assert printer.sent == ["emergency_stop"]
 
 
 @pytest.mark.parametrize("content", [

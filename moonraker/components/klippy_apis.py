@@ -144,6 +144,10 @@ class KlippyAPI(APITransport):
                 "A print is running, a new one was not started", 400)
         # A stop or cancel that arrives from here on calls this start off
         stops_before = self.klippy.stop_count
+        # KAN-13311: not while a print is paused, asked of Klippy now
+        if wait_klippy_started:
+            await self.klippy.wait_started()
+        await self.klippy.check_not_paused()
         # --- MUON, KAN-193 / invariant I5 -----------------------------------
         # The authoritative G-code safety gate.  It verifies the safety marker
         # against the bytes actually on disk and re-runs the postprocessor if
