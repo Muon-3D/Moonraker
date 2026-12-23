@@ -183,11 +183,14 @@ def test_the_holder_moves_from_bluetooth_to_the_home_network_and_stays_it():
 
 
 def test_setting_the_printers_clock_ends_nobodys_claim(monkeypatch):
+    wall = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: wall[0])
+
     async def go():
-        h = await printer()
+        # With the holder's own clock, not the one moved by hand.
+        h = await Harness(stored=state_with(language=LANGUAGE)).start()
         token = (await claim(h, IPHONE))["driver_token"]
-        real = time.time()
-        monkeypatch.setattr(time, "time", lambda: real + 5_000_000)
+        wall[0] += 5_000_000
         assert (await h.get())["driver"]["lapsed"] is False
         assert code(await claim(h, ANDROID)) == "held"
         assert (await skip_network(h, token))["ok"]
