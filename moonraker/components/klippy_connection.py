@@ -50,13 +50,6 @@ RESERVED_ENDPOINTS = [
     "register_remote_method",
 ]
 
-# MUON: Klipper endpoints Moonraker reaches only through the Muon endpoint
-# named beside each.
-PRIVATE_KLIPPY_ENDPOINTS = (
-    # muon_panel_start: /server/muon/panel/confirm_start
-    "machine/start_confirm",
-)
-
 # MUON: what still reaches Klipper while the printer is about to restart
 # (components/muon_restart.py): reads, and whatever makes the printer safer.
 # Everything else is refused, not kept.
@@ -76,8 +69,6 @@ SAFER_GCODE = re.compile(
     r"|M1(?:04|09|40|90)(?:\s+T\d+)?\s+S0+(?:\.0*)?"
     r"|SET_HEATER_TEMPERATURE\s+HEATER=\S+(?:\s+TARGET=0+(?:\.0*)?)?",
     re.IGNORECASE)
-
-
 
 HELD_MESSAGE = "The printer is about to restart or switch off."
 
@@ -111,6 +102,15 @@ INIT_TIME = .25
 LOG_ATTEMPT_INTERVAL = int(2. / INIT_TIME + .5)
 MAX_LOG_ATTEMPTS = 10 * LOG_ATTEMPT_INTERVAL
 UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
+# MUON, KAN-13018: a print start and a resume are for now.  This many seconds
+# after it was asked for it has begun or it is refused, so that a caller that
+# has stopped waiting does not find heat and motion starting later.  Klipper
+# gets that time with the request (`start_by`, on this host's time.monotonic())
+# and also refuses one that it only read when it was over.
+START_TIME = 15.
+START_SCRIPT = re.compile(
+    r"\b(SDCARD_PRINT_FILE|M24|PRINT_START|RESUME)\b", re.IGNORECASE)
+
 # How often a request with no timeout re-checks itself, and the least time
 # between two "pending" log lines for the same Klippy method (KAN-2243).
 PENDING_CHECK_INTERVAL = 60.
@@ -448,8 +448,7 @@ class KlippyConnection:
             return
         endpoints = result.get('endpoints', [])
         for ep in endpoints:
-            if ep not in RESERVED_ENDPOINTS and \
-                    ep not in PRIVATE_KLIPPY_ENDPOINTS:
+            if ep not in RESERVED_ENDPOINTS:
                 self.server.register_endpoint(
                     ep, RequestType.GET | RequestType.POST, self.request,
                     is_remote=True
@@ -777,6 +776,11 @@ class KlippyConnection:
     ) -> Any:
         rpc_method = web_request.get_endpoint()
         args = web_request.get_args()
+        if rpc_method == "pause_resume/resume" or (
+            rpc_method == "gcode/script"
+            and START_SCRIPT.search(str(args.get("script", "")))
+        ):
+            args = {"start_by": time.monotonic() + START_TIME, **args}
         # Create a base klippy request
         base_request = KlippyRequest(rpc_method, args)
         self.pending_requests[base_request.id] = base_request
