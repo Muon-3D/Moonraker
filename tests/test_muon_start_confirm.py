@@ -3,6 +3,7 @@ that is refused rather than run late."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from typing import Any, Dict, List, Optional
 from unittest.mock import Mock
@@ -10,8 +11,10 @@ from unittest.mock import Mock
 import pytest
 
 from moonraker import muon_access_policy as policy
+from moonraker import muon_floor
 from moonraker.common import RequestType, WebRequest
 from moonraker.components import klippy_apis, klippy_connection
+from moonraker.components.muon_gateway import GatewayUser
 from moonraker.eventloop import EventLoop
 from moonraker.utils.exceptions import ServerError
 
@@ -110,25 +113,66 @@ class TestConfirm:
             endpoint, RequestType.POST, {"id": "abc"}) == start
         assert [action.name for action in start] == ["print"]
 
+    #: Who asks, and whether each value of CONFIRM_START_ACTION lets them.
+    CALLERS = {
+        "the printer's own screen": (True, True, True),
+        "somebody on the home network": (True, True, False),
+        "an approved device at home": (True, True, False),
+        "an approved device over Bluetooth": (True, True, False),
+        "an approved device from away": (True, False, False),
+        "a viewer at home": (False, False, False),
+        "a guest at home, printing needs more": (False, False, False),
+    }
+
     @pytest.mark.parametrize("endpoint", [
         "/printer/print/confirm", "m1_machine/confirm_start"])
-    def test_one_name_makes_it_the_printers_screen_only(
-        self, endpoint: str, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("caller", CALLERS)
+    def test_who_may_answer_is_one_name(
+        self, endpoint: str, caller: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def refused(level: int) -> bool:
-            who = policy.Principal("gateway", "a", level, policy.OPERATOR,
-                                   True, True)
-            state = policy.AccessState(
-                entry=policy.ENTRY_OPEN, owner=policy.OWNER_ACCOUNT)
-            action, = policy.classify(endpoint, RequestType.POST, {"id": "a"})
-            assert policy.decide_action(
-                action, policy.PANEL_PRINCIPAL, state).allowed
-            return not policy.decide_action(action, who, state).allowed
+        def user(role: str, home: bool) -> GatewayUser:
+            return GatewayUser(
+                username="muon-link:a", password="", source="muon_gateway",
+                principal="a", access_level="admin", access_role=role,
+                access_home=home)
 
-        assert not refused(policy.SIGNED_OUT_GUEST)
-        monkeypatch.setattr(policy, "CONFIRM_START_ACTION", "panel_only")
-        assert refused(policy.SIGNED_OUT_GUEST)
-        assert refused(policy.ADMIN)
+        monkeypatch.setattr(muon_floor, "bluetooth_setup_caller",
+                            lambda *args: False)
+        home = policy.HomeNetwork.from_interface_addresses(
+            [("192.168.1.5", 24)])
+        open_state = policy.AccessState(
+            entry=policy.ENTRY_OPEN, owner=policy.OWNER_ACCOUNT, home=home)
+        address, who, state = {
+            "the printer's own screen": ("127.0.0.1", None, open_state),
+            "somebody on the home network":
+                ("192.168.1.9", None, open_state),
+            "an approved device at home":
+                ("192.0.2.1", user("operator", True), open_state),
+            "an approved device over Bluetooth":
+                ("192.0.2.2", user("operator", False), open_state),
+            "an approved device from away":
+                ("192.0.2.1", user("operator", False), open_state),
+            "a viewer at home":
+                ("192.0.2.1", user("viewer", True), open_state),
+            "a guest at home, printing needs more":
+                ("192.168.1.9", None, dataclasses.replace(
+                    open_state, overrides={"print": policy.ADMIN})),
+        }[caller]
+        transport = type("T", (), {
+            "transport_type": type("N", (), {"name": "HTTP"})()})()
+        principal = policy.resolve_principal(
+            transport, address, who, state.entry, home)
+        assert principal is not None
+        allowed = []
+        for value in ("print", "at_printer_or_home", "panel_only"):
+            monkeypatch.setattr(policy, "CONFIRM_START_ACTION", value)
+            action, = policy.classify(endpoint, RequestType.POST, {"id": "a"})
+            allowed.append(
+                policy.decide_action(action, principal, state).allowed)
+        assert tuple(allowed) == self.CALLERS[caller]
+
+    def test_today_it_is_whoever_may_start_a_print(self) -> None:
+        assert policy.CONFIRM_START_ACTION == "print"
 
 
 class TestStartTime:
