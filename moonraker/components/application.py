@@ -887,16 +887,31 @@ class FileRequestHandler(AuthorizedFileHandler):
         self.path = self.parse_url_path(path)
         del path  # make sure we don't refer to path instead of self.path again
         absolute_path = self.get_absolute_path(self.root, self.path)
-        self.absolute_path = self.validate_absolute_path(
-            self.root, absolute_path)
-        if self.absolute_path is None:
-            return
         file_manager: FileManager
         file_manager = self.server.lookup_component('file_manager')
+
+        def check() -> Optional[str]:
+            found = self.validate_absolute_path(self.root, absolute_path)
+            if found is not None:
+                self.absolute_path = found
+                file_manager.check_reserved_path(found, False)
+                self._stat()  # kept, so it is not asked of the disk again
+            return found
+
+        # A USB stick is looked at and read in threads of its own, with a limit
+        usb = self.server.lookup_component("muon_usb", None)
+        if usb is not None and not (
+            pathlib.Path(absolute_path) == usb.root
+            or usb.root in pathlib.Path(absolute_path).parents
+        ):
+            usb = None
         try:
-            file_manager.check_reserved_path(self.absolute_path, False)
+            self.absolute_path = (
+                check() if usb is None else await usb.run_in_thread(check))
         except self.server.error as e:
             raise tornado.web.HTTPError(e.status_code, str(e))
+        if self.absolute_path is None:
+            return
 
         self.modified = self.get_modified_time()
         self.set_headers()
@@ -964,7 +979,7 @@ class FileRequestHandler(AuthorizedFileHandler):
         self.set_header("Content-Length", content_length)
 
         if include_body:
-            evt_loop = self.server.get_event_loop()
+            evt_loop = self.server.get_event_loop() if usb is None else usb
             content = self.get_content_nonblock(
                 evt_loop, self.absolute_path, start, end)
             async for chunk in content:

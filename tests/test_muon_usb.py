@@ -13,9 +13,14 @@ from typing import Any, Dict
 from unittest.mock import AsyncMock
 
 import pytest
+import tornado.web
+from tornado.httpclient import AsyncHTTPClient
+from tornado.httpserver import HTTPServer
+from tornado.testing import bind_unused_port
 
 from moonraker.common import RequestType, WebRequest
 from moonraker.components import muon_usb
+from moonraker.components.application import FileRequestHandler
 from moonraker.components.file_manager.file_manager import FileManager
 from moonraker import muon_access_files as access_files
 from moonraker import muon_access_policy as policy
@@ -425,3 +430,103 @@ def test_copy_fsyncs_before_rename(usb: Any, monkeypatch: Any) -> None:
         os, 'replace', lambda *a, **k: (calls.append('replace'), real_replace(*a, **k))[1])
     asyncio.run(usb._handle_print(request('usb/Demo/part.gcode')))
     assert calls.index('fsync') < calls.index('replace')
+
+
+# -- a stick that does not answer ---------------------------------------------
+
+
+async def _with_ticks(work: Any) -> Any:
+    """What ``work`` raised or returned, and the longest the loop was held."""
+    held = 0.
+    loop_time = asyncio.get_running_loop().time
+
+    async def tick() -> None:
+        nonlocal held
+        last = loop_time()
+        while True:
+            await asyncio.sleep(.01)
+            held = max(held, loop_time() - last)
+            last = loop_time()
+
+    ticker = asyncio.ensure_future(tick())
+    try:
+        return await work, held
+    except ServerError as e:
+        return e, held
+    finally:
+        ticker.cancel()
+
+
+def test_print_gives_up_on_a_stick_that_does_not_answer(
+    usb: Any, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(muon_usb, 'STICK_TIMEOUT', .2)
+    monkeypatch.setattr(usb, 'check_gcode', lambda _: time.sleep(1.))
+    result, held = asyncio.run(
+        _with_ticks(usb._handle_print(request('usb/Demo/part.gcode'))))
+    assert isinstance(result, ServerError) and result.status_code == 504
+    assert held < .2
+    usb.server.components['klippy_apis'].start_print.assert_not_called()
+
+
+def test_a_copy_is_given_up_only_when_it_stops_moving(
+    usb: Any, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(muon_usb, 'STICK_TIMEOUT', .2)
+
+    def slow(path: str, note: Any) -> str:
+        for _ in range(10):  # longer than the limit, but moving
+            time.sleep(.05)
+            note()
+        return 'slow'
+
+    def stuck(path: str, note: Any) -> str:
+        time.sleep(1.)
+        return 'stuck'
+
+    monkeypatch.setattr(usb, 'copy', slow)
+    assert asyncio.run(usb.copy_watched('usb/a.gcode')) == 'slow'
+    monkeypatch.setattr(usb, 'copy', stuck)
+    result, held = asyncio.run(_with_ticks(usb.copy_watched('usb/a.gcode')))
+    assert isinstance(result, ServerError) and result.status_code == 504
+    assert held < .2
+
+
+@pytest.mark.parametrize('hung', [False, True])
+def test_download_from_a_stick(usb: Any, monkeypatch: Any, hung: bool) -> None:
+    monkeypatch.setattr(muon_usb, 'STICK_TIMEOUT', .2)
+    gcode(usb, data='G1 X1\n')
+
+    def check_reserved_path(*_: Any) -> None:
+        if hung:
+            time.sleep(1.)
+
+    usb.server.components['file_manager'].check_reserved_path = (
+        check_reserved_path)
+    usb.server.components['application'] = SimpleNamespace(
+        parse_endpoint=lambda path: path)
+    usb.server.is_verbose_enabled = lambda: False
+
+    async def fetch() -> Any:
+        app = tornado.web.Application(
+            [('/server/files/usb/(.*)', FileRequestHandler,
+              {'path': str(usb.root)})], server=usb.server)
+        sock, port = bind_unused_port()
+        http = HTTPServer(app)
+        http.add_sockets([sock])
+        client = AsyncHTTPClient(force_instance=True)
+        try:
+            return await client.fetch(
+                f'http://127.0.0.1:{port}/server/files/usb/Demo/part.gcode',
+                raise_error=False)
+        finally:
+            client.close()
+            http.stop()
+
+    response, held = asyncio.run(_with_ticks(fetch()))
+    assert held < .2
+    if hung:
+        assert response.code == 504
+    else:
+        assert response.code == 200
+        assert response.body == (usb.root / 'Demo/part.gcode').read_bytes()

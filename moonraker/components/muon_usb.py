@@ -9,9 +9,11 @@ import os
 import re
 import shutil
 import stat
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, BinaryIO, Dict, List
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Dict, List, Optional
 
 from ..common import RequestType
 from ..utils.exceptions import ServerError
@@ -28,6 +30,23 @@ NO_SPACE = "Not enough space on the printer"
 HEADROOM = 256 * 1024 * 1024
 MAX_FOLDER_ENTRIES = 2000
 MAX_TOTAL_FILES = 10000
+# A stick that is failing can take any time at all over one read. Nothing that
+# touches it runs on the event loop, and nothing waits longer than this for it.
+STICK_TIMEOUT = 10.
+NOT_ANSWERING = "The USB stick is not answering. Nothing was done."
+
+
+class _Watched:
+    """A file that notes when it was last read from."""
+
+    def __init__(self, source: BinaryIO, note: Callable[[], None]) -> None:
+        self.source = source
+        self.note = note
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.source.read(size)
+        self.note()
+        return data
 
 
 class MuonUSB:
@@ -36,6 +55,8 @@ class MuonUSB:
         self.root = Path(self.server.get_app_args()['data_path']) / 'usb'
         self.rejected = Path(config.get('rejected_path', '/run/muon-usb/rejected'))
         self._print_lock = asyncio.Lock()
+        # Its own threads, so a read that never returns holds up nothing else
+        self._threads = ThreadPoolExecutor(4, thread_name_prefix="muon-usb")
         self.cleanup_temporaries()
         self.ensure_root()
         for name in ('status', 'list', 'metadata', 'print'):
@@ -59,6 +80,19 @@ class MuonUSB:
                         follow_symlinks=False):
                     with contextlib.suppress(OSError):
                         os.unlink(entry.path)
+
+    async def run_in_thread(self, func: Callable[..., Any], *args: Any) -> Any:
+        """Run ``func``, which touches a stick, off the loop and not for ever."""
+        loop = asyncio.get_running_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(self._threads, func, *args), STICK_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise ServerError(NOT_ANSWERING, 504) from None
+
+    def check_gcode(self, path: str) -> None:
+        with self.open_gcode(path):
+            pass
 
     def is_stick(self, name: str) -> bool:
         # Only a real mountpoint is a stick; a leftover directory is not.
@@ -229,7 +263,27 @@ class MuonUSB:
             result['filament_type'] = filament[1].strip()
         return result
 
-    def copy(self, path: str) -> str:
+    async def copy_watched(self, path: str) -> str:
+        """``copy``, given up when the stick stops delivering.  A large file
+        may take as long as it likes while it moves."""
+        reading_since: List[Optional[float]] = [time.monotonic()]
+
+        def note(reading: bool = True) -> None:
+            reading_since[0] = time.monotonic() if reading else None
+
+        loop = asyncio.get_running_loop()
+        job = loop.run_in_executor(self._threads, self.copy, path, note)
+        while True:
+            done, _ = await asyncio.wait([job], timeout=min(1., STICK_TIMEOUT / 4))
+            if done:
+                return job.result()
+            since = reading_since[0]
+            if since is not None and time.monotonic() - since > STICK_TIMEOUT:
+                # The thread cannot be stopped; its result is nobody's
+                job.add_done_callback(lambda f: f.exception())
+                raise ServerError(NOT_ANSWERING, 504)
+
+    def copy(self, path: str, note: Callable[..., None] = lambda *_: None) -> str:
         fm = self.server.lookup_component('file_manager')
         gcodes = fm.get_directory('gcodes')
         if not gcodes:
@@ -253,9 +307,11 @@ class MuonUSB:
                 fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                              0o644, dir_fd=directory)
                 with os.fdopen(fd, 'wb') as output:
-                    shutil.copyfileobj(source, output)
+                    shutil.copyfileobj(_Watched(source, note), output)
                     output.flush()
+                    note(False)  # the printer's own disk now
                     os.fsync(output.fileno())
+                    note()
                     if output.tell() != before.st_size:
                         raise OSError('Incomplete USB read')
                 after = self.resolve(path).stat()
@@ -290,17 +346,15 @@ class MuonUSB:
 
     async def _handle_status(self, request: WebRequest) -> Dict[str, Any]:
         self.ensure_root()
-        return await self.server.get_event_loop().run_in_thread(self.status)
+        return await self.run_in_thread(self.status)
 
     async def _handle_list(self, request: WebRequest) -> Dict[str, Any]:
         self.ensure_root()
-        return await self.server.get_event_loop().run_in_thread(
-            self.listing, request.get_str('path'))
+        return await self.run_in_thread(self.listing, request.get_str('path'))
 
     async def _handle_metadata(self, request: WebRequest) -> Dict[str, Any]:
         self.ensure_root()
-        return await self.server.get_event_loop().run_in_thread(
-            self.metadata, request.get_str('path'))
+        return await self.run_in_thread(self.metadata, request.get_str('path'))
 
     async def _handle_print(self, request: WebRequest) -> Dict[str, Any]:
         async with self._print_lock:
@@ -310,11 +364,10 @@ class MuonUSB:
             klippy = self.server.lookup_component('klippy_connection')
             stops_before = getattr(klippy, 'stop_count', 0)
             try:
-                with self.open_gcode(path):
-                    pass
+                await self.run_in_thread(self.check_gcode, path)
             except OSError:
                 raise ServerError(REMOVED, 404)
-            filename = await self.server.get_event_loop().run_in_thread(self.copy, path)
+            filename = await self.copy_watched(path)
             self.check_ready()
             if getattr(klippy, 'stop_count', 0) != stops_before:
                 raise ServerError(
