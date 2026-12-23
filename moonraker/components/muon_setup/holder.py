@@ -127,8 +127,9 @@ def clean_live(value: Any) -> Optional[Dict[str, Any]]:
         if text is not None:
             raise ServerError(
                 "muon_setup: a password is not sent here, only its length", 400)
-        if isinstance(length, bool) or not isinstance(length, int) or not (
-            0 <= length <= LIVE_LENGTH_MAX
+        if length is not None and (
+            isinstance(length, bool) or not isinstance(length, int)
+            or not 0 <= length <= LIVE_LENGTH_MAX
         ):
             raise ServerError(
                 f"muon_setup: 'length' must be 0 to {LIVE_LENGTH_MAX}", 400)
@@ -259,6 +260,9 @@ class Holder:
         #: What the holder's page shows. Only ever here: not in the document.
         self._live: Optional[Dict[str, Any]] = None
         self._live_sent = float("-inf")
+        #: The person has the same characters on the phone and on the printer
+        #: (POST .../driver/compare). Ends with the holder.
+        self.compared = False
         self._timers: Dict[str, asyncio.TimerHandle] = {}
 
     # ------------------------------------------------------------------
@@ -633,6 +637,10 @@ class Holder:
         if not self._is_holder(device):
             return self._held(doc)
         self._renew(doc["driver"], time.time(), device)
+        if value is not None and not self.compared:
+            # "Somebody is typing": how much stays out until the person has
+            # compared the characters.
+            value = dict(value, length=None)
         if value != self._live:
             self._live = value
             wait = self._live_sent + LIVE_GAP - self.clock()

@@ -934,16 +934,16 @@ def test_fast_typing_is_bundled_and_the_last_letter_is_always_shown():
         h.setup.holder.clock = time.monotonic
         token = (await claim(h, IPHONE))["driver_token"]
         h.server.events.clear()
-        for length in range(1, 21):
+        for typed in range(1, 21):
             await live(h, token, {
-                "step": "network", "field": "password", "length": length})
+                "step": "network", "field": "network", "text": "x" * typed})
         await asyncio.sleep(0.2)
-        shown = [s["live"]["length"] for s in Listener("panel").hears(h)]
+        shown = [len(s["live"]["text"]) for s in Listener("panel").hears(h)]
         assert shown[0] == 1 and shown[-1] == 20 and len(shown) <= 4
     run(go())
 
 
-def test_a_password_is_never_taken_only_its_length(caplog):
+def test_a_password_is_never_taken_only_that_somebody_types_it(caplog):
     caplog.set_level(logging.DEBUG)
 
     async def go():
@@ -955,11 +955,15 @@ def test_a_password_is_never_taken_only_its_length(caplog):
         assert refused.value.status_code == 400
         assert PSK not in str(refused.value)
         assert (await h.get())["live"] is None
-        await live(h, token, {"step": "network", "field": "password",
-                              "length": 21, "choice": "Home"})
-        shown = (await h.get())["live"]
-        assert shown["length"] == 21 and shown["text"] is None
-        assert shown["choice"] == "Home"
+        # With a length or without: until the characters are compared the
+        # screen is told that somebody types, not how much.
+        for length in ({}, {"length": None}, {"length": 21}):
+            answer = await live(h, token, dict(
+                length, step="network", field="password", choice="Home"))
+            assert answer["ok"]
+            assert (await h.get())["live"] == {
+                "step": "network", "field": "password", "text": None,
+                "length": None, "choice": "Home"}
         assert PSK not in json.dumps(h.server.events, default=str)
     run(go())
     assert PSK not in caplog.text
@@ -972,8 +976,9 @@ def test_a_password_is_never_taken_only_its_length(caplog):
     {"step": "name", "field": "psk", "text": "x"},
     {"step": "name", "field": "name", "text": "x" * 33},
     {"step": "name", "field": "name", "text": 5},
-    {"step": "network", "field": "password"},
     {"step": "network", "field": "password", "length": 65},
+    {"step": "network", "field": "password", "length": -1},
+    {"step": "network", "field": "password", "length": "21"},
     {"step": "network", "field": "password", "length": True},
     {"step": "network", "choice": "x" * 65},
 ])
