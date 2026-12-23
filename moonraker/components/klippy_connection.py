@@ -109,11 +109,6 @@ STOP_COMMANDS = frozenset({
     "RESTART", "FIRMWARE_RESTART", "CANCEL_AND_CLOSE",
     "NOZZLE_WIPE_SMART_STOP",
 })
-# Heater commands that are a stop when their target is 0, by the parameter
-# that sets it. Left out, the target is 0 in Klipper too.
-HEATER_TARGET_PARAM = {
-    "M104": "S", "M140": "S", "SET_HEATER_TEMPERATURE": "TARGET",
-}
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
 PY_EXEC_KEY = "klippy_connection.executable"
@@ -964,56 +959,40 @@ def is_stop_script(script: str) -> bool:
     """True for a script that is never refused (KAN-2304): one that holds an
     emergency stop anywhere, or whose every command only stops. Anything that
     cannot be read as such is not a stop, so it is counted like any other."""
-    commands = []
+    lines = []
     for line in script.split("\n"):
-        words = _command_words(line)
-        if not words:
+        line = _NUMBERED.sub("", line.split(";", 1)[0].strip().upper())
+        if not line:
             continue
-        if _is_emergency_stop(words):
+        if _is_emergency_stop(line):
             return True
-        commands.append(words)
-    if not commands:
+        lines.append(line)
+    if not lines:
         return False
-    return all(_only_stops(words) for words in commands)
+    return all(_only_stops(line) for line in lines)
 
 
-def _command_words(line: str) -> List[str]:
-    # As Klipper reads a line: no comment, no line number, no checksum.
-    line = line.split(";", 1)[0].split("*", 1)[0].strip().upper()
-    words = line.split()
-    if words and words[0][:1] == "N" and words[0][1:].isdigit():
-        words = words[1:]
-    return words
+_NUMBERED = re.compile(r"^N\d+\s*")
+# Heaters set to 0, in the one plain form each: anything more (another
+# value, a quote, a checksum) is counted like any other script.
+_HEATER_OFF = re.compile(
+    r"^(M104|M140)(\s+(S0+(\.0*)?|T\d+))*$"
+    r"|^SET_HEATER_TEMPERATURE(\s+(HEATER=[A-Z0-9_]+|TARGET=0+(\.0*)?))*$"
+)
 
 
-def _is_emergency_stop(words: List[str]) -> bool:
-    # Klipper reads "M 112" as M112 too, so the spaces go before comparing.
-    joined = "".join(words)
+def _is_emergency_stop(line: str) -> bool:
+    # Wider than Klipper on purpose ("M112*33", and "M 112", which Klipper
+    # rejects): a line read as a stop is only ever sent, never refused.
+    joined = "".join(line.split("*", 1)[0].split())
     return joined.startswith("M112") and not joined[4:5].isdigit()
 
 
-def _only_stops(words: List[str]) -> bool:
-    command = words[0]
-    if command in STOP_COMMANDS:
+def _only_stops(line: str) -> bool:
+    words = line.split("*", 1)[0].split()
+    if words and words[0] in STOP_COMMANDS:
         return True
-    param = HEATER_TARGET_PARAM.get(command)
-    if param is None:
-        return False
-    if any(q in word for word in words for q in "'\""):
-        # Klipper splits quoted values its own way: not read as a stop.
-        return False
-    target = "0"
-    for word in words[1:]:
-        if command == "SET_HEATER_TEMPERATURE":
-            key, sep, value = word.partition("=")
-            if sep and key == param:
-                target = value
-        elif word.startswith(param):
-            target = word[len(param):]
-    try:
-        return float(target) == 0.
-    except ValueError:
-        return False
+    return _HEATER_OFF.match(line) is not None
 
 
 # Basic KlippyRequest class, easily converted to dict for json encoding

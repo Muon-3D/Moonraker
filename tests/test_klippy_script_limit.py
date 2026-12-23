@@ -201,7 +201,8 @@ STOPS = [
     "CANCEL_PRINT ; stop now",
     "G1 X10\nM112",
     "M112\nG28",
-    # Klipper reads all of these as an emergency stop.
+    # Klipper reads these as an emergency stop ("M 112" it rejects; read as
+    # a stop anyway, it is only ever sent, never refused).
     "N10 M112",
     "M112*33",
     "N10 M112*33",
@@ -251,6 +252,13 @@ NOT_STOPS = [
     'M104 S0 "S200"',
     "_CANCEL_M600",
     "FILAMENT_INSERT_CANCEL",
+    # Klipper heats each of these to 200.
+    "M104 S0 *S200",
+    "M104 S0*S200",
+    "M104 S0 #S200",
+    "M104 S0 X1S200",
+    "M104 S0 1S200",
+    "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0 TARGET=200",
 ]
 
 
