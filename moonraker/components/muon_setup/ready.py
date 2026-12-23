@@ -35,7 +35,7 @@ BUSY_PRINT_STATES = ("printing", "paused")
 
 
 def register(setup: MuonSetup) -> None:
-    setup.server.register_endpoint(
+    setup.register_endpoint(
         "/server/muon/setup/ready", ["POST"],
         lambda webreq: handle_ready(setup, webreq))
     setup.server.register_event_handler(

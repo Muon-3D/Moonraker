@@ -82,7 +82,7 @@
       "printer": {"owner": "account", "email": "sam@example.com", "entry": "open"},
       "caller": {"kind": "home"},
       "get": {
-        "owner": {"kind": "account", "email": "sam@example.com"},
+        "owner": {"kind": "account"},
         "entry": "open",
         "you": {"level": "signed-out-guest", "role": "operator", "trusted": false, "principal": "anyone at home"},
         "ways": {"email": {"on": false}, "link": {"on": false}, "password": {"on": false}, "approve": {"on": false}},
@@ -98,7 +98,7 @@
       "printer": {"owner": "account", "email": "sam@example.com", "entry": "open"},
       "caller": {"kind": "gateway", "level": "signed-in-guest", "role": "viewer", "home": false, "principal": "acct:jo@example.com"},
       "get": {
-        "owner": {"kind": "account", "email": "sam@example.com"},
+        "owner": {"kind": "account"},
         "entry": "open",
         "you": {"level": "signed-in-guest", "role": "viewer", "trusted": false, "principal": "acct:jo@example.com"},
         "ways": {"email": {"on": false}, "link": {"on": false}, "password": {"on": false}, "approve": {"on": false}},
@@ -108,5 +108,17 @@
       },
       "capabilities": {"read": "allowed", "emergency_stop": "allowed", "print": "refused", "protection": "refused"}
     }
-  ]
+  ],
+  "forOtherCallers": {
+    "why": "What GET /server/muon/link, its start and cancel, and steps.remote of muon_setup answer a caller who is not the owner or an admin. `linked` says whether the printer is linked; `account` is empty either way.",
+    "link": [
+      {"name": "linked", "stored": {"phase": "linked", "account": "sam@example.com", "connected": true}, "answer": {"phase": "linked", "account": "", "connected": true, "linked": true}},
+      {"name": "unlinked", "stored": {"phase": "unlinked"}, "answer": {"phase": "unlinked", "account": "", "linked": false}},
+      {"name": "offer", "stored": {"phase": "offer", "account": "sam@example.com", "authority": "Muon3D", "fingerprint": "3f9a51c207de8b14"}, "answer": {"phase": "offer", "account": "", "authority": "Muon3D", "fingerprint": "3f9a51c207de8b14", "linked": false}}
+    ],
+    "setupRemote": [
+      {"name": "linked", "stored": {"status": "done", "mode": "cloud", "account": "sam@example.com", "link": {"phase": "linked", "account": "sam@example.com", "connected": true}, "error": null}, "answer": {"status": "done", "mode": "cloud", "account": "", "link": {"phase": "linked", "account": "", "connected": true, "linked": true}, "error": null, "linked": true}},
+      {"name": "unlinked", "stored": {"status": "pending", "mode": null, "link": null, "error": null}, "answer": {"status": "pending", "mode": null, "link": null, "error": null, "account": "", "linked": false}}
+    ]
+  }
 }
