@@ -1376,6 +1376,9 @@ class FileManager:
             if e.status_code == 403:
                 raise self.server.error(
                     "File is loaded, upload not permitted", 403)
+        # A stop or cancel from here on calls off "start the print"
+        klippy = self.server.lookup_component("klippy_connection", None)
+        stops_before = getattr(klippy, "stop_count", 0)
         finfo = await self._process_uploaded_file(upload_info)
         await self.gcode_metadata.parse_metadata(
             upload_info['filename'], finfo).wait()
@@ -1400,7 +1403,7 @@ class FileManager:
         queued: bool = False
         if upload_info['start_print']:
             user: Optional[UserInfo] = upload_info.get("user")
-            if can_start:
+            if can_start and getattr(klippy, "stop_count", 0) == stops_before:
                 kapis: APIComp = self.server.lookup_component('klippy_apis')
                 try:
                     await kapis.start_print(upload_info['filename'], user=user)

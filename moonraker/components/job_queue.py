@@ -126,6 +126,9 @@ class JobQueue:
             if not can_print or self.queue_state != "loading":
                 self._set_queue_state("paused")
                 return
+            # A stop or cancel from here on calls this job off
+            klippy = self.server.lookup_component("klippy_connection", None)
+            stops_before = getattr(klippy, "stop_count", 0)
             try:
                 if self.job_transition_gcode and need_transition:
                     await kapis.run_gcode(self.job_transition_gcode)
@@ -135,6 +138,9 @@ class JobQueue:
                         self._set_queue_state("paused")
                         raise self.server.error(
                             "Queue State Changed during Transition Gcode")
+                if getattr(klippy, "stop_count", 0) != stops_before:
+                    raise self.server.error(
+                        "A stop or cancel arrived before the job was started")
                 self._set_queue_state("starting")
                 await kapis.start_print(
                     filename, wait_klippy_started=True, user=job.user

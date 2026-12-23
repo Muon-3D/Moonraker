@@ -306,6 +306,9 @@ class MuonUSB:
         async with self._print_lock:
             self.check_ready()
             path = request.get_str('path')
+            # A stop or cancel from here on calls the print off
+            klippy = self.server.lookup_component('klippy_connection')
+            stops_before = getattr(klippy, 'stop_count', 0)
             try:
                 with self.open_gcode(path):
                     pass
@@ -313,6 +316,10 @@ class MuonUSB:
                 raise ServerError(REMOVED, 404)
             filename = await self.server.get_event_loop().run_in_thread(self.copy, path)
             self.check_ready()
+            if getattr(klippy, 'stop_count', 0) != stops_before:
+                raise ServerError(
+                    'Print not started: a stop or cancel arrived while the file '
+                    'was being copied.', 409)
             await self.server.lookup_component('klippy_apis').start_print(filename)
             return {'filename': filename}
 

@@ -452,6 +452,38 @@ def test_octoprint_other_commands_are_sent_one_by_one(
         "emergency_stop" if c == "M112" else c for c in commands]
 
 
+def test_a_stop_during_an_upload_calls_off_its_print(tmp_path: Any) -> None:
+    printer = _Printer(tmp_path)
+
+    async def no_postprocessor(path: str) -> None:
+        pass
+
+    printer.guard._invoke_preprocessor = no_postprocessor  # type: ignore
+    staged = tmp_path / "staged"
+    printer.make_file(staged, MiB)
+    write_marker = printer.guard._write_marker
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+
+        def stopped_while_writing(path: str) -> str:
+            asyncio.run_coroutine_threadsafe(
+                printer.request("emergency_stop"), loop).result(5.)
+            return write_marker(path)
+
+        printer.guard._write_marker = stopped_while_writing  # type: ignore
+        fm = _file_manager(printer)
+        printer.server.components["klippy_connection"] = printer.klippy
+        result = await fm.finalize_upload({
+            "filename": "a.gcode", "tmp_file_path": str(staged),
+            "print": "true"})
+        assert result["print_started"] is False
+
+    asyncio.run(run())
+    assert printer.sent == ["emergency_stop"]
+    assert (printer.root / "a.gcode").exists()
+
+
 @pytest.mark.parametrize("content", [
     b"", b"G28", b"G28\n", b"G28\nG1 X1\n\n", b"A" * 9000,
     b"; muon-safety-pass v1 sha256=" + b"0" * 64 + b" tag=" + b"0" * 64 + b"\n",
