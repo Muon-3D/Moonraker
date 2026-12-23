@@ -142,8 +142,6 @@ class Action:
     read: bool = False
     #: Only from the home network, at any level.
     home_only: bool = False
-    #: With home_only: a connection over Bluetooth will do too.
-    or_bluetooth: bool = False
     #: Jack, 2026-10-05 (access-model 2.4): a trusted device, which holds the
     #: admin level, may do this one from away too.
     admin_from_away: bool = False
@@ -477,8 +475,6 @@ class Principal:
     identified: bool
     #: Gateway only: the token's `may_edit_calibration` claim (KAN-9561).
     may_edit_calibration: bool = False
-    #: Gateway only: a paired client whose connection started on Bluetooth.
-    bluetooth: bool = False
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -548,8 +544,7 @@ def _bluetooth_principal(
             BLUETOOTH, f"bluetooth:{name}", SIGNED_OUT_GUEST, VIEWER, False,
             False,
         )
-    return dataclasses.replace(
-        _gateway_principal(user), home=False, bluetooth=True)
+    return dataclasses.replace(_gateway_principal(user), home=False)
 
 
 def _is_password_user(user: Any) -> bool:
@@ -731,29 +726,12 @@ GCODE_MOTION = frozenset((
 ))
 
 #: WHO MAY ANSWER the question a waiting print start asks, "Is the plate
-#: empty?" (KAN-13018). The one place that decides it:
-#:   "print"               whoever may start a print, from anywhere.
-#:   "at_printer_or_home"  the printer's own screen, or whoever may start a
-#:                         print and is on the printer's own network (its
-#:                         hotspot included) or connected over Bluetooth. Not
-#:                         from away. Where a gateway caller is, is what
-#:                         muon-link said when it opened the connection.
-#:   "panel_only"          the printer's own screen and nobody else.
+#: empty?" (KAN-13018): whoever may start a print. The one place that says so.
 CONFIRM_START_ACTION = "print"
 #: The ways to answer: this server's endpoint and Klipper's own behind it.
 CONFIRM_START_ENDPOINTS = frozenset((
     "/printer/print/confirm", "m1_machine/confirm_start",
 ))
-
-
-
-def confirm_start_action() -> Action:
-    if CONFIRM_START_ACTION == "at_printer_or_home":
-        # The print row with its level and its settings, but not from away
-        return dataclasses.replace(
-            ACTIONS["print"], home_only=True, or_bluetooth=True)
-    return ACTIONS[CONFIRM_START_ACTION]
-
 
 _TRADITIONAL = re.compile(r"[GMT]\d+(\.\d+)?", re.IGNORECASE)
 _EXTENDED = re.compile(r"[A-Z_][A-Z0-9_]*", re.IGNORECASE)
@@ -878,7 +856,7 @@ def classify(
     args = args or {}
     method = getattr(request_type, "name", None)
     if endpoint in CONFIRM_START_ENDPOINTS:
-        return (confirm_start_action(),)
+        return (ACTIONS[CONFIRM_START_ACTION],)
     if not endpoint.startswith("/"):
         return _klippy_actions(endpoint, args)
     if endpoint == "/server/aux/proxy":
@@ -1016,11 +994,10 @@ def decide_action(
         )
     if action.home_only and not principal.home and not (
         action.admin_from_away and principal.level >= ADMIN
-    ) and not (action.or_bluetooth and principal.bluetooth):
+    ):
         return Decision(
             False, action.name,
-            "it can be done only from the printer's home network"
-            + (" or over Bluetooth" if action.or_bluetooth else ""), required,
+            "it can be done only from the printer's home network", required,
         )
     if principal.level < required:
         return Decision(
