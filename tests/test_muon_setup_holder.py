@@ -30,8 +30,8 @@ from moonraker.utils import redact
 from moonraker.utils.exceptions import ServerError
 
 from muon_setup_fakes import (
-    FakeConfig, FakeMuonLink, Harness, JoinScript, fresh_aux, request, run,
-    state_with
+    GATEWAY_IP, HOTSPOT_IP, LAN_IP, PANEL_IP, FakeConfig, FakeMuonLink,
+    Harness, JoinScript, fresh_aux, request, run, state_with, user
 )
 
 PSK = "correct horse battery"
@@ -49,6 +49,7 @@ def _reset():
     muon_floor.set_setup_complete_source(None)
     yield
     muon_floor.set_setup_complete_source(None)
+    muon_floor.set_first_press_source(None)
     policy.set_state(None)
 
 
@@ -79,15 +80,18 @@ async def claim(h: Harness, who: Dict[str, Any], kind: str = "bluetooth",
     args = dict(who)
     if token is not None:
         args["driver_token"] = token
+    kw.setdefault("device", who["client_id"])
     return await h.post("/driver", args, kind=kind, **kw)
 
 
 async def skip_network(h: Harness, token: Optional[str] = None,
-                       kind: str = "bluetooth", **args: Any) -> Dict[str, Any]:
+                       kind: str = "bluetooth", device: str = "",
+                       **args: Any) -> Dict[str, Any]:
     if token is not None:
         args["driver_token"] = token
     return await h.post(
-        "/skip", dict(args, rev=h.doc["rev"], step="network"), kind=kind)
+        "/skip", dict(args, rev=h.doc["rev"], step="network"), kind=kind,
+        device=device)
 
 
 def code(answer: Dict[str, Any]) -> Optional[str]:
@@ -247,17 +251,22 @@ def test_the_holder_survives_a_restart_of_the_printer():
 # Older clients, and the printer's own screen
 # --------------------------------------------------------------------------
 
-def test_older_clients_work_among_themselves_as_before():
+def test_older_clients_take_over_from_each_other_until_a_step_is_done():
     async def go():
         h = await printer()
         first = await claim(h, OLD_APP)
         assert first["ok"] and "driver_token" not in first
         assert first["state"]["driver"]["device"] is None
-        assert (await skip_network(h))["ok"]
         second = await claim(h, OLD_PAGE, kind="hotspot")
         assert second["state"]["driver"]["client_id"] == "old-2"
+        # Older clients leave their id out of their writes.
+        assert (await skip_network(h, kind="hotspot", device="old-2"))["ok"]
         assert (await h.post("/goto", {
-            "rev": h.doc["rev"], "step": "network"}, kind="lan"))["ok"]
+            "rev": h.doc["rev"], "step": "network"}, kind="hotspot",
+            device="old-2"))["ok"]
+        assert code(await claim(h, OLD_APP)) == "ask_at_printer"
+        assert code(await skip_network(
+            h, kind="lan", device="x")) == "ask_at_printer"
     run(go())
 
 
@@ -278,12 +287,12 @@ def test_an_older_client_that_carries_on_after_a_quiet_one_is_the_holder():
         h = await printer()
         token = (await claim(h, IPHONE))["driver_token"]
         h.clock.now += 31
-        taken = await skip_network(h, client_id="old-1")
+        taken = await skip_network(h, device="old-1", client_id="old-1")
         assert taken["ok"]
         assert taken["state"]["driver"]["client_id"] == "old-1"
         assert (await h.post("/goto", {
             "rev": h.doc["rev"], "step": "network", "client_id": "old-1",
-        }, kind="bluetooth"))["ok"]
+        }, kind="bluetooth", device="old-1"))["ok"]
         assert code(await skip_network(h, token)) == "held"
         assert code(await claim(h, IPHONE, token=token)) == "held"
     run(go())
@@ -532,7 +541,9 @@ def test_not_me_after_setup_until_the_first_press_or_print():
         await h.setup.drain()
         assert done["state"]["state"] == "complete"
         assert done["state"]["can_turn_away"] is True
-        if after == "print":
+        if after.startswith("print"):
+            muon_floor.note_print_start("/printer/print/start", None, {
+                "print here": PANEL_IP}.get(after, LAN_IP))
             await h.setup._on_print_started()
         elif after == "press":
             await h.post("/ready", {
@@ -542,10 +553,11 @@ def test_not_me_after_setup_until_the_first_press_or_print():
         await h.setup.drain()
         return dict(answer, cleared=("DELETE", "/setup/complete", None)
                     in h.aux.calls)
-    again = run(go("nothing"))
-    assert again["ok"] and again["state"]["state"] == "in_progress"
-    assert again["state"]["ask_first"] is True and again["cleared"]
-    for after in ("print", "press"):
+    for after in ("nothing", "print from elsewhere"):
+        again = run(go(after))
+        assert again["ok"] and again["state"]["state"] == "in_progress"
+        assert again["state"]["ask_first"] is True and again["cleared"]
+    for after in ("print here", "press"):
         late = run(go(after))
         assert code(late) == "invalid_step"
         assert late["state"]["can_turn_away"] is False
@@ -643,35 +655,66 @@ def test_no_answer_is_not_a_no():
     run(go())
 
 
-def test_one_question_at_a_time_and_a_pause_after_a_no():
+THIRD = dict(ANDROID, client_id="third", device="windows")
+FOURTH = dict(ANDROID, client_id="fourth", device="mac")
+
+
+def test_devices_are_asked_about_in_the_order_they_came():
     async def go():
         h = await printer()
         asked = await asking(h)
-        third = dict(ANDROID, client_id="third", device="windows")
-        waits = await claim(h, third, kind="lan")
+        waits = await claim(h, THIRD, kind="lan")
         assert code(waits) == "busy"
         assert waits["error"]["detail"]["op"] == "ask"
+        assert waits["error"]["detail"]["place"] == 1
         assert waits["state"]["ask"]["device"] == "android"
-        await h.post("/driver/answer", {
+        fourth = await claim(h, FOURTH, kind="lan")
+        assert fourth["error"]["detail"]["place"] == 2
+        no = await h.post("/driver/answer", {
             "id": asked["error"]["detail"]["id"], "allow": False})
-        paused = await claim(h, third, kind="lan")
-        assert code(paused) == "busy"
-        assert 0 < paused["error"]["detail"]["retry_in"] <= 60
-        h.clock.now += 61
-        assert code(await claim(h, third, kind="lan")) == "ask_at_printer"
+        # Only the refused one is out; the next is asked about at once.
+        assert no["state"]["ask"]["device"] == "windows"
+        token = waits["driver_token"]
+        assert code(await claim(
+            h, THIRD, kind="lan", token=token)) == "ask_at_printer"
+        assert (await claim(h, FOURTH, kind="lan", token=fourth[
+            "driver_token"]))["error"]["detail"]["place"] == 1
+        yes = await h.post("/driver/answer", {
+            "id": no["state"]["ask"]["id"], "allow": True})
+        assert yes["state"]["driver"]["device"] == "windows"
+        assert yes["state"]["ask"] is None
+        assert (await skip_network(h, token, kind="lan"))["ok"]
+        assert code(await claim(h, FOURTH, kind="lan")) == "held"
     run(go())
 
 
-def test_an_answer_that_got_lost_is_given_again_to_the_same_connection_only():
+def test_a_device_that_left_the_line_is_not_asked_about():
+    async def go():
+        h = await printer()
+        asked = await asking(h)
+        await claim(h, THIRD, kind="lan")
+        h.clock.now += 20
+        fourth = await claim(h, FOURTH, kind="lan")
+        h.clock.now += 15
+        await claim(h, FOURTH, kind="lan", token=fourth["driver_token"])
+        no = await h.post("/driver/answer", {
+            "id": asked["error"]["detail"]["id"], "allow": False})
+        assert no["state"]["ask"]["device"] == "mac"
+    run(go())
+
+
+def test_an_answer_that_got_lost_is_given_again_to_the_same_device_only():
     async def go():
         h = await printer()
         await claim(h, IPHONE)
         await h.post("/driver/turn_away", {})
-        first = await claim(h, ANDROID, ble_code="F6QTDH")
-        again = await claim(h, ANDROID, ble_code="F6QTDH")
+        first = await claim(h, ANDROID)
+        again = await claim(h, ANDROID)
         assert code(again) == "ask_at_printer"
         assert again["error"]["detail"]["id"] == first["error"]["detail"]["id"]
-        assert code(await claim(h, ANDROID, ble_code="ABCDEF")) == "busy"
+        assert again["driver_token"] != first["driver_token"]
+        # The same client id from anywhere else is somebody else.
+        assert code(await claim(h, ANDROID, device="x")) == "busy"
         assert code(await claim(h, ANDROID, kind="lan")) == "busy"
         await h.post("/driver/answer", {
             "id": first["error"]["detail"]["id"], "allow": True})
@@ -996,33 +1039,436 @@ LINK_CODE = {"phase": "code", "code": "482913", "expires_at": 4102444800,
              "url": "https://control.muon3d.com/link?code=482913"}
 
 
+async def linking(kind: str, finished: bool = False):
+    """The iPhone asks for the account link, during setup or after it."""
+    link = FakeMuonLink([{"phase": "unlinked"}])
+
+    async def start() -> Dict[str, Any]:
+        link.last = dict(LINK_CODE)
+        return dict(LINK_CODE)
+    link.start = start  # type: ignore[method-assign]
+    h = await printer(
+        link=link, network={"status": "done", "internet": True},
+        name={"status": "done"}, update={"status": "hidden"})
+    h.setup._live["clock"]["synced"] = True
+    token = (await claim(h, IPHONE, kind=kind))["driver_token"]
+    if finished:
+        await h.post("/finish", {
+            "driver_token": token, "rev": h.doc["rev"]}, kind=kind)
+        assert (await h.get())["driver"] is None
+        token = (await claim(h, IPHONE, kind=kind))["driver_token"]
+    asked = await h.post("/remote", {
+        "driver_token": token, "rev": h.doc["rev"], "mode": "cloud"},
+        kind=kind, device="iphone-1")
+    assert asked["ok"], asked["error"]
+    return h, token, asked
+
+
+def code_in(state: Dict[str, Any]) -> Optional[str]:
+    return state["steps"]["remote"]["link"].get("code")
+
+
 @pytest.mark.parametrize("finished, kind", [
     (False, "bluetooth"), (False, "hotspot"), (False, "lan"), (True, "lan")])
 def test_the_phone_gets_the_code_itself_and_only_a_press_links(finished, kind):
     async def go():
-        link = FakeMuonLink()
-        h = await printer(
-            link=link, network={"status": "done", "internet": True},
-            name={"status": "done"}, update={"status": "hidden"})
-        h.setup._live["clock"]["synced"] = True
-        token = (await claim(h, IPHONE, kind=kind))["driver_token"]
-        mine = {"driver_token": token}
-        if finished:
-            await h.post("/finish", dict(mine, rev=h.doc["rev"]), kind=kind)
-        link.last = {"phase": "offer"}
-        link.queue = [LINK_CODE]
-
-        async def start() -> Dict[str, Any]:
-            return dict(LINK_CODE)
-        link.start = start  # type: ignore[method-assign]
-        asked = await h.post(
-            "/remote", dict(mine, rev=h.doc["rev"], mode="cloud"), kind=kind)
-        assert asked["ok"], asked["error"]
-        state = await h.get(kind=kind)
-        assert state["steps"]["remote"]["link"]["code"] == "482913"
-        assert state["steps"]["remote"]["status"] == "pending"
+        h, token, asked = await linking(kind, finished)
+        assert code_in(asked["state"]) == "482913"
+        # It asks again with its token, which also renews its claim.
+        again = await claim(h, IPHONE, kind=kind, token=token)
+        assert code_in(again["state"]) == "482913"
+        assert code_in(await h.get()) == "482913"
+        assert again["state"]["steps"]["remote"]["status"] == "pending"
         # No route of setup confirms the link: that is a press at the printer.
         assert not [path for path in h.server.endpoints if "confirm" in path]
+    run(go())
+
+
+@pytest.mark.parametrize("finished, kind", [
+    (False, "bluetooth"), (False, "hotspot"), (False, "lan"), (True, "lan")])
+def test_a_second_phone_never_gets_the_code(finished, kind):
+    """It reads, listens, claims, starts and guesses, as the public client id
+    of the first phone too, turned away or not."""
+    async def go():
+        h, token, _ = await linking(kind, finished)
+        muon_link = MuonLink(FakeConfig(h.server))
+        h.server.components["muon_setup"] = h.setup
+
+        async def call(method: str, path: str) -> Dict[str, Any]:
+            return dict(LINK_CODE)
+        muon_link.call = call  # type: ignore[method-assign]
+        for thief in (ANDROID, dict(ANDROID, client_id="iphone-1"), OLD_APP,
+                      dict(OLD_APP, client_id="iphone-1")):
+            for by in ("lan", "hotspot") + (
+                () if finished else ("bluetooth",)
+            ):
+                seen = [
+                    await h.get(kind=by),
+                    await claim(h, thief, kind=by, device="thief"),
+                    await claim(h, thief, kind=by, device="thief",
+                                token="0" * 32),
+                    await h.post("/remote", {
+                        "rev": h.doc["rev"], "mode": "cloud"}, kind=by,
+                        device="thief"),
+                    Listener(by).hears(h),
+                    await h.server.endpoints["/server/muon/link"][1](
+                        request(by, "/server/muon/link", method="GET",
+                                device="thief")),
+                ]
+                assert "482913" not in json.dumps(seen)
+        # The one that sets up reads it at the same place with its token.
+        phase = await h.server.endpoints["/server/muon/link"][1](request(
+            kind, "/server/muon/link", {"driver_token": token}, method="GET",
+            device="iphone-1"))
+        assert phase["code"] == "482913"
+        if not finished:
+            await h.post("/driver/turn_away", {})
+            late = [await claim(h, IPHONE, kind=kind, token=token),
+                    await h.get(kind=kind)]
+            assert "482913" not in json.dumps(late)
+    run(go())
+
+
+# --------------------------------------------------------------------------
+# A second phone that misbehaves
+# --------------------------------------------------------------------------
+
+def test_the_client_id_is_told_only_to_the_device_it_belongs_to():
+    async def go():
+        h = await printer()
+        answer = await claim(h, IPHONE)
+        assert answer["state"]["driver"]["client_id"] == "iphone-1"
+        own = await h.call("bluetooth", "/server/muon/setup", method="GET",
+                           device="iphone-1")
+        assert own["driver"]["client_id"] == "iphone-1"
+        for kind in ("panel", "bluetooth", "lan", "hotspot"):
+            assert "iphone-1" not in json.dumps(await h.get(kind=kind))
+            assert "iphone-1" not in json.dumps(Listener(kind).hears(h))
+        assert "iphone-1" not in json.dumps(await claim(h, ANDROID))
+    run(go())
+
+
+def test_the_client_id_of_another_device_opens_nothing():
+    """Guessed or overheard: from another connection it is another device."""
+    async def go():
+        for who in (IPHONE, OLD_APP):
+            h = await printer()
+            token = (await claim(h, who)).get("driver_token")
+            assert (await skip_network(
+                h, token, device=who["client_id"]))["ok"]
+            fake = dict(ANDROID, client_id=who["client_id"])
+            for kind in ("bluetooth", "lan"):
+                assert code(await claim(
+                    h, fake, kind=kind, device="thief")) == "held"
+                assert code(await skip_network(
+                    h, kind=kind, device="thief", app_setup=1,
+                    client_id=who["client_id"])) == "held"
+                assert code(await h.post(
+                    "/driver/release", {"client_id": who["client_id"]},
+                    kind=kind, device="thief")) == "held"
+            # Nor when the first one is quiet: a step is done, so it is asked.
+            h.clock.now += 31
+            assert code(await claim(
+                h, fake, device="thief")) == "ask_at_printer"
+    run(go())
+
+
+def test_a_no_to_an_impostor_does_not_turn_the_real_phone_away():
+    async def go():
+        h = await printer()
+        token = (await claim(h, IPHONE))["driver_token"]
+        await skip_network(h, token)
+        h.clock.now += 31
+        asked = await claim(
+            h, dict(ANDROID, client_id="iphone-1"), device="thief")
+        await h.post("/driver/answer", {
+            "id": asked["error"]["detail"]["id"], "allow": False})
+        assert (await claim(h, IPHONE, token=token))["ok"]
+    run(go())
+
+
+def test_a_turned_away_phone_with_a_new_name_is_still_turned_away():
+    async def go():
+        h = await printer()
+        await claim(h, IPHONE)
+        await h.post("/driver/turn_away", {})
+        for again in (dict(ANDROID, client_id="fresh"), dict(
+                OLD_APP, client_id="fresh")):
+            assert code(await claim(
+                h, again, device="iphone-1")) == "turned_away"
+    run(go())
+
+
+def test_one_phone_cannot_fill_the_line():
+    async def go():
+        h = await printer()
+        await asking(h)
+        for n in range(20):
+            flood = await claim(h, dict(ANDROID, client_id=f"flood-{n}"),
+                                device="flood")
+            assert flood["error"]["detail"]["place"] == 1
+        second = await claim(h, THIRD, kind="lan")
+        assert second["error"]["detail"]["place"] == 2
+        for n in range(20):
+            full = await claim(h, dict(ANDROID, client_id=f"many-{n}"),
+                               device=f"many-{n}")
+        assert code(full) == "busy"
+        assert full["error"]["detail"]["place"] is None
+        assert len(h.setup.holder._waiting) == holder_mod.WAITING_MAX
+    run(go())
+
+
+def test_once_a_step_is_done_everybody_else_is_asked_about():
+    async def go():
+        h = await printer()
+        token = (await claim(h, IPHONE))["driver_token"]
+        assert (await h.get())["ask_first"] is False
+        await skip_network(h, token)
+        assert (await h.get())["ask_first"] is True
+        h.clock.now += 3000
+        assert code(await claim(h, ANDROID)) == "ask_at_printer"
+        assert code(await skip_network(h, device="x")) == "ask_at_printer"
+        # Not the one that did it, also after the printer's screen had it.
+        await h.post("/driver", {"kind": "panel", "client_id": "screen"})
+        h.clock.now += 31
+        assert (await claim(h, IPHONE, token=token))["ok"]
+    run(go())
+
+
+# --------------------------------------------------------------------------
+# The six characters on the screen
+# --------------------------------------------------------------------------
+
+def test_the_screen_shows_the_holders_characters_whoever_speaks():
+    async def go():
+        h = await printer()
+
+        async def speaks(device: str, six: str) -> Any:
+            await h.call("bluetooth", "/server/muon/setup", method="GET",
+                         device=device, ble_code=six)
+            return (await h.get())["nearby"]
+        # Nobody sets up yet: the first one heard, not the last.
+        assert await speaks("iphone-1", "AAAAAA") == {"code": "AAAAAA"}
+        assert await speaks("thief", "BBBBBB") == {"code": "AAAAAA"}
+        await claim(h, ANDROID, ble_code="CCCCCC")
+        assert (await h.get())["nearby"] == {"code": "CCCCCC"}
+        assert await speaks("thief", "BBBBBB") == {"code": "CCCCCC"}
+        # The same phone on a new connection.
+        assert await speaks("android-1", "DDDDDD") == {"code": "DDDDDD"}
+    run(go())
+
+
+def test_a_question_shows_the_asking_phones_characters():
+    async def go():
+        h = await printer()
+        await claim(h, IPHONE, ble_code="AAAAAA")
+        await h.post("/driver/turn_away", {})
+        await claim(h, ANDROID, ble_code="BBBBBB")
+        await h.call("bluetooth", "/server/muon/setup", method="GET",
+                     device="iphone-1", ble_code="AAAAAA")
+        state = await h.get()
+        assert state["ask"]["code"] == "BBBBBB"
+        assert state["nearby"] == {"code": "BBBBBB"}
+        # A phone on a network has none.
+        await h.post("/driver/answer", {
+            "id": state["ask"]["id"], "allow": False})
+        await claim(h, THIRD, kind="lan")
+        state = await h.get()
+        assert state["ask"]["code"] is None and state["nearby"] is None
+    run(go())
+
+
+# --------------------------------------------------------------------------
+# Until somebody has pressed at the printer
+# --------------------------------------------------------------------------
+
+TRUSTED = user(["network"])
+MEMBER = GatewayUser(
+    "muon-link:0123456789abcdef", "", source="muon_gateway",
+    principal="device:abcd", access_level="admin", access_role="operator",
+    access_home=True)
+WAYS = [(LAN_IP, TRUSTED), (HOTSPOT_IP, TRUSTED), (GATEWAY_IP, MEMBER),
+        (BLUETOOTH, MEMBER)]
+OPEN_EARLY = [
+    ("emergency_stop", RequestType.POST),
+    ("/server/muon/setup", RequestType.GET),
+    ("/server/muon/setup/driver", RequestType.POST),
+    ("/server/muon/identity", RequestType.GET),
+    ("/server/info", RequestType.GET),
+]
+CLOSED_EARLY = [
+    ("gcode/script", RequestType.POST),
+    ("/printer/print/start", RequestType.POST),
+    ("gcode/firmware_restart", RequestType.POST),
+    ("/server/files/list", RequestType.GET),
+    ("/server/job_queue/start", RequestType.POST),
+    ("/api/printer/command", RequestType.POST),
+    ("/server/aux/wifi/connect", RequestType.POST),
+    ("/machine/reboot", RequestType.POST),
+    ("emergency_stop", RequestType.GET),
+]
+
+
+async def reached(endpoint: str, rtype: RequestType, ip: Any, who: Any) -> bool:
+    async def handler(webreq: Any) -> str:
+        return "ok"
+    APIDefinition._cache.pop(endpoint, None)
+    api = APIDefinition.create(
+        endpoint, ["GET", "POST"], handler,
+        is_remote=not endpoint.startswith("/"))
+    try:
+        return await api.request({}, rtype, None, ip, who) == "ok"
+    except ServerError as refused:
+        assert refused.status_code == 403
+        return False
+    finally:
+        APIDefinition._cache.pop(endpoint, None)
+
+
+async def new_printer(**kw: Any) -> Harness:
+    h = Harness(**kw)
+    muon_floor.set_first_press_source(h.setup.pressed_for_floor)
+    muon_floor.set_setup_complete_source(h.setup.complete_for_floor)
+    await h.start()
+    return h
+
+
+async def all_ways(h: Harness) -> None:
+    """Every way reaches setup and the stop, and nothing else."""
+    assert (await h.get())["needs_press"] is True
+    for ip, who in WAYS:
+        for endpoint, rtype in OPEN_EARLY:
+            assert await reached(endpoint, rtype, ip, who) or (
+                ip == BLUETOOTH and endpoint in (
+                    "/server/muon/identity", "/server/info")), (endpoint, ip)
+        for endpoint, rtype in CLOSED_EARLY:
+            assert not await reached(endpoint, rtype, ip, who), (endpoint, ip)
+    # The printer itself is never held.
+    for endpoint, rtype in CLOSED_EARLY[:3]:
+        assert await reached(endpoint, rtype, PANEL_IP, None)
+
+
+@pytest.mark.parametrize("kind", ["bluetooth", "hotspot", "lan"])
+def test_finish_without_a_press_opens_nothing(kind):
+    async def go():
+        h = await new_printer()
+        await all_ways(h)
+        token = (await claim(h, IPHONE, kind=kind))["driver_token"]
+        mine = {"driver_token": token}
+        assert (await h.post("/language", dict(
+            mine, rev=h.doc["rev"], code="en"), kind=kind))["ok"]
+        assert (await h.post("/finish", dict(
+            mine, rev=h.doc["rev"]), kind=kind))["ok"]
+        await h.setup.drain()
+        assert h.doc["state"] == "complete"
+        await all_ways(h)
+        # Nor does a restart.
+        again = await new_printer(stored=h.stored())
+        await all_ways(again)
+        assert (await again.post("/press", {}))["state"]["needs_press"] is False
+        for ip, who in WAYS[:3]:
+            for endpoint, rtype in CLOSED_EARLY[:4]:
+                assert await reached(endpoint, rtype, ip, who), endpoint
+    run(go())
+
+
+@pytest.mark.parametrize("press", [
+    "language", "set up here", "check", "let it", "account"])
+def test_any_press_of_setup_opens_the_printer(press):
+    async def go():
+        link = FakeMuonLink([])
+        h = await new_printer()
+        h.with_muon_link(link)
+        h.setup.holder.clock = Clock()
+        token = (await claim(h, IPHONE))["driver_token"]
+        if press == "language":
+            await h.post("/language", {"rev": h.doc["rev"], "code": "en"})
+        elif press == "set up here":
+            await h.post("/driver", {"kind": "panel", "client_id": "screen"})
+        elif press == "check":
+            for step in ("language", "network", "name", "update", "remote"):
+                h.doc["steps"][step]["status"] = "done"
+            h.setup.advance()
+            assert (await h.post("/ready", {
+                "rev": h.doc["rev"], "item": "load_filament",
+                "action": "confirm"}))["ok"]
+        elif press == "let it":
+            await h.post("/language", {
+                "rev": h.doc["rev"], "code": "en", "driver_token": token},
+                kind="bluetooth")
+            h.setup.holder.clock.now += 31
+            asked = await claim(h, ANDROID)
+            assert (await h.get())["needs_press"] is True
+            await h.post("/driver/answer", {
+                "id": asked["error"]["detail"]["id"], "allow": True})
+        else:
+            link.last = {"phase": "linked", "account": "a@example.com"}
+            await h.setup.refresh_live()
+        assert (await h.get())["needs_press"] is False
+        assert await reached(
+            "gcode/script", RequestType.POST, LAN_IP, TRUSTED)
+    run(go())
+
+
+@pytest.mark.parametrize("route, body", [
+    ("/driver/turn_away", {}), ("/driver/answer", None)])
+def test_turning_a_device_away_does_not_open_the_printer(route, body):
+    async def go():
+        h = await new_printer()
+        h.setup.holder.clock = Clock()
+        token = (await claim(h, IPHONE))["driver_token"]
+        args = body
+        if args is None:
+            await h.post("/language", {
+                "rev": h.doc["rev"], "code": "en", "driver_token": token},
+                kind="bluetooth")
+            h.setup.holder.clock.now += 31
+            asked = await claim(h, ANDROID)
+            args = {"id": asked["error"]["detail"]["id"], "allow": False}
+        assert (await h.post(route, args))["ok"]
+        await all_ways(h)
+    run(go())
+
+
+def test_a_printer_in_use_stays_open_after_the_update():
+    async def go():
+        done = state_with(language=LANGUAGE)
+        done["state"] = "complete"
+        chosen_here = state_with(language=LANGUAGE)
+        by_phone = state_with(language=dict(LANGUAGE, source="hotspot"))
+        answers = []
+        for stored in (done, chosen_here, by_phone):
+            h = await new_printer(stored=stored)
+            answers.append((await h.get())["needs_press"])
+        assert answers == [False, False, True]
+        # And one from before setup existed.
+        h = await new_printer(namespaces={
+            "fluidd": {"uiSettings": {"general": {}}}})
+        assert (await h.get())["needs_press"] is False
+    run(go())
+
+
+def test_a_reset_printer_waits_for_a_press_again():
+    async def go():
+        h = await new_printer(stored=state_with(language=LANGUAGE))
+        assert (await h.get())["needs_press"] is False
+        await h.post("/reset", {})
+        await all_ways(h)
+    run(go())
+
+
+def test_before_the_press_only_setup_is_announced():
+    async def go():
+        h = await new_printer()
+        state = h.setup.public_state()
+        for kind in ("lan", "hotspot"):
+            connection = Listener(kind)
+            assert policy.filter_notification(
+                "gcode_response", ["x"], connection) is None
+            assert policy.filter_notification(
+                "muon_setup_changed", [state], connection) is not None
+        assert policy.filter_notification(
+            "gcode_response", ["x"], Listener("panel")) == ["x"]
     run(go())
 
 

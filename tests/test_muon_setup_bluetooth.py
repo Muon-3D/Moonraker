@@ -543,7 +543,7 @@ class TestNearby:
             assert result["state"]["nearby"] is None
             assert all(c["nearby"] is None for c in changes_since(h, mark))
             await h.setup.drain()
-            assert h.setup._nearby is None
+            assert not h.setup._nearby
             assert h.setup._nearby_timer is None
             # A reset does not bring back the code from before it.
             await h.post("/reset", {})
@@ -557,7 +557,7 @@ class TestNearby:
             state = await h.call("bluetooth", "/server/muon/setup",
                                  method="GET", ble_code=CODE)
             assert state["nearby"] is None
-            assert h.setup._nearby is None
+            assert not h.setup._nearby
             assert changes_since(h, mark) == []
         run(go())
 

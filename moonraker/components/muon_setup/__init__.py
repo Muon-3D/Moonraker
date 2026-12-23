@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import logging
 import os
 import re
@@ -101,6 +102,10 @@ NEARBY_TTL = 20.0
 
 #: A migration signal that cannot say yet (01 §7), as distinct from "no".
 UNSURE = "unsure"
+
+def origin_digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()[:32]
+
 
 Handler = Callable[["WriteContext"], Awaitable[Optional[Dict[str, Any]]]]
 OpRunner = Callable[["OpHandle"], Awaitable[None]]
@@ -218,10 +223,10 @@ class MuonSetup:
         self.database = self.server.lookup_component("database")
         self.database.register_local_namespace(NAMESPACE, forbidden=True)
         self.server.register_notification("muon_setup:muon_setup_changed")
-        # KAN-429: a remote connection is sent the state without the link
-        # code and url, as _handle_get answers a remote read.
+        # KAN-429, KAN-13115: each connection is sent the state as it may see
+        # it, as answers to requests are.
         muon_access_policy.register_notification_filter(
-            caller.CHANGED_NOTIFICATION, caller.filter_changed_notification)
+            caller.CHANGED_NOTIFICATION, self._filter_changed)
 
         #: The stored document. None until the migration check has decided
         #: what this printer is (see _startup).
@@ -280,14 +285,23 @@ class MuonSetup:
         self._stations_route = True
         self._clock_from_phone = False
         self._closed = False
-        #: KAN-436: the code from the latest Bluetooth request that carried
-        #: one, and when it came (`nearby_clock`, injectable for tests).
-        self._nearby: Optional[Dict[str, Any]] = None
+        #: KAN-436: the codes of the Bluetooth connections heard lately, by
+        #: connection: {code, seen} (`nearby_clock`, injectable for tests).
+        #: The first one is shown while nobody sets the printer up.
+        self._nearby: Dict[str, Dict[str, Any]] = {}
+        self._first_nearby: Optional[str] = None
         self._nearby_timer: Optional[asyncio.TimerHandle] = None
         self.nearby_clock: Callable[[], float] = time.monotonic
         # KAN-436: muon_floor holds a phone on Bluetooth to the setup routes
         # until setup is complete, and asks this component when it is.
         muon_floor.set_setup_complete_source(self.complete_for_floor)
+        # KAN-13115: and whether somebody has pressed at the printer yet.
+        muon_floor.set_first_press_source(self.pressed_for_floor)
+        # The next print was asked for at the printer (can_turn_away).
+        self._start_asked_here = False
+        muon_floor.set_print_start_sink(self._note_print_start)
+        self.server.register_event_handler(
+            "job_state:started", self._on_print_started)
 
         #: Hooks for the step packages. `hide_when_current[step](doc)` decides
         #: whether a step is hidden at the moment it becomes current (01 §2);
@@ -310,6 +324,7 @@ class MuonSetup:
         reg("/server/muon/setup/driver/answer", ["POST"], self._handle_answer)
         reg("/server/muon/setup/driver/live", ["POST"], self._handle_live)
         reg("/server/muon/setup/show", ["POST"], self._handle_show)
+        reg("/server/muon/setup/press", ["POST"], self._handle_press)
         reg("/server/muon/setup/goto", ["POST"], self._handle_goto)
         reg("/server/muon/setup/skip", ["POST"], self._handle_skip)
         reg("/server/muon/setup/finish", ["POST"], self._handle_finish)
@@ -323,8 +338,6 @@ class MuonSetup:
         for step_module in (language, clock, name, update, ready, network,
                             remote):
             step_module.register(self)
-        self.server.register_event_handler(
-            "job_state:started", self._on_print_started)
 
     # ------------------------------------------------------------------
     # Startup, migration and shutdown
@@ -337,7 +350,10 @@ class MuonSetup:
         """Every muon_setup route answers through here, so that the state is
         shaped for the caller."""
         async def answer(webreq: WebRequest) -> Any:
-            return caller.answer_for(await handler(webreq), webreq)
+            result = await handler(webreq)
+            device = self.device(webreq, caller.caller_kind(webreq))
+            return caller.answer_for(
+                result, webreq, lambda state: self.holder.view(state, device))
 
         self.server.register_endpoint(path, verbs, answer)
 
@@ -384,11 +400,13 @@ class MuonSetup:
             self.read_only_version = stored.get("version")
             doc = model.migrated_document(manifest.item_ids(self.manifest))
             doc["steps"]["language"]["source"] = None
+            holder.note_stored(doc)
             self.doc = doc
             self._resolved.set()
             return
         doc = copy.deepcopy(stored)
         changed = model.reconcile_ready_items(doc, manifest.item_ids(self.manifest))
+        changed = holder.note_stored(doc) or changed
         op = doc.get("op")
         if op is not None:
             handler = self.boot_op_handlers.get(op.get("kind"))
@@ -446,6 +464,7 @@ class MuonSetup:
                     doc = model.migrated_document(ids)
                 else:
                     doc = model.new_document(ids)
+                holder.note_stored(doc)
                 self.doc = doc
                 await self._persist()
                 self._resolved.set()
@@ -559,6 +578,10 @@ class MuonSetup:
         self._closed = True
         if muon_floor._setup_complete_source == self.complete_for_floor:
             muon_floor.set_setup_complete_source(None)
+        if muon_floor._first_press_source == self.pressed_for_floor:
+            muon_floor.set_first_press_source(None)
+        if muon_floor._print_start_sink == self._note_print_start:
+            muon_floor.set_print_start_sink(None)
         self.holder.close()
         if self._nearby_timer is not None:
             self._nearby_timer.cancel()
@@ -675,7 +698,8 @@ class MuonSetup:
         public["capabilities"] = dict(live["capabilities"])
         # Key order as in 02 §6, for anyone reading a dump.
         order = ("version", "rev", "state", "cursor", "driver", "ask_first",
-                 "ask", "turned_away", "show", "can_turn_away", "live",
+                 "ask", "turned_away", "show", "can_turn_away",
+                 "needs_press", "live",
                  "nearby", "op",
                  "printer", "hotspot", "clock", "region", "capabilities",
                  "card_dismissed", "steps")
@@ -745,16 +769,19 @@ class MuonSetup:
         a Bluetooth phone held to the setup routes."""
         return self.doc is not None and self.doc["state"] == "complete"
 
+    def pressed_for_floor(self) -> bool:
+        """For muon_floor.check_first_press: whether somebody has pressed at
+        the printer since it was new. Not known yet is not pressed."""
+        return self.doc is not None and holder.pressed(self.doc)
+
     def classify(self, webreq: WebRequest) -> str:
-        """The caller's kind (02 §3). A `bluetooth` caller's code also
-        refreshes `nearby` here, so every muon_setup request counts: the
-        state read, the options, the driver claim and every write, over
-        HTTP or the websocket."""
+        """The caller's kind (02 §3). A `bluetooth` caller's code is also
+        noted here, so every muon_setup request counts: the state read, the
+        options, the driver claim and every write, over HTTP or the
+        websocket."""
         kind = caller.caller_kind(webreq)
         if kind == caller.BLUETOOTH:
-            code = caller.ble_code(webreq)
-            if code is not None:
-                self._note_nearby(code)
+            self._note_nearby(self.device(webreq, kind))
         return kind
 
     def authorise(self, webreq: WebRequest, allowed: FrozenSet[str]) -> str:
@@ -860,6 +887,8 @@ class MuonSetup:
                 return self.envelope(err)
             if self.doc != before or ctx.changed:
                 self.holder.took(device, ctx.now)
+                if kind == caller.PANEL:
+                    holder.access(self.doc)["pressed"] = True
                 if self.doc["state"] == "new":
                     self.doc["state"] = "in_progress"
                 try:
@@ -880,16 +909,54 @@ class MuonSetup:
         if not (isinstance(client_id, str) and _CLIENT_ID_RE.match(client_id)):
             client_id = None
         code = caller.ble_code(webreq) if kind == caller.BLUETOOTH else None
-        return holder.Device(
-            kind, args, client_id, (str(webreq.get_ip_address()), code))
+        origin, proven = self.origin_of(
+            kind, webreq.get_ip_address(), webreq.get_current_user())
+        return holder.Device(kind, args, client_id, origin, proven, code)
 
-    def other_device_error(self, webreq: WebRequest) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def origin_of(kind: str, ip: Any, user: Any) -> Tuple[Optional[str], bool]:
+        """The connection a request came on, as a digest, and whether it is
+        proven to be one device: muon-link names each one by its own key. On
+        a network it is the address."""
+        name = str(getattr(user, "username", "") or "")
+        if kind in (caller.BLUETOOTH, caller.REMOTE):
+            if not name.startswith(caller.GATEWAY_USER_PREFIX):
+                return None, False
+            return origin_digest(name), True
+        if kind in caller.PANEL_ONLY:
+            return origin_digest("printer"), True
+        return (None if ip is None else origin_digest(str(ip))), False
+
+    def _filter_changed(self, data: Any, connection: Any) -> Any:
+        kind = caller.connection_kind(connection)
+        origin, proven = self.origin_of(
+            kind, getattr(connection, "ip_addr", None),
+            getattr(connection, "user_info", None))
+        device = holder.Device(kind, {}, None, origin, proven)
+        return caller.filter_changed_notification(
+            data, connection, lambda state: self.holder.view(state, device))
+
+    def holds_setup(self, username: str) -> bool:
+        """For muon_gateway: whether the device muon-link names like this is
+        the one that sets the printer up."""
+        return self.holder.is_setup_holder(origin_digest(username))
+
+    def other_device_error(
+        self, webreq: WebRequest, link: bool = False
+    ) -> Optional[Dict[str, Any]]:
         """Why this caller may not change setup because of another device, or
         None. For the writes that do not go through write()."""
         if self.doc is None or self.read_only_version is not None:
             return None
         kind = caller.caller_kind(webreq)
-        return self.holder.refusal(self.device(webreq, kind))
+        return self.holder.refusal(self.device(webreq, kind), link)
+
+    def sees_link_code(self, webreq: WebRequest) -> bool:
+        """For muon_link: the printer's own screen, and requests that carry
+        the holder's token."""
+        kind = caller.caller_kind(webreq)
+        return kind in caller.PANEL_ONLY or self.holder.holds_token(
+            self.device(webreq, kind))
 
     def advance(self) -> None:
         """Move the cursor on, hiding steps that are not wanted when they come
@@ -991,13 +1058,9 @@ class MuonSetup:
     # ------------------------------------------------------------------
 
     async def _handle_get(self, webreq: WebRequest) -> Dict[str, Any]:
-        kind = self.authorise(webreq, caller.READ_STATE)
+        self.authorise(webreq, caller.READ_STATE)
         await self.wait_resolved(STARTUP_WAIT)
-        state = self.public_state()
-        if caller.withholds_link_secrets(kind, self.is_complete()):
-            # KAN-429: a remote read gets remote.link without code and url.
-            state = caller.without_link_secrets(state)
-        return state
+        return self.public_state()
 
     async def _handle_options(self, webreq: WebRequest) -> Dict[str, Any]:
         self.authorise(webreq, caller.READ)
@@ -1057,6 +1120,9 @@ class MuonSetup:
             caller.require(kind, caller.WRITE, self.is_complete())
             result = self.holder.claim(
                 self.device(webreq, kind), surface, time.time())
+            if kind == caller.PANEL and not holder.pressed(self.doc):
+                holder.access(self.doc)["pressed"] = True
+                result = result._replace(changed=True)
             if result.changed:
                 await self._persist()
                 self._notify()
@@ -1191,15 +1257,34 @@ class MuonSetup:
         await self.cancel_op(("region_apply", "join"))
         await network.cancel_cleanup(self, ssid, forget)
 
-    async def _on_print_started(self, *args: Any) -> None:
-        """The first print: what was set up is in use now."""
-        await self.settle_setup()
+    async def _handle_press(self, webreq: WebRequest) -> Dict[str, Any]:
+        """Somebody pressed the knob, for a screen that waits for just that
+        (`needs_press`)."""
+        self.begin(webreq, caller.PANEL_ONLY)
+        if not await self.wait_resolved(STARTUP_WAIT) or self.doc is None:
+            return self.envelope(model.error(
+                "aux_unavailable", "setup state is not ready yet"))
+        await self.note_press()
+        return self.envelope()
 
-    async def settle_setup(self) -> None:
+    def _note_print_start(self, here: bool) -> None:
+        self._start_asked_here = here
+
+    async def _on_print_started(self, *args: Any) -> None:
+        """A print that somebody at the printer started: what was set up is in
+        use now, so the last device stays (can_turn_away)."""
+        here, self._start_asked_here = self._start_asked_here, False
+        if here:
+            await self.note_press(settle=True)
+
+    async def note_press(self, settle: bool = False) -> None:
         async with self._lock:
             if self.doc is None or self.read_only_version is not None:
                 return
-            if holder.settle(self.doc):
+            changed = settle and holder.settle(self.doc)
+            if not holder.pressed(self.doc):
+                holder.access(self.doc)["pressed"] = changed = True
+            if changed:
                 await self._persist()
                 self._notify()
 
@@ -1207,20 +1292,41 @@ class MuonSetup:
     # `nearby`: a phone connecting over Bluetooth (ADR 0032 D7 "State")
     # ------------------------------------------------------------------
 
-    def _nearby_public(self) -> Optional[Dict[str, Any]]:
-        record = self._nearby
-        if record is None or self.nearby_clock() - record["seen"] >= NEARBY_TTL:
+    def _nearby_shown(self) -> Optional[Dict[str, Any]]:
+        """The code to show: the device's that is asked about, else the
+        holder's. While neither is there, the first one that was heard, for
+        as long as it is heard: never whoever spoke last."""
+        if self.doc is None:
             return None
-        return {"code": record["code"]}
+        decided, origin = self.holder.shown_origin(self.doc)
+        if not decided:
+            origin = self._first_nearby
+        record = self._nearby.get(origin) if origin is not None else None
+        if record is None or self._nearby_age(record) >= NEARBY_TTL:
+            return None
+        return record
 
-    def _note_nearby(self, code: str) -> None:
-        """A `bluetooth` request carried `code`. Announce it if `nearby`
-        changes; a repeat of the same code only moves the 20 s on, and is
-        not announced (like a driver renewal)."""
-        if self.is_complete():
+    def _nearby_age(self, record: Dict[str, Any]) -> float:
+        return self.nearby_clock() - record["seen"]
+
+    def _nearby_public(self) -> Optional[Dict[str, Any]]:
+        record = self._nearby_shown()
+        return None if record is None else {"code": record["code"]}
+
+    def _note_nearby(self, device: holder.Device) -> None:
+        """A `bluetooth` request came with its connection's code. Announce it
+        if `nearby` changes; a repeat of the same code only moves the 20 s
+        on, and is not announced (like a driver renewal)."""
+        if self.is_complete() or device.code is None or device.origin is None:
             return
         before = self._nearby_public()
-        self._nearby = {"code": code, "seen": self.nearby_clock()}
+        self._nearby = {
+            origin: record for origin, record in self._nearby.items()
+            if self._nearby_age(record) < NEARBY_TTL}
+        if self._first_nearby not in self._nearby:
+            self._first_nearby = device.origin
+        self._nearby[device.origin] = {
+            "code": device.code, "seen": self.nearby_clock()}
         self._arm_nearby_timer(NEARBY_TTL)
         if self._nearby_public() != before:
             self._notify()
@@ -1232,22 +1338,25 @@ class MuonSetup:
         self._nearby_timer = loop.call_later(delay, self._on_nearby_timer)
 
     def _on_nearby_timer(self) -> None:
-        """Clear `nearby` once NEARBY_TTL has passed since the last code, and
-        announce it: nothing else would tell the panel the phone has gone."""
+        """Forget the codes not heard for NEARBY_TTL, and say so: nothing else
+        would tell the panel that a phone has gone."""
         self._nearby_timer = None
-        record = self._nearby
-        if record is None or self._closed:
+        if not self._nearby or self._closed:
             return
-        remaining = record["seen"] + NEARBY_TTL - self.nearby_clock()
-        if remaining > 0:
-            self._arm_nearby_timer(remaining)
-            return
-        self._nearby = None
-        if not self.is_complete():
+        ages = {origin: self._nearby_age(record)
+                for origin, record in self._nearby.items()}
+        gone = [origin for origin, age in ages.items() if age >= NEARBY_TTL]
+        for origin in gone:
+            del self._nearby[origin]
+        if self._nearby:
+            self._arm_nearby_timer(NEARBY_TTL - max(
+                age for age in ages.values() if age < NEARBY_TTL))
+        if gone and not self.is_complete():
             self._notify()
 
     def _clear_nearby(self) -> None:
-        self._nearby = None
+        self._nearby = {}
+        self._first_nearby = None
         if self._nearby_timer is not None:
             self._nearby_timer.cancel()
             self._nearby_timer = None
@@ -1525,6 +1634,7 @@ class MuonSetup:
                 if waiting:
                     self._internal["wifi_to_forget"] = waiting
                 doc = model.new_document(manifest.item_ids(self.manifest))
+                holder.note_stored(doc)
                 doc["rev"] = old_rev + 1
                 self.doc = doc
                 self.holder.forget()

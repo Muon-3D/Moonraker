@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import ipaddress
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from moonraker import muon_floor
 from moonraker.common import RequestType, TransportType, UserInfo, WebRequest
 from moonraker.components import muon_setup as muon_setup_pkg
 from moonraker.components.muon_setup import MuonSetup
@@ -467,8 +469,23 @@ class FakeWebsocket:
         return TransportType.WEBSOCKET
 
 
-def user(groups: List[str], source: str = "moonraker") -> UserInfo:
-    return UserInfo("_TRUSTED_USER_", "", groups=groups, source=source)
+def user(groups: List[str], source: str = "moonraker",
+         name: str = "_TRUSTED_USER_") -> UserInfo:
+    return UserInfo(name, "", groups=groups, source=source)
+
+
+def phone_name(device: str) -> str:
+    """How muon_gateway names a device: by a digest of its own key."""
+    return "muon-link:" + hashlib.sha256(device.encode()).hexdigest()[:16]
+
+
+def address_of(kind: str, device: str) -> Any:
+    """The address a device has on this printer's network or hotspot."""
+    if not device:
+        return HOTSPOT_IP if kind == "hotspot" else LAN_IP
+    net = "10.42.0" if kind == "hotspot" else "192.168.1"
+    return ipaddress.ip_address(
+        f"{net}.{100 + hashlib.sha256(device.encode()).digest()[0] % 150}")
 
 
 GOOD_HEADERS = {"Host": "10.42.0.1", "Content-Type": "application/json"}
@@ -484,11 +501,14 @@ def request(
     method: str = "POST",
     ble_code: Optional[str] = None,
     response_sent: Optional[Any] = None,
+    device: str = "",
 ) -> WebRequest:
     """A WebRequest as Moonraker would build it for this kind of caller.
 
     `ble_code` adds the `X-Muon-Ble-Code` header muon-link's gateway sends on
     a Bluetooth connection (ADR 0032 D7), to whatever kind of caller this is.
+    `device` tells one phone from another: its key over Bluetooth, its address
+    on a network.
     """
     rtype = RequestType.POST if method == "POST" else RequestType.GET
     transport: Any = None
@@ -503,10 +523,12 @@ def request(
         http_headers = None
     ip, usr = {
         "panel": (PANEL_IP, user(["panel"])),
-        "hotspot": (HOTSPOT_IP, user(["network"])),
-        "lan": (LAN_IP, user(["network"])),
-        "remote": (GATEWAY_IP, user(["network"], source="muon_gateway")),
-        "bluetooth": (BLUETOOTH_IP, user(["network"], source="muon_gateway")),
+        "hotspot": (address_of("hotspot", device), user(["network"])),
+        "lan": (address_of("lan", device), user(["network"])),
+        "remote": (GATEWAY_IP, user(["network"], "muon_gateway",
+                                    phone_name(device))),
+        "bluetooth": (BLUETOOTH_IP, user(["network"], "muon_gateway",
+                                         phone_name(device))),
         "other": (OTHER_IP, None),
     }[kind]
     if kind == "panel" and headers is GOOD_HEADERS:
@@ -605,6 +627,9 @@ class Harness:
         opts = {"ready_manifest": "/nonexistent/ready.json"}
         opts.update(options or {})
         self.setup = MuonSetup(FakeConfig(self.server, opts))  # type: ignore[arg-type]
+        # The floor is one for the whole test run: a test that wants the first
+        # press rule sets it (KAN-13115).
+        muon_floor.set_first_press_source(None)
         #: Shorten join + poll timings in tests without touching production
         #: defaults.
         self.setup.join_timeout = 2.0

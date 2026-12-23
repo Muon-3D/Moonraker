@@ -281,7 +281,13 @@ class MuonGateway:
             )
             token = auth.get_oneshot_token(address, user)
             self.minted += 1
-            await self._reply(writer, {"token": token})
+            reply = {"token": token}
+            setup = self.server.lookup_component("muon_setup", None)
+            if address == BLUETOOTH_SENTINEL and setup is not None:
+                # KAN-13115: muon-link keeps a place over Bluetooth for the
+                # device that sets the printer up.
+                reply["setup_holder"] = setup.holds_setup(user.username)
+            await self._reply(writer, reply)
         except asyncio.TimeoutError:
             self.refused += 1
         except Exception:

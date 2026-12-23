@@ -566,6 +566,8 @@ class BridgeSocket(WebSocketHandler):
             self.cors_allowed = await auth.check_cors(origin)
         muon_floor.check_bluetooth(
             "/klippysocket", None, self.ip_addr, self.current_user)
+        muon_floor.check_first_press(
+            "/klippysocket", None, self.ip_addr, self.current_user)
         kconn: Klippy = self.server.lookup_component("klippy_connection")
         try:
             reader, writer = await kconn.open_klippy_connection()

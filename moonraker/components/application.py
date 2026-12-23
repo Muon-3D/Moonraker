@@ -1031,6 +1031,8 @@ def _check_file_access(
     ip_addr = parse_ip_address(request.remote_ip or "")
     try:
         muon_floor.check_bluetooth(endpoint, None, ip_addr, user)
+        muon_floor.check_first_press(
+            endpoint, None, ip_addr, user, request_type)
         muon_access_policy.check_access(
             endpoint, request_type, args, None, ip_addr, user,
         )

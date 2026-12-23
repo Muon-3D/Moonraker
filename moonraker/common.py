@@ -250,6 +250,11 @@ class APIDefinition:
         # the setup routes only, whatever muon-link let through.
         muon_floor.check_bluetooth(
             self.endpoint, transport, ip_addr, user, request_type)
+        # MUON, KAN-13115: until somebody has pressed at the printer once,
+        # the same holds on every way.
+        muon_floor.check_first_press(
+            self.endpoint, transport, ip_addr, user, request_type)
+        muon_floor.note_print_start(self.endpoint, transport, ip_addr)
         # MUON, SEC-8: the same convergence point, for the level the owner
         # chose. After the floor, so a floor surface keeps the floor's reason.
         muon_floor.check_protection(self.endpoint, transport, ip_addr, user)

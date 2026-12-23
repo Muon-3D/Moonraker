@@ -75,6 +75,9 @@ async def refresh(setup: MuonSetup) -> None:
         else:
             capable = (isinstance(status, dict)
                        and status.get("phase") != "unavailable")
+            if isinstance(status, dict) and status.get("phase") == "linked":
+                # Linking takes a press at the printer (LINK-3).
+                await setup.note_press()
     setup._live["capabilities"]["cloud_link"] = capable
     if _waiting(setup):
         _ensure_poller(setup)
@@ -118,6 +121,9 @@ async def handle_remote(
 ) -> Dict[str, Any]:
     async def handler(ctx: WriteContext) -> Optional[Dict[str, Any]]:
         doc = ctx.doc
+        refusal = setup.holder.refusal(ctx.device, link=True)
+        if refusal is not None:
+            return refusal
         if doc["state"] != "complete" and not model.reachable(doc, "remote"):
             return model.error("invalid_step", "the remote step is not open")
         step = doc["steps"]["remote"]
@@ -198,7 +204,7 @@ async def handle_cancel(
         # The same Level 1 check network/cancel makes (02 §3): at Level 1 the
         # LAN may not decline a link the panel started.
         caller.refuse_if_protected(kind, setup.doc["state"])
-        refusal = setup.other_device_error(webreq)
+        refusal = setup.other_device_error(webreq, link=True)
         if refusal is not None:
             return setup.envelope(refusal)
         doc = setup.doc
@@ -351,6 +357,7 @@ async def _linked(setup: MuonSetup, status: Dict[str, Any], generation: int) -> 
             link=copy.deepcopy(status), status="done",
             account=status.get("account"), error=None)
         holder.settle(doc)  # Somebody pressed at the printer (LINK-3).
+        holder.access(doc)["pressed"] = True
         if doc["state"] != "complete":
             setup.advance()
         await setup._commit()

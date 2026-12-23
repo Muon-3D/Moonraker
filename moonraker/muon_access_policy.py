@@ -1161,11 +1161,12 @@ def filter_notification(name: str, data: Any, connection: Any) -> Any:
         if data is None:
             return None
     current = _state
-    if (
-        current is not None
-        and muon_floor.bluetooth_setup_caller(
+    if name not in BLUETOOTH_NOTIFICATIONS and (
+        # KAN-13115: nobody has pressed at the printer yet.
+        muon_floor.awaits_first_press(
+            connection, getattr(connection, "ip_addr", None))
+        or current is not None and muon_floor.bluetooth_setup_caller(
             connection, connection.ip_addr, connection.user_info)
-        and name not in BLUETOOTH_NOTIFICATIONS
     ):
         # KAN-436: muon_floor refuses a Bluetooth phone a websocket while
         # setup is open; were one ever open, it hears muon_setup and no more.

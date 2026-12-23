@@ -35,7 +35,11 @@ def is_sensitive(name: Any) -> bool:
 def redact(value: Any) -> Any:
     """A copy with every sensitive field's value replaced, at any depth."""
     if isinstance(value, dict):
-        return {key: _redact_field(key, item) for key, item in value.items()}
+        # The account link's phase (muon_link, muon_setup): whoever has its
+        # code can use it.
+        secret = ("code", "url") if "phase" in value else ()
+        return {key: REDACTED if key in secret and item
+                else _redact_field(key, item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return type(value)(redact(item) for item in value)
     return value
@@ -44,10 +48,6 @@ def redact(value: Any) -> Any:
 def _redact_field(key: Any, item: Any) -> Any:
     if is_sensitive(key):
         return REDACTED
-    if key == "link" and isinstance(item, dict):
-        # The account link's phase (muon_setup): its code can be claimed.
-        return {name: REDACTED if name in ("code", "url") and value
-                else redact(value) for name, value in item.items()}
     if key == "body" and isinstance(item, str):
         # /server/aux/proxy forwards its `body` argument as a JSON string
         return redact_json_text(item)

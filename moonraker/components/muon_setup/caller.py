@@ -17,7 +17,8 @@ import ipaddress
 import re
 import socket
 from typing import (
-    TYPE_CHECKING, AbstractSet, Any, Iterable, List, Mapping, Optional, Set
+    TYPE_CHECKING, AbstractSet, Any, Callable, Iterable, List, Mapping,
+    Optional, Set
 )
 from urllib.parse import urlsplit
 
@@ -44,6 +45,8 @@ GATEWAY_SENTINEL = muon_floor.GATEWAY_SENTINEL
 #: asks for a Bluetooth one.
 BLUETOOTH_SENTINEL = muon_floor.BLUETOOTH_SENTINEL
 GATEWAY_USER_SOURCE = muon_floor.GATEWAY_USER_SOURCE
+#: How muon_gateway names the device a token is for: by its own key.
+GATEWAY_USER_PREFIX = "muon-link:"
 #: The hotspot's subnet: NetworkManager's shared mode on ap0.
 HOTSPOT_NET = ipaddress.ip_network("10.42.0.0/24")
 HOTSPOT_ADDRESS = "10.42.0.1"
@@ -154,15 +157,14 @@ def refuse_if_protected(kind: str, state: str) -> None:
 
 
 # --------------------------------------------------------------------------
-# KAN-429 (MR-5): the link code is not for remote readers.
+# KAN-429, KAN-13115: who is shown the account link's code.
 #
 # 02 §5.9 mirrors muon-link's LinkPhase into `steps.remote.link`, `code` and
-# `url` included: the hotspot phone, the LAN page and the panel show them,
-# and LINK-4 exists so the customer never has to type the code. Rule S5 also
-# lets a `remote` caller (the Iroh gateway) read setup state. It has no use
-# for a claimable code, and a read-only grant must not carry one, so a reader
-# with remote rights gets `remote.link` without them. Everything else in the
-# state, `phase` and `expires_at` included, is unchanged.
+# `url` included. The code can be used by whoever has it, so it goes to the
+# printer's own screen, and to the device that sets the printer up, in answers
+# to requests that carry its token (Holder.view). Every other reader, and every
+# notification to anybody but the screen, gets `remote.link` without them. The
+# rest of it, `phase` and `expires_at` included, is unchanged.
 # --------------------------------------------------------------------------
 
 LINK_SECRETS = ("code", "url")
@@ -170,20 +172,11 @@ LINK_SECRETS = ("code", "url")
 CHANGED_NOTIFICATION = "muon_setup_changed"
 
 
-#: Who is shown the code: the callers that may read the setup state, less
-#: `remote`. An allow-list, so a kind that may not read the state at all
-#: (`other`) is not sent the code on the notification either. Example: a
-#: Bluetooth websocket that logs in as an ordinary user after setup arrives
-#: from 192.0.2.2 without the gateway's token, which is `other`.
-LINK_SECRET_READERS = READ_STATE - {REMOTE}
-
-
-def withholds_link_secrets(kind: str, complete: bool) -> bool:
-    """Whether this caller gets `remote.link` without code and url: every
-    caller whose rights are not in LINK_SECRET_READERS, so `remote`, and
-    `bluetooth` once setup is complete. Pass `complete=True` when the state
-    is not known: the narrower side."""
-    return rights_of(kind, complete) not in LINK_SECRET_READERS
+def without_link_code(link: Any) -> Any:
+    """A link phase without its code and url. Never changes `link`."""
+    if not isinstance(link, dict) or not any(k in link for k in LINK_SECRETS):
+        return link
+    return {k: v for k, v in link.items() if k not in LINK_SECRETS}
 
 
 def without_link_secrets(state: Any) -> Any:
@@ -203,8 +196,7 @@ def without_link_secrets(state: Any) -> Any:
     out = dict(state)
     out_steps = dict(steps)  # type: ignore[arg-type]
     out_remote = dict(remote)  # type: ignore[arg-type]
-    out_remote["link"] = {
-        k: v for k, v in link.items() if k not in LINK_SECRETS}
+    out_remote["link"] = without_link_code(link)
     out_steps["remote"] = out_remote
     out["steps"] = out_steps
     return out
@@ -246,14 +238,17 @@ def without_live(state: Any) -> Any:
     return dict(state, live=None)
 
 
-def answer_for(result: Any, webreq: WebRequest) -> Any:
+def answer_for(
+    result: Any, webreq: WebRequest,
+    view: Callable[[Any], Any] = lambda state: state,
+) -> Any:
     """A muon_setup answer, a state or an envelope around one, shaped for
-    this caller."""
-    if caller_kind(webreq) not in LIVE_READERS and isinstance(result, dict):
+    this caller. `view` is Holder.view for the device behind it."""
+    if isinstance(result, dict):
         if isinstance(result.get("state"), dict):
-            result = dict(result, state=without_live(result["state"]))
-        else:
-            result = without_live(result)
+            result = dict(result, state=view(result["state"]))
+        elif "steps" in result:
+            result = view(result)
     if muon_access_policy.caller_sees_owner_contact(
         webreq.get_subscribable(), webreq.get_ip_address(),
         webreq.get_current_user(),
@@ -264,35 +259,34 @@ def answer_for(result: Any, webreq: WebRequest) -> Any:
     return without_owner_account(result)
 
 
-def filter_changed_notification(data: Any, connection: Any) -> Any:
+def filter_changed_notification(
+    data: Any, connection: Any,
+    view: Callable[[Any], Any] = lambda state: state,
+) -> Any:
     """muon_setup_changed as one connection may be sent it.
 
     Registered with muon_access_policy.register_notification_filter, which
     websockets.notify_clients runs for every connection. The payload is
-    `[state]`. Whether setup is complete comes from that state: anything but
-    an explicit "new" or "in_progress" counts as complete, the narrower side
-    for a `bluetooth` connection, as is_complete() does for a request.
+    `[state]`. `view` is Holder.view for the device behind the connection; a
+    connection carries no token, so the account link's code goes to the
+    printer's own screen only.
     """
     if not isinstance(data, (list, tuple)) or not data:
         return data
     state = data[0]
     if not isinstance(state, dict):
         return data
-    complete = state.get("state") not in ("new", "in_progress")
-    trimmed = state
-    kind = connection_kind(connection)
-    if kind not in LIVE_READERS:
-        if isinstance(state, LiveState):
-            return None
-        trimmed = without_live(trimmed)
-    if withholds_link_secrets(kind, complete):
-        trimmed = without_link_secrets(trimmed)
+    if isinstance(state, LiveState) and (
+        connection_kind(connection) not in LIVE_READERS
+    ):
+        return None
+    trimmed = view(state)
     if not muon_access_policy.caller_sees_owner_contact(
         connection, getattr(connection, "ip_addr", None),
         getattr(connection, "user_info", None),
     ):
         trimmed = without_owner_account(trimmed)
-    if trimmed is state:
+    if trimmed == state:
         return data
     return [trimmed, *data[1:]]
 
