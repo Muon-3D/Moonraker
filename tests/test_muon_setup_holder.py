@@ -119,7 +119,7 @@ def test_two_devices_claim_in_the_same_second_and_exactly_one_gets_it():
 
 
 @pytest.mark.parametrize("route, body", [
-    ("/language", {"value": "de"}),
+    ("/language", {"code": "de"}),
     ("/clock", {"epoch_ms": 1790251200000}),
     ("/timezone", {"tz": "Europe/London"}),
     ("/network", {"kind": "wifi", "ssid": "Home", "psk": PSK}),
@@ -140,7 +140,7 @@ def test_another_device_can_look_but_not_change_anything(route, body, kind):
         mine = (await claim(h, IPHONE))["driver_token"]
         if route == "/clock" and kind == "lan":
             pytest.skip("the clock is only taken from the hotspot side")
-        before = await h.get()
+        before = await h.get(kind=kind)
         for extra in ({}, {"driver_token": "0" * 32}):
             answer = await h.post(
                 route, dict(body, rev=h.doc["rev"], **extra), kind=kind)
@@ -217,7 +217,7 @@ def test_release_frees_the_printer_at_once_and_changes_no_step():
     async def go():
         h = await printer()
         token = (await claim(h, IPHONE))["driver_token"]
-        steps = (await h.get())["steps"]
+        steps = (await h.get(kind="bluetooth"))["steps"]
         assert code(await h.post(
             "/driver/release", {}, kind="lan")) == "held"
         freed = await h.post(
@@ -303,7 +303,7 @@ def test_a_language_chosen_at_the_printer_keeps_no_phone_out():
         h = Harness()
         await h.start()
         chosen = await h.post(
-            "/language", {"rev": h.doc["rev"], "value": "de"}, kind="panel")
+            "/language", {"rev": h.doc["rev"], "code": "de"}, kind="panel")
         assert chosen["state"]["driver"]["kind"] == "panel"
         assert chosen["state"]["driver"]["lapsed"] is True
         assert (await claim(h, IPHONE))["ok"]
@@ -391,7 +391,7 @@ def test_nobody_to_turn_away():
 async def _join(h: Harness, token: str, ssid: str) -> Dict[str, Any]:
     return await h.post("/network", {
         "rev": h.doc["rev"], "kind": "wifi", "ssid": ssid, "psk": PSK,
-        "region": "DE", "driver_token": token}, kind="bluetooth")
+        "driver_token": token}, kind="bluetooth")
 
 
 def test_not_me_during_a_join_leaves_no_wifi_behind_and_keeps_a_saved_one():
@@ -421,7 +421,9 @@ def test_not_me_during_a_join_leaves_no_wifi_behind_and_keeps_a_saved_one():
 def _joined_printer_aux(script: JoinScript) -> Any:
     aux = fresh_aux()
     aux.routes.update(script.routes())
-    aux.routes[("GET", "/wifi/uplink")] = {"internet": True}
+    aux.routes[("GET", "/wifi/uplink")] = {
+        "kind": "wifi", "ssid": "Home", "addresses": ["192.168.1.37"],
+        "internet": True}
     return aux
 
 
@@ -433,7 +435,7 @@ async def _wait_joined(h: Harness) -> None:
     assert h.doc["steps"]["network"]["kind"] == "wifi", h.doc["steps"]
 
 
-def test_not_me_after_a_join_forgets_what_the_device_added(monkeypatch):
+def test_not_me_after_a_join_forgets_what_the_device_added():
     async def go(saved: bool):
         script = JoinScript(saved=["Home"] if saved else [])
         h = await printer(aux=_joined_printer_aux(script))
@@ -474,6 +476,7 @@ def test_not_me_takes_back_a_name_of_the_device_but_not_one_from_the_knob():
     async def go(kind: str) -> Any:
         h = await printer(network={"status": "skipped"})
         h.aux.friendly_name = "Workshop"
+        h.db.namespaces["muon"] = {"friendly_name": "Workshop"}
         token = (await claim(h, IPHONE))["driver_token"]
         named = await h.post(
             "/name", {"rev": h.doc["rev"], "name": "Bob",
@@ -1109,6 +1112,7 @@ def test_another_device_cannot_start_or_stop_the_account_link():
         h = await printer()
         token = (await claim(h, IPHONE))["driver_token"]
         link = MuonLink(FakeConfig(h.server))
+        h.server.components["muon_setup"] = h.setup
         calls: List[str] = []
 
         async def call(method: str, path: str) -> Dict[str, Any]:

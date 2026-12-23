@@ -44,6 +44,10 @@ def redact(value: Any) -> Any:
 def _redact_field(key: Any, item: Any) -> Any:
     if is_sensitive(key):
         return REDACTED
+    if key == "link" and isinstance(item, dict):
+        # The account link's phase (muon_setup): its code can be claimed.
+        return {name: REDACTED if name in ("code", "url") and value
+                else redact(value) for name, value in item.items()}
     if key == "body" and isinstance(item, str):
         # /server/aux/proxy forwards its `body` argument as a JSON string
         return redact_json_text(item)
