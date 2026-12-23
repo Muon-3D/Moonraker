@@ -421,6 +421,25 @@ def test_an_older_app_that_waits_for_characters_is_noticed():
     run(go())
 
 
+def test_an_older_app_is_noticed_beside_a_newer_one():
+    """The newer one was there first, and has let go."""
+    async def go():
+        h = await printer()
+        h.setup.nearby_clock = h.clock
+        p = await phone(h)
+        await h.post("/driver/release", {"driver_token": p.token},
+                     kind="bluetooth", device="iphone-1", ble_code="AAAAAA")
+        for wait, reason in ((0, None), (6, None), (6, "update_app")):
+            h.clock.now += wait
+            await h.call("bluetooth", "/server/muon/setup", method="GET",
+                         device="old-1", ble_code="BBBBBB")
+            assert (await h.get())["nearby_reason"] == reason
+        # Somebody with a newer app is in charge: the screen is about that one.
+        await claim(h, IPHONE, ble_code="AAAAAA")
+        assert (await h.get())["nearby_reason"] is None
+    run(go())
+
+
 def test_an_app_that_can_compare_is_never_called_old():
     async def go():
         h = await printer()

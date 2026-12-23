@@ -1389,18 +1389,23 @@ class MuonSetup:
         return self.psk_sealer.public() is not None
 
     def _nearby_reason(self) -> Optional[str]:
-        """Why there are no characters for the phone the screen is about:
-        `update_app`, its app does not know the comparison."""
+        """Why there are no characters: `update_app`, the app of the phone
+        the screen is about does not know the comparison. While nobody is in
+        charge or asks, any phone that waits for them counts."""
         if self.doc is None or self.is_complete() or not self.compare_required:
             return None
-        record = self._nearby_heard()
-        if record is None or record["current"]:
-            return None
         decided, _ = self.holder.shown_origin(self.doc)
-        waited = self.nearby_clock() - record["since"]
-        if decided or waited >= NEARBY_UNCLAIMED:
-            return "update_app"
-        return None
+        if decided:
+            record = self._nearby_heard()
+            old = record is not None and not record["current"]
+        else:
+            now = self.nearby_clock()
+            old = any(
+                not record["current"]
+                and self._nearby_age(record) < NEARBY_TTL
+                and now - record["since"] >= NEARBY_UNCLAIMED
+                for record in self._nearby.values())
+        return "update_app" if old else None
 
     def _nearby_age(self, record: Dict[str, Any]) -> float:
         return self.nearby_clock() - record["seen"]
