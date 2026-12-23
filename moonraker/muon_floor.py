@@ -147,6 +147,14 @@ FLOOR_PREFIXES = (
     # environment variable staying unset is not one to leave alone on the route
     # that powers the pack down.
     "/server/aux/bms/ship",
+    # KAN-12822. Every write the new battery pack takes: settings, charging,
+    # starting the printer, taking the battery out, clearing a fault, the power
+    # policy and a firmware install. One prefix, so that a route added under it
+    # later is floored without an edit here. The Aux routes ship switched off
+    # until an image holds this entry. Nothing under it may take a path
+    # parameter: Moonraker reaches a parameterised Aux route through
+    # /server/aux/proxy, which this prefix does not cover.
+    "/server/aux/bms/control",
     # KAN-203, 07 S11. Throws away the owner's setup answers and puts the
     # printer back on its first-run screen. It is for development and support
     # at the machine, and no network caller has a use for it. Not justified by

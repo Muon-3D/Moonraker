@@ -85,6 +85,7 @@ class TestWhatIsOnTheFloor:
             "/server/aux/bms/standby",
             "/server/aux/bms/fault",
             "/server/aux/bms/ship",
+            "/server/aux/bms/control",
             "/server/muon/setup/reset",
             "/server/aux/setup",
             "/server/aux/wifi/ap/auto_off",
@@ -181,10 +182,20 @@ class TestWhatIsOnTheFloor:
             "/server/aux/bms/standby",
             "/server/aux/bms/fault/clear",
             "/server/aux/bms/ship",
+            "/server/aux/bms/control/settings",
+            "/server/aux/bms/control/charge-once",
+            "/server/aux/bms/control/storage",
+            "/server/aux/bms/control/fault-clear",
+            "/server/aux/bms/control/dock-clear",
+            "/server/aux/bms/control/start",
+            "/server/aux/bms/control/prepare-remove",
+            "/server/aux/bms/control/policy",
+            "/server/aux/bms/control/keep-on",
+            "/server/aux/bms/control/firmware-install",
         ],
     )
     def test_every_mutating_battery_route_is_floored(self, endpoint: str):
-        """All six of the routes BMS_GUARD covers in the Aux API.
+        """Every battery route that changes something, old and new (KAN-12822).
 
         This is the list from ``require_bms_authority``'s own docstring. It is
         spelled out as full endpoints rather than derived from FLOOR_PREFIXES,
@@ -200,6 +211,16 @@ class TestWhatIsOnTheFloor:
             "/server/aux/bms/status",
             "/server/aux/bms/snapshot",
             "/server/aux/bms/capabilities",
+            # KAN-12822: the new pack's reads are as open as the old ones.
+            "/server/aux/bms/overview",
+            "/server/aux/bms/cells",
+            "/server/aux/bms/health",
+            "/server/aux/bms/history",
+            "/server/aux/bms/info",
+            "/server/aux/bms/usb",
+            "/server/aux/bms/dock",
+            "/server/aux/bms/settings",
+            "/server/aux/bms/firmware",
         ],
     )
     def test_battery_telemetry_stays_open(self, endpoint: str):
@@ -254,6 +275,19 @@ class TestWhatIsOnTheFloor:
         """The Fluidd hotspot card uses these (Level 0). A segment-boundary
         match on ``wifi/ap/auto_off`` must not take its siblings with it."""
         assert not is_floor_endpoint(endpoint)
+
+    def test_a_new_control_route_is_floored_without_an_edit(self):
+        """KAN-12822: the new writes sit under one prefix so that one entry
+        holds them all, including one added later."""
+        assert is_floor_endpoint("/server/aux/bms/control")
+        assert is_floor_endpoint("/server/aux/bms/control/not-written-yet")
+        assert not is_floor_endpoint("/server/aux/bms/controls")
+        for addr in (LAN, HOTSPOT, SENTINEL):
+            with pytest.raises(ServerError) as info:
+                check_floor("/server/aux/bms/control/settings", HTTP, addr)
+            assert info.value.status_code == 403
+        check_floor("/server/aux/bms/control/settings", HTTP, LOOPBACK)
+        check_floor("/server/aux/bms/control/settings", INTERNAL, None)
 
     def test_the_bms_prefix_as_a_whole_is_not_floored(self):
         """The mistake this guards is one entry of ``/server/aux/bms``, which
