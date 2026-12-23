@@ -12,13 +12,16 @@ import ipaddress
 import json
 import logging
 import time
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import pytest
 
 from moonraker import muon_access_policy as policy
 from moonraker import muon_floor
-from moonraker.common import APIDefinition, RequestType
+from moonraker.common import (
+    APIDefinition, JsonRPC, RequestType, TransportType
+)
 from moonraker.components.muon_gateway import GatewayUser
 from moonraker.components.muon_link import MuonLink
 from moonraker.components.muon_setup import holder as holder_mod
@@ -1101,6 +1104,24 @@ def test_no_token_and_no_password_in_a_log_a_notification_or_a_state(caplog):
     sent = {"driver_token": "0" * 32, "client_id": "c"}
     assert "0" * 32 not in str(redact.redact(sent))
     assert "0" * 32 not in str(redact.redact_json_text(json.dumps(sent)))
+
+
+def test_a_setup_answer_keeps_its_secrets_out_of_the_debug_log(caplog):
+    """The token, what is typed, and the account link's code. An error's own
+    code stays readable."""
+    caplog.set_level(logging.DEBUG)
+    rpc = JsonRPC(SimpleNamespace(
+        is_debug_enabled=lambda: True, is_verbose_enabled=lambda: True))
+    rpc._log_response({"jsonrpc": "2.0", "id": 1, "result": {
+        "driver_token": "00112233445566778899aabbccddeeff",
+        "error": {"code": "held"},
+        "state": {
+            "live": {"field": "name", "text": "Jack's wal"},
+            "steps": {"remote": {"link": LINK_CODE}},
+        }}}, TransportType.WEBSOCKET)
+    assert "Response::" in caplog.text and "held" in caplog.text
+    for secret in ("00112233", "Jack's wal", "482913"):
+        assert secret not in caplog.text
 
 
 # --------------------------------------------------------------------------

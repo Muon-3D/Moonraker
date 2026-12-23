@@ -153,20 +153,3 @@ class TestJsonRpc:
         )
         assert "Response::" in caplog.text
         assert NAME not in caplog.text
-
-    def test_a_setup_answer_keeps_its_secrets_out_of_the_log(self, caplog: Any):
-        """KAN-13115: the token, what is typed, and the account link's code."""
-        caplog.set_level(logging.DEBUG)
-        rpc = JsonRPC(_Server())   # type: ignore[arg-type]
-        rpc._log_response({"jsonrpc": "2.0", "id": 1, "result": {
-            "driver_token": "00112233445566778899aabbccddeeff",
-            "error": {"code": "held"},
-            "state": {
-                "live": {"field": "name", "text": "Jack's wal"},
-                "steps": {"remote": {"link": {
-                    "phase": "code", "code": "482913",
-                    "url": "https://control.muon3d.com/link?code=482913"}}},
-            }}}, TransportType.WEBSOCKET)
-        for secret in ("00112233", "Jack's wal", "482913"):
-            assert secret not in caplog.text
-        assert "'held'" in caplog.text or '"held"' in caplog.text
