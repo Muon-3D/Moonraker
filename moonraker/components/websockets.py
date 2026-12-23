@@ -468,11 +468,22 @@ class BridgeSocket(WebSocketHandler):
         self.klippy_queue_busy = True
         self.eventloop.register_callback(self._write_klippy_messages)
 
+    def _restart_held(self) -> bool:
+        kconn: Klippy = self.server.lookup_component("klippy_connection")
+        return kconn.restart_hold
+
     async def _write_klippy_messages(self) -> None:
         while self.klippy_write_buf:
             if self.klippy_writer is None or self.is_closed:
                 break
             msg = self.klippy_write_buf.pop(0)
+            if self._restart_held():
+                # MUON: nothing new for Klipper while the printer is about to
+                # restart (components/muon_restart.py). What was sent is
+                # dropped with the connection, not kept.
+                self.klippy_write_buf.clear()
+                self.close(1001, "The printer is restarting")
+                break
             try:
                 self.klippy_writer.write(msg + b"\x03")
                 await self.klippy_writer.drain()

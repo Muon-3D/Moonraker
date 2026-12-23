@@ -365,6 +365,25 @@ met to successfully perform this action:
 - Moonraker must have permission to reboot the host.
 - Moonraker must not be running inside a container.
 
+On a Muon printer the restart is checked first and is refused unless the
+printer is at rest and cool: `error.data` (over HTTP, the fields beside
+`error`) then carries a `reason` and a `message` to show.
+
+| `reason` | Meaning |
+| --- | --- |
+| `printing`, `paused`, `print_waiting` | A print runs, is paused, or is waiting or queued |
+| `moving` | Klipper is moving or has not finished a command |
+| `heating` | A heater has a target |
+| `cooling` | The hot end still needs its fan |
+| `starting` | Klipper is still starting |
+| `unknown` | Something could not be read, so the answer is no |
+| `updating`, `update_waiting`, `update_trial` | An update is being installed, would start with the restart, or is still being checked |
+
+With Klipper stopped (shutdown or error) the printer may restart. The answer
+comes before the restart, which follows about two seconds later. Until then
+only reads and the emergency stop reach Klipper; other commands get a `503`
+and are not carried out later.
+
 ```{.http .apirequest title="HTTP Request"}
 POST /machine/reboot
 ```

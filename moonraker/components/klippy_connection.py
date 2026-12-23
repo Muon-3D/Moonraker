@@ -56,6 +56,15 @@ PRIVATE_KLIPPY_ENDPOINTS = (
     "machine/start_confirm",
 )
 
+# MUON: what may still reach Klipper while the printer is about to restart
+# (components/muon_restart.py): reads, and the emergency stop. Everything else
+# is refused, not kept.
+HELD_ENDPOINTS = frozenset((
+    "info", "objects/list", "objects/query", "objects/subscribe",
+    "gcode/help", "gcode/subscribe_output", "query_endstops/status",
+    "list_endpoints", "register_remote_method", "emergency_stop",
+))
+
 # Items to exclude from the subscription cache.  They never change and can be
 # quite large.
 CACHE_EXCLUSIONS = {
@@ -108,6 +117,8 @@ class KlippyConnection:
         # registered remote methods should be of the notification type,
         # they do not return a response to Klippy after execution
         self.pending_requests: Dict[int, KlippyRequest] = {}
+        # MUON: set by muon_restart while the printer is about to restart
+        self.restart_hold: bool = False
         self.remote_methods: Dict[str, FlexCallback] = {}
         self.klippy_reg_methods: List[str] = []
         self.register_remote_method(
@@ -618,6 +629,8 @@ class KlippyConnection:
         if not self.is_connected():
             raise ServerError("Klippy Host not connected", 503)
         rpc_method = web_request.get_endpoint()
+        if self.restart_hold and not self._passes_hold(web_request):
+            raise ServerError("The printer is restarting.", 503)
         if rpc_method == "objects/subscribe":
             return await self._request_subscripton(web_request)
         else:
@@ -627,6 +640,22 @@ class KlippyConnection:
                     self.server.send_event(
                         "klippy_connection:gcode_received", script)
             return await self._request_standard(web_request)
+
+    @staticmethod
+    def _passes_hold(web_request: WebRequest) -> bool:
+        rpc_method = web_request.get_endpoint()
+        if rpc_method == "gcode/script":
+            # M112 is the emergency stop as G-code
+            script = web_request.get_str("script", "")
+            return script.strip().upper() == "M112"
+        return rpc_method in HELD_ENDPOINTS
+
+    def has_pending_command(self) -> bool:
+        """MUON: is Klipper still working on something other than a read?"""
+        return any(
+            request.rpc_method not in HELD_ENDPOINTS
+            for request in self.pending_requests.values()
+        )
 
     async def _request_subscripton(self, web_request: WebRequest) -> Dict[str, Any]:
         async with self.subscription_lock:

@@ -327,6 +327,7 @@ def test_an_empty_spec_still_registers_only_the_openapi_route():
         "/server/muon/timezone",
         "/server/muon/identity",
         "/server/muon/identity/name",
+        "/server/muon/restart_hold",
         "/server/aux/openapi.json",
     ]
 
@@ -354,6 +355,7 @@ def test_the_muon_endpoints_exist_before_any_spec():
         "/server/muon/timezone",
         "/server/muon/identity",
         "/server/muon/identity/name",
+        "/server/muon/restart_hold",
     ]
     assert server.verbs_for("/server/muon/identity") == ["GET"]
     assert server.verbs_for("/server/muon/identity/name") == ["POST"]

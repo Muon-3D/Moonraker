@@ -21,6 +21,7 @@ from .. import muon_access_policy as policy
 from ..common import TransportType
 from ..utils import ServerError
 from ..utils import redact
+from .muon_restart import MuonRestart
 
 FASTAPI_ROOT = "http://127.0.0.1:6789"  # loopback-only Aux API bind
 OPENAPI_PATH = "/openapi.json"  # FastAPI default
@@ -58,7 +59,9 @@ _PATH_PARAM_RE = re.compile(r"\{[^}]+\}")
 # the internal helper. They are never mirrored under /server/aux. The `dev_mode`
 # access row is delegated to Aux, so a mirror of /dev_mode/request would let any
 # admitted client skip the owner rule that guards /server/muon/dev_mode/request.
-INTERNAL_ONLY_AUX_PATHS = frozenset({"/dev_mode/request"})
+# /system/restart is what muon_restart calls once /machine/reboot has let the
+# caller through (KAN-13065).
+INTERNAL_ONLY_AUX_PATHS = frozenset({"/dev_mode/request", "/system/restart"})
 # KAN-4768: every Aux route under /dev_mode changes developer mode or its
 # working copy (/dev_mode, /consent, /refresh, /backup, /reentry/revoke, and
 # any later subpath), and Aux checks no caller on some of them. Prefix match.
@@ -261,6 +264,7 @@ class AuxAutoProxy:
         # them missing until Moonraker restarted: a printer that could not
         # say its own name. Registered here, they answer 503 until Aux does.
         self._register_muon_endpoints()
+        self.muon_restart = MuonRestart(self.server, self)
 
     # Moonraker calls this coroutine right after all components load
     async def component_init(self):

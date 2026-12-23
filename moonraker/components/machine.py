@@ -167,7 +167,7 @@ class Machine:
         self.server.register_remote_method(
             "shutdown_machine", self.sys_provider.shutdown)
         self.server.register_remote_method(
-            "reboot_machine", self.sys_provider.reboot)
+            "reboot_machine", self._reboot_machine)
 
         # IP network shell commands
         shell_cmd: SCMDComp = self.server.load_component(
@@ -311,10 +311,19 @@ class Machine:
         if ep == "/machine/shutdown":
             await self.sys_provider.shutdown()
         elif ep == "/machine/reboot":
-            await self.sys_provider.reboot()
+            await self._reboot_machine()
         else:
             raise self.server.error("Unsupported machine request")
         return "ok"
+
+    async def _reboot_machine(self) -> None:
+        # MUON: on a Muon printer a restart is checked first, and the Aux API
+        # does it. See components/muon_restart.py.
+        aux = self.server.lookup_component("aux_api_proxy", None)
+        if aux is not None:
+            await aux.muon_restart.restart()
+            return
+        await self.sys_provider.reboot()
 
     async def do_service_action(self,
                                 action: str,
