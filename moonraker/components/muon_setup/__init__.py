@@ -296,7 +296,7 @@ class MuonSetup:
         #: Extra live refreshes a step module needs (MR-4: Aux's OTA status).
         self.live_refreshers: List[Callable[[], Awaitable[None]]] = []
 
-        reg = self.server.register_endpoint
+        reg = self.register_endpoint
         reg("/server/muon/setup", ["GET"], self._handle_get)
         reg("/server/muon/setup/options", ["GET"], self._handle_options)
         reg("/server/muon/setup/driver", ["POST"], self._handle_driver)
@@ -317,6 +317,17 @@ class MuonSetup:
     # ------------------------------------------------------------------
     # Startup, migration and shutdown
     # ------------------------------------------------------------------
+
+    def register_endpoint(
+        self, path: str, verbs: List[str],
+        handler: Callable[[WebRequest], Awaitable[Any]],
+    ) -> None:
+        """Every muon_setup route answers through here, so that the state is
+        shaped for the caller."""
+        async def answer(webreq: WebRequest) -> Any:
+            return caller.answer_for(await handler(webreq), webreq)
+
+        self.server.register_endpoint(path, verbs, answer)
 
     async def component_init(self) -> None:
         # Never blocks on Aux and never raises because of it (02 §1): the

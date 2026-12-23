@@ -69,6 +69,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, Tuple
 
+from .. import muon_access_policy as policy
 from ..common import TransportType
 from ..utils.exceptions import ServerError
 from .muon_setup import caller
@@ -134,16 +135,27 @@ class MuonLink:
     # ------------------------------------------------------------------
 
     async def _status(self, web_request: WebRequest) -> Dict[str, Any]:
-        return await self.status()
+        return self._answer(web_request, await self.status())
 
     async def _start(self, web_request: WebRequest) -> Dict[str, Any]:
         self._check_write(web_request)
         self._count_start(web_request)
-        return await self.start()
+        return self._answer(web_request, await self.start())
 
     async def _cancel(self, web_request: WebRequest) -> Dict[str, Any]:
         self._check_write(web_request)
-        return await self.cancel()
+        return self._answer(web_request, await self.cancel())
+
+    def _answer(
+        self, web_request: WebRequest, phase: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """The phase answer for this caller."""
+        if policy.caller_sees_owner_contact(
+            web_request.get_subscribable(), web_request.get_ip_address(),
+            web_request.get_current_user(),
+        ):
+            return phase
+        return policy.without_account(phase)
 
     def _check_write(self, web_request: WebRequest) -> None:
         caller.check_hygiene(

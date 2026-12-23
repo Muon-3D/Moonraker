@@ -48,7 +48,7 @@ STANDING = ("offer", "linked")
 
 
 def register(setup: MuonSetup) -> None:
-    setup.server.register_endpoint(
+    setup.register_endpoint(
         "/server/muon/setup/remote", ["POST"],
         lambda webreq: handle_remote(setup, webreq))
     setup.live_refreshers.append(lambda: refresh(setup))
