@@ -102,9 +102,12 @@ MAX_ABANDONED = 1000
 SCRIPT_METHOD = "gcode/script"
 MAX_WAITING_SCRIPTS = 16
 # Commands that only stop: the printer, a print, heat or the motors.
+# CANCEL_AND_CLOSE is the M1's own cancel button (CANCEL_PRINT, then it
+# closes the prompt); NOZZLE_WIPE_SMART_STOP ends a wipe.
 STOP_COMMANDS = frozenset({
     "M112", "CANCEL_PRINT", "TURN_OFF_HEATERS", "M84", "M18",
-    "RESTART", "FIRMWARE_RESTART",
+    "RESTART", "FIRMWARE_RESTART", "CANCEL_AND_CLOSE",
+    "NOZZLE_WIPE_SMART_STOP",
 })
 # Heater commands that are a stop when their target is 0, by the parameter
 # that sets it. Left out, the target is 0 in Klipper too.
@@ -942,7 +945,10 @@ class KlippyConnection:
 def script_client(web_request: WebRequest) -> Hashable:
     """Who a script is counted against (KAN-2304): its WebSocket or other
     connection, else the address an HTTP request came from, else Moonraker
-    itself (its own components)."""
+    itself. Moonraker's own components (print start, job queue, setup,
+    update and power) share that one count, and so does every HTTP client
+    behind one address (a proxy). A script refused there was never sent;
+    stops are never counted, so they are never refused."""
     get_conn = getattr(web_request, "get_client_connection", None)
     conn = get_conn() if get_conn is not None else None
     if conn is not None:
@@ -960,16 +966,30 @@ def is_stop_script(script: str) -> bool:
     cannot be read as such is not a stop, so it is counted like any other."""
     commands = []
     for line in script.split("\n"):
-        line = line.split(";", 1)[0].strip()
-        if not line:
+        words = _command_words(line)
+        if not words:
             continue
-        words = line.upper().split()
-        if words[0] == "M112":
+        if _is_emergency_stop(words):
             return True
         commands.append(words)
     if not commands:
         return False
     return all(_only_stops(words) for words in commands)
+
+
+def _command_words(line: str) -> List[str]:
+    # As Klipper reads a line: no comment, no line number, no checksum.
+    line = line.split(";", 1)[0].split("*", 1)[0].strip().upper()
+    words = line.split()
+    if words and words[0][:1] == "N" and words[0][1:].isdigit():
+        words = words[1:]
+    return words
+
+
+def _is_emergency_stop(words: List[str]) -> bool:
+    # Klipper reads "M 112" as M112 too, so the spaces go before comparing.
+    joined = "".join(words)
+    return joined.startswith("M112") and not joined[4:5].isdigit()
 
 
 def _only_stops(words: List[str]) -> bool:
@@ -978,6 +998,9 @@ def _only_stops(words: List[str]) -> bool:
         return True
     param = HEATER_TARGET_PARAM.get(command)
     if param is None:
+        return False
+    if any(q in word for word in words for q in "'\""):
+        # Klipper splits quoted values its own way: not read as a stop.
         return False
     target = "0"
     for word in words[1:]:

@@ -35,7 +35,11 @@ class _Server:
         return False
 
     def send_event(self, *args):
+        # Moonraker's send_event returns an awaitable; some callers await it.
         self.events.append(args)
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(None)
+        return done
 
 
 class _Config:
@@ -169,8 +173,7 @@ def test_a_lost_connection_gives_every_place_back():
         conn = hung_connection()
         waiting = [send(conn, "G28") for _ in range(LIMIT)]
         await settle()
-        for request in conn.pending_requests.values():
-            request.set_exception(ServerError("Klippy Disconnected", 503))
+        await conn._on_connection_closed()
         results = await asyncio.gather(*waiting, return_exceptions=True)
         assert all(isinstance(r, ServerError) for r in results)
         assert conn._waiting_scripts == {}
@@ -198,6 +201,16 @@ STOPS = [
     "CANCEL_PRINT ; stop now",
     "G1 X10\nM112",
     "M112\nG28",
+    # Klipper reads all of these as an emergency stop.
+    "N10 M112",
+    "M112*33",
+    "N10 M112*33",
+    "M 112",
+    "  m112  ; now",
+    # The M1's own cancel button and the wipe stop.
+    "CANCEL_AND_CLOSE",
+    "NOZZLE_WIPE_SMART_STOP",
+    "N5 TURN_OFF_HEATERS*12",
 ]
 
 
@@ -231,6 +244,13 @@ NOT_STOPS = [
     "RESUME",
     "",
     "; only a comment",
+    "G1 X10 ; M112",
+    "M1120",
+    "M104 S0 S200",
+    "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0 'TARGET=200'",
+    'M104 S0 "S200"',
+    "_CANCEL_M600",
+    "FILAMENT_INSERT_CANCEL",
 ]
 
 
