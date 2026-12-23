@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import os
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -575,6 +576,68 @@ def test_a_rename_can_be_stored_while_aux_is_down():
     with pytest.raises(FakeServerError) as excinfo:
         asyncio.run(proxy.store_friendly_name("x" * 33))
     assert excinfo.value.status_code == 400
+
+
+# --------------------------------------------------------------------------
+# KAN-7871: the rename is also a plain file, for the Bluetooth name
+# --------------------------------------------------------------------------
+
+@pytest.fixture
+def name_file(tmp_path, monkeypatch):
+    path = tmp_path / "friendly-name"
+    monkeypatch.setattr(aux_api_proxy, "FRIENDLY_NAME_FILE", path,
+                        raising=False)
+    return path
+
+
+def test_a_rename_reaches_the_name_file_and_clearing_removes_it(name_file):
+    proxy, server, _client = make_proxy(
+        FakeHttpClient(FakeResponse(dict(AUX_IDENTITY))))
+    rename = server.handler_for("/server/muon/identity/name")
+
+    asyncio.run(rename(FakeWebRequest("POST", {"name": "  Kitchen M1 "})))
+    assert name_file.read_text(encoding="utf-8") == "Kitchen M1\n"
+    if os.name == "posix":
+        assert name_file.stat().st_mode & 0o777 == 0o644
+    asyncio.run(rename(FakeWebRequest("POST", {"name": "Caf\u00e9"})))
+    assert name_file.read_text(encoding="utf-8") == "Caf\u00e9\n"
+    assert os.listdir(name_file.parent) == ["friendly-name"]
+
+    asyncio.run(rename(FakeWebRequest("POST", {"name": ""})))
+    assert not name_file.exists()
+    # Clearing twice is not an error.
+    asyncio.run(rename(FakeWebRequest("POST", {"name": ""})))
+
+
+@pytest.mark.parametrize("stored", ["Oak", None])
+def test_the_name_file_follows_the_database_at_start(name_file, stored):
+    """A rename from before this file existed, or a file left behind. It does
+    not wait for the Aux API, which is down here."""
+    proxy, server, _client = make_proxy(FakeHttpClient(UnreachableResponse()))
+    if stored:
+        server.components["database"].namespaces["muon"]["friendly_name"] = stored
+    else:
+        name_file.write_text("Old\n", encoding="utf-8")
+
+    with pytest.raises(Exception):
+        asyncio.run(proxy.component_init())
+
+    if stored:
+        assert name_file.read_text(encoding="utf-8") == "Oak\n"
+    else:
+        assert not name_file.exists()
+
+
+def test_a_name_file_that_cannot_be_written_does_not_fail_the_rename(
+        name_file, caplog):
+    name_file.mkdir()  # a directory in the file's place
+    proxy, server, _client = make_proxy(FakeHttpClient(UnreachableResponse()))
+
+    assert asyncio.run(proxy.store_friendly_name("Oak")) == "Oak"
+    assert server.components["database"].namespaces["muon"] == {
+        "friendly_name": "Oak"}
+    assert "Could not update" in caplog.text
+    assert os.listdir(name_file.parent) == ["friendly-name"]
 
 
 # --------------------------------------------------------------------------

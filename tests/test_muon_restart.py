@@ -544,6 +544,24 @@ def test_the_stop_goes_through_on_every_way_in(name):
     run(test)
 
 
+def test_a_held_printer_refuses_and_stops_without_waiting_for_a_slot():
+    """However many queries wait on Klipper, neither answer queues behind them."""
+    async def test(bench: Bench) -> None:
+        await bench.hold()
+        for method in klippy_connection.KLIPPY_READS:
+            bench.klippy._waiting[method] = klippy_connection.MAX_WAITING_QUERIES
+        with pytest.raises(ServerError) as err:
+            await bench.apis.run_gcode("G28")
+        assert str(err.value) == klippy_connection.HELD_MESSAGE
+        await bench.apis.run_gcode("G28\nM112")
+        await bench.apis.emergency_stop()
+        assert bench.sent == ["M112", "emergency_stop"]
+        # And a printer whose questions cannot be asked is not at rest.
+        assert await bench.refused() == "unknown"
+
+    run(test)
+
+
 def test_a_pause_that_klipper_still_works_on_calls_the_restart_off():
     async def test(bench: Bench) -> None:
         async def slow(_request: Any) -> None:
