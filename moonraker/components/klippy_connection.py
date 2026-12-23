@@ -79,7 +79,7 @@ SAFER_GCODE = re.compile(
 
 
 
-HELD_MESSAGE = "The printer is about to restart."
+HELD_MESSAGE = "The printer is about to restart or switch off."
 
 
 def while_held(rpc_method: Any, params: Any) -> Optional[Dict[str, Any]]:

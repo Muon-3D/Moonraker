@@ -340,6 +340,10 @@ met to successfully perform this action:
 - Moonraker must have permission to shutdown the host.
 - Moonraker must not be running inside a container.
 
+On a Muon printer the same checks come first as for a
+[reboot](#reboot-the-operating-system), with the same reasons. Somebody at the
+printer's own screen can always switch it off.
+
 ```{.http .apirequest title="HTTP Request"}
 POST /machine/shutdown
 ```

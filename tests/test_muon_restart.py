@@ -768,7 +768,7 @@ def test_after_the_restart_nothing_starts_by_itself():
     run(test, **eager)
 
 
-# --- /machine/reboot ----------------------------------------------------------
+# --- /machine/reboot and /machine/shutdown -----------------------------------
 
 
 def user(**fields: Any) -> GatewayUser:
@@ -801,13 +801,18 @@ async def ask(bench: Bench, what: str, ip: Any = LAN,
         WebRequest(path, {}, RequestType.POST, ip_addr=ip, user=who))
 
 
-@pytest.mark.parametrize("what,route", [("reboot", "/system/restart")])
+@pytest.mark.parametrize("what,route", [
+    ("reboot", "/system/restart"), ("shutdown", "/system/shutdown")])
 @pytest.mark.parametrize("name", CALLERS)
 def test_the_aux_api_is_asked_and_told_who_asks(name, what, route):
     ip, fields, kind = CALLERS[name]
 
     async def test(bench: Bench) -> None:
         assert await ask(bench, what, ip, fields) == "ok"
+        if what == "shutdown" and kind == "screen":
+            # Somebody at the printer may always switch it off.
+            assert (bench.aux.asked, bench.rebooted) == ([], ["shutdown"])
+            return
         assert bench.aux.asked == [f"{route}?caller={kind}"]
         assert bench.rebooted == [], "never past the check"
 
@@ -817,13 +822,15 @@ def test_the_aux_api_is_asked_and_told_who_asks(name, what, route):
 def test_a_macro_is_no_person_at_the_screen():
     async def test(bench: Bench) -> None:
         await bench.machine._reboot_machine()
-        assert bench.aux.asked == ["/system/restart?caller=home"]
+        await bench.machine._shutdown_machine()
+        assert bench.aux.asked == [
+            "/system/restart?caller=home", "/system/shutdown?caller=home"]
         assert bench.rebooted == []
 
     run(test)
 
 
-@pytest.mark.parametrize("what", ["reboot"])
+@pytest.mark.parametrize("what", ["reboot", "shutdown"])
 def test_a_refusal_reaches_the_client_with_its_reason_and_sentence(what):
     async def test(bench: Bench) -> None:
         def no() -> None:
@@ -845,7 +852,7 @@ def test_a_refusal_reaches_the_client_with_its_reason_and_sentence(what):
     run(test)
 
 
-@pytest.mark.parametrize("what", ["reboot"])
+@pytest.mark.parametrize("what", ["reboot", "shutdown"])
 @pytest.mark.parametrize("error", [
     ServerError("HTTP Request Error", 500), ServerError("Not Found", 404)])
 def test_with_only_this_half_it_does_not_happen(what, error):
@@ -864,7 +871,7 @@ def test_with_only_this_half_it_does_not_happen(what, error):
     run(test)
 
 
-@pytest.mark.parametrize("what", ["reboot"])
+@pytest.mark.parametrize("what", ["reboot", "shutdown"])
 def test_a_muon_printer_without_its_guard_refuses(what):
     async def test(bench: Bench) -> None:
         del bench.server.components["muon_restart"]
@@ -876,7 +883,7 @@ def test_a_muon_printer_without_its_guard_refuses(what):
     run(test)
 
 
-@pytest.mark.parametrize("what", ["reboot"])
+@pytest.mark.parametrize("what", ["reboot", "shutdown"])
 def test_a_printer_without_the_aux_api_does_what_upstream_does(what):
     async def test(bench: Bench) -> None:
         del bench.server.components["aux_api_proxy"]

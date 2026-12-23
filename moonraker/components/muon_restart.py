@@ -3,12 +3,13 @@
 # server.info's `components` tells a client that the printer can be asked.
 #
 #   POST   /machine/reboot            as upstream; this file is what it does
+#   POST   /machine/shutdown          the same, for switching the printer off
 #   POST   /server/muon/restart_hold  the Aux API: stop starting things, and
 #                                     say whether the printer is at rest
 #   DELETE /server/muon/restart_hold  the Aux API: carry on
 #
 # IT NEEDS ITS OTHER HALF. The Aux API of the same printer has to have
-# /system/restart (MuonOS, system_routes.py). With only
+# /system/restart and /system/shutdown (MuonOS, system_routes.py). With only
 # one of the two, every restart from a network is refused.
 #
 # HOW A RESTART HAPPENS
@@ -68,8 +69,9 @@ if TYPE_CHECKING:
     from .klippy_connection import KlippyConnection
 
 HOLD_ENDPOINT = "/server/muon/restart_hold"
-#: The Aux API's route. Not mirrored under /server/aux.
+#: The Aux API's routes. Not mirrored under /server/aux.
 AUX_RESTART_PATH = "/system/restart"
+AUX_SHUTDOWN_PATH = "/system/shutdown"
 #: The Aux API answers after its first look: update state, then the hold. It
 #: gives up on every part of that itself, after 47 s at most.
 AUX_TIMEOUT = 60.
@@ -219,6 +221,16 @@ class MuonRestart:
     async def restart(self, web_request: Optional[WebRequest] = None) -> str:
         """What /machine/reboot does."""
         return await self._ask_aux(AUX_RESTART_PATH, caller_kind(web_request))
+
+    async def shutdown(
+        self, web_request: Optional[WebRequest] = None
+    ) -> Optional[str]:
+        """What /machine/shutdown does. None: go ahead at once. Somebody at the
+        printer's own screen always may."""
+        kind = caller_kind(web_request)
+        if kind == "screen":
+            return None
+        return await self._ask_aux(AUX_SHUTDOWN_PATH, kind)
 
     async def _ask_aux(self, path: str, kind: str) -> str:
         aux = self.server.lookup_component("aux_api_proxy")

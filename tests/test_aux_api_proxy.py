@@ -306,13 +306,13 @@ def test_non_verb_keys_in_a_path_item_are_ignored():
     assert server.verbs_for("/server/aux/thing") == ["GET"]
 
 
-def test_the_restart_route_is_never_mirrored():
-    """It is not in the Aux API's document. Were it, Moonraker's own
+def test_the_restart_routes_are_never_mirrored():
+    """They are not in the Aux API's document. Were they, Moonraker's own
     /machine/reboot, which says who is asking, would still be the only way."""
     proxy, server, _client = make_proxy()
 
     proxy._register_from_spec({"paths": {
-        "/system/restart": {"post": {}},
+        "/system/restart": {"post": {}}, "/system/shutdown": {"post": {}},
         "/system/other": {"get": {}}}})
 
     assert [p for p in server.paths() if "/system" in p] == [

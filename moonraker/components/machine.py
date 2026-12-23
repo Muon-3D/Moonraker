@@ -166,7 +166,7 @@ class Machine:
 
         # Register remote methods
         self.server.register_remote_method(
-            "shutdown_machine", self.sys_provider.shutdown)
+            "shutdown_machine", self._shutdown_machine)
         self.server.register_remote_method(
             "reboot_machine", self._reboot_machine)
 
@@ -310,7 +310,7 @@ class Machine:
                 f"Cannot {ep.split('/')[-1]} from within a "
                 f"{virt_id} container")
         if ep == "/machine/shutdown":
-            await self.sys_provider.shutdown()
+            await self._shutdown_machine(web_request)
         elif ep == "/machine/reboot":
             await self._reboot_machine(web_request)
         else:
@@ -318,7 +318,8 @@ class Machine:
         return "ok"
 
     # MUON: on a Muon printer a restart is checked first, and the Aux API does
-    # it. See components/muon_restart.py.
+    # it; switching off too, but for somebody at the printer's own screen. See
+    # components/muon_restart.py.
     async def _reboot_machine(
         self, web_request: Optional[WebRequest] = None
     ) -> None:
@@ -327,6 +328,14 @@ class Machine:
             await guard.restart(web_request)
             return
         await self.sys_provider.reboot()
+
+    async def _shutdown_machine(
+        self, web_request: Optional[WebRequest] = None
+    ) -> None:
+        guard = self._restart_guard()
+        if guard is not None and await guard.shutdown(web_request) is not None:
+            return
+        await self.sys_provider.shutdown()
 
     def _restart_guard(self) -> Optional[MuonRestart]:
         guard = self.server.lookup_component("muon_restart", None)
