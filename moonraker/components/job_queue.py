@@ -27,6 +27,9 @@ if TYPE_CHECKING:
     from .job_state import JobState
 
 class JobQueue:
+    # The stop count when the next job was asked for
+    _pop_stops: Optional[int] = None
+
     def __init__(self, config: ConfigHelper) -> None:
         self.server = config.get_server()
         self.queued_jobs: Dict[str, QueuedJob] = {}
@@ -81,6 +84,7 @@ class JobQueue:
             if self.queue_state in ['ready', 'paused']:
                 event_loop = self.server.get_event_loop()
                 self._set_queue_state("loading")
+                self._pop_stops = self._stop_count()
                 self.pop_queue_handle = event_loop.delay_callback(
                     1., self._pop_job, False)
 
@@ -95,14 +99,21 @@ class JobQueue:
         elif job_event.aborted:
             await self._on_job_abort()
 
+    def _stop_count(self) -> int:
+        klippy = self.server.lookup_component("klippy_connection", None)
+        return getattr(klippy, "stop_count", 0)
+
     async def _on_job_complete(self) -> None:
         if not self.automatic:
             return
+        # A stop or cancel from here on calls the next job off
+        stops_before = self._stop_count()
         async with self.lock:
             # Transition to the next job in the queue
             if self.queue_state == "ready" and self.queued_jobs:
                 event_loop = self.server.get_event_loop()
                 self._set_queue_state("loading")
+                self._pop_stops = stops_before
                 self.pop_queue_handle = event_loop.delay_callback(
                     self.job_delay, self._pop_job)
 
@@ -113,6 +124,10 @@ class JobQueue:
 
     async def _pop_job(self, need_transition: bool = True) -> None:
         self.pop_queue_handle = None
+        # A stop or cancel since this job was asked for calls it off
+        stops_before, self._pop_stops = self._pop_stops, None
+        if stops_before is None:
+            stops_before = self._stop_count()
         async with self.lock:
             if self.queue_state == "paused":
                 return
@@ -126,9 +141,6 @@ class JobQueue:
             if not can_print or self.queue_state != "loading":
                 self._set_queue_state("paused")
                 return
-            # A stop or cancel from here on calls this job off
-            klippy = self.server.lookup_component("klippy_connection", None)
-            stops_before = getattr(klippy, "stop_count", 0)
             try:
                 if self.job_transition_gcode and need_transition:
                     await kapis.run_gcode(self.job_transition_gcode)
@@ -138,7 +150,7 @@ class JobQueue:
                         self._set_queue_state("paused")
                         raise self.server.error(
                             "Queue State Changed during Transition Gcode")
-                if getattr(klippy, "stop_count", 0) != stops_before:
+                if self._stop_count() != stops_before:
                     raise self.server.error(
                         "A stop or cancel arrived before the job was started")
                 self._set_queue_state("starting")
@@ -228,6 +240,7 @@ class JobQueue:
             self.pause_requested = True
 
     async def start_queue(self) -> None:
+        stops_before = self._stop_count()
         async with self.lock:
             self.pause_requested = False
             if self.queue_state in ("ready", "paused"):
@@ -236,6 +249,7 @@ class JobQueue:
                 elif await self._check_can_print():
                     self._set_queue_state("loading")
                     event_loop = self.server.get_event_loop()
+                    self._pop_stops = stops_before
                     self.pop_queue_handle = event_loop.delay_callback(
                         0.01, self._pop_job, False
                     )

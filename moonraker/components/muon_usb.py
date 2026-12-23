@@ -357,12 +357,13 @@ class MuonUSB:
         return await self.run_in_thread(self.metadata, request.get_str('path'))
 
     async def _handle_print(self, request: WebRequest) -> Dict[str, Any]:
+        # A stop or cancel from here on calls the print off, one still waiting
+        # for the print before it included
+        klippy = self.server.lookup_component('klippy_connection')
+        stops_before = getattr(klippy, 'stop_count', 0)
         async with self._print_lock:
             self.check_ready()
             path = request.get_str('path')
-            # A stop or cancel from here on calls the print off
-            klippy = self.server.lookup_component('klippy_connection')
-            stops_before = getattr(klippy, 'stop_count', 0)
             try:
                 await self.run_in_thread(self.check_gcode, path)
             except OSError:

@@ -34,8 +34,10 @@ from moonraker.common import KlippyState, WebRequest
 from moonraker.components import gcode_preprocessor, klippy_connection
 from moonraker.components.application import FileUploadHandler
 from moonraker.components.file_manager.file_manager import FileManager
+from moonraker.components.job_queue import JobQueue
 from moonraker.components.klippy_apis import KlippyAPI
 from moonraker.components.klippy_connection import KlippyConnection
+from moonraker.components.muon_usb import MuonUSB
 from moonraker.components.octoprint_compat import OctoPrintCompat
 from moonraker.utils.exceptions import ServerError
 
@@ -644,3 +646,92 @@ def test_a_start_line_is_read_past_any_white_space(
     space: str, command: str
 ) -> None:
     assert klippy_connection.FILE_LINE_RE.search("G28\n" + space + command)
+
+
+def test_a_cancel_calls_off_a_usb_print_waiting_its_turn(tmp_path: Any) -> None:
+    printer = _Printer(tmp_path)
+    printer.make_marked("a.gcode")
+    usb = MuonUSB.__new__(MuonUSB)
+    usb.server = printer.server  # type: ignore
+
+    async def run() -> None:
+        usb._print_lock = asyncio.Lock()
+        usb.check_ready = lambda: None  # type: ignore
+        await usb._print_lock.acquire()  # the print before it
+        waiting = asyncio.ensure_future(usb._handle_print(SimpleNamespace(
+            get_str=lambda _: "usb/stick/a.gcode")))  # type: ignore
+        await asyncio.sleep(0)
+        await printer.request("pause_resume/cancel")
+        usb._print_lock.release()
+        usb.run_in_thread = _done  # type: ignore
+        usb.copy_watched = _done  # type: ignore
+        with pytest.raises(ServerError) as err:
+            await waiting
+        assert err.value.status_code == 409
+
+    async def _done(*args: Any) -> str:
+        return "a.gcode"
+
+    asyncio.run(run())
+    assert printer.sent == ["pause_resume/cancel"]
+
+
+@pytest.mark.parametrize("how", ["complete", "start"])
+def test_a_cancel_between_queued_jobs_calls_off_the_next(
+    tmp_path: Any, how: str
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.make_marked("a.gcode")
+    scheduled: List[Any] = []
+    queue = JobQueue.__new__(JobQueue)
+    queue.server = printer.server  # type: ignore
+    queue.automatic = True
+    queue.job_delay = 1.
+    queue.job_transition_gcode = ""
+    queue.queue_state = "ready"
+    queue.queued_jobs = {"1": "a.gcode"}  # type: ignore
+    queue._set_queue_state = lambda state: setattr(  # type: ignore
+        queue, "queue_state", state)
+    printer.server.get_event_loop = lambda: SimpleNamespace(  # type: ignore
+        delay_callback=lambda delay, func, *args: scheduled.append((func, args)))
+
+    async def can_print() -> bool:
+        return True
+
+    queue._check_can_print = can_print  # type: ignore
+
+    async def run() -> None:
+        queue.lock = asyncio.Lock()
+        if how == "complete":
+            await queue._on_job_complete()
+        else:
+            await queue.start_queue()
+        await printer.request("pause_resume/cancel")
+        func, args = scheduled.pop()
+        await func(*args)
+
+    asyncio.run(run())
+    assert printer.sent == ["pause_resume/cancel"]
+    assert queue.queue_state == "paused" and queue.queued_jobs
+
+
+def test_a_cancel_while_an_upload_arrives_calls_off_its_print(
+    tmp_path: Any
+) -> None:
+    printer = _Printer(tmp_path)
+    manager = _file_manager(printer)
+    printer.make_marked("a.gcode")
+
+    async def run() -> Dict[str, Any]:
+        klippy = printer.klippy
+        info = {
+            "dest_path": str(printer.root / "a.gcode"), "filename": "a.gcode",
+            "start_print": True, "unzip_ufp": False, "is_link": False,
+            "stops_before": klippy.stop_count,  # taken as the upload began
+        }
+        await printer.request("pause_resume/cancel")
+        return await manager._finish_gcode_upload(info)
+
+    result = asyncio.run(run())
+    assert result["print_started"] is False
+    assert printer.sent == ["pause_resume/cancel"]

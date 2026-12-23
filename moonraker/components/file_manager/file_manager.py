@@ -1361,7 +1361,8 @@ class FileManager:
             'unzip_ufp': unzip_ufp,
             'ext': f_ext,
             "is_link": os.path.islink(dest_path),
-            "user": upload_args.get("current_user")
+            "user": upload_args.get("current_user"),
+            "stops_before": upload_args.get("stops_before")
         }
 
     async def _finish_gcode_upload(
@@ -1378,7 +1379,9 @@ class FileManager:
                     "File is loaded, upload not permitted", 403)
         # A stop or cancel from here on calls off "start the print"
         klippy = self.server.lookup_component("klippy_connection", None)
-        stops_before = getattr(klippy, "stop_count", 0)
+        stops_before = upload_info.get("stops_before")
+        if stops_before is None:
+            stops_before = getattr(klippy, "stop_count", 0)
         finfo = await self._process_uploaded_file(upload_info)
         await self.gcode_metadata.parse_metadata(
             upload_info['filename'], finfo).wait()

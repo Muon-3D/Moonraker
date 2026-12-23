@@ -1068,6 +1068,10 @@ class FileUploadHandler(AuthorizedRequestHandler):
         self.parse_failed: bool = False
 
     async def prepare(self) -> None:
+        # A stop or cancel from here on, while the body arrives included,
+        # calls off "start the print"
+        klippy = self.server.lookup_component("klippy_connection", None)
+        self._stops_before = getattr(klippy, "stop_count", 0)
         ret = super(FileUploadHandler, self).prepare()
         if ret is not None:
             await ret
@@ -1164,6 +1168,7 @@ class FileUploadHandler(AuthorizedRequestHandler):
             debug_msg += f"\n{name}: {value}"
         debug_msg += f"\nChecksum: {calc_chksum}"
         form_args["current_user"] = self.current_user
+        form_args["stops_before"] = self._stops_before
         logging.debug(debug_msg)
         logging.info(f"Processing Uploaded File: {mp_fname}")
         try:
