@@ -29,7 +29,7 @@ from moonraker.utils.exceptions import BodyError, ServerError
 
 LOOPBACK = ipaddress.ip_address("127.0.0.1")
 LAN = ipaddress.ip_address("192.168.1.50")
-#: Not on the printer's network: a forwarded port, a VPN
+#: A public address: a forwarded port
 OUTSIDE = ipaddress.ip_address("203.0.113.9")
 GATEWAY = ipaddress.ip_address("192.0.2.1")
 BLUETOOTH = ipaddress.ip_address("192.0.2.2")
@@ -871,7 +871,7 @@ def user(**fields: Any) -> GatewayUser:
 CALLERS = {
     "the printer's screen": (LOOPBACK, None, "screen"),
     "a browser at home": (LAN, None, "home"),
-    "a browser on another network": (OUTSIDE, None, "away"),
+    "a browser with a public address": (OUTSIDE, None, "away"),
     "a client without an address": (None, None, "away"),
     "the owner's device": (GATEWAY, dict(
         access_level="admin", access_role="operator",
@@ -912,11 +912,54 @@ def test_the_aux_api_is_asked_and_told_who_asks(name, what, route):
     run(test)
 
 
-def test_nobody_is_at_home_when_the_networks_cannot_be_read():
+def _link(name: str, *addresses: str) -> Dict[str, Any]:
+    """An interface as `ip -json address` lists it."""
+    found = [ipaddress.ip_interface(address) for address in addresses]
+    return {"ifname": name, "addr_info": [
+        {"family": "inet" if a.version == 4 else "inet6",
+         "local": str(a.ip), "prefixlen": a.network.prefixlen} for a in found]}
+
+
+# 2001:db8:: and 203.0.113.x stand for public addresses
+WIFI = _link("wlan0", "192.168.1.40/24", "2001:db8:1:2::40/64", "fe80::40/64")
+IPV6_ONLY = _link("wlan0", "2001:db8:1:2::40/128", "fe80::40/64")
+WIRED = _link("eth0", "10.20.0.7/16")
+
+#: The printer's interfaces (None: they cannot be read), who asks, and where
+#: that person is.
+NETWORKS = {
+    "the printer's network": ([WIFI], "192.168.1.50", "home"),
+    "the same, written as IPv6": ([WIFI], "::ffff:192.168.1.50", "home"),
+    "its public IPv6 addresses": (
+        [WIFI], "2001:db8:1:2:a1b2:c3d4:e5f6:1", "home"),
+    "no IPv4 at all": ([IPV6_ONLY], "2001:db8:1:2::50", "home"),
+    "the link": ([IPV6_ONLY], "fe80::50%wlan0", "home"),
+    "the second of two networks": ([WIFI, WIRED], "10.20.200.9", "home"),
+    "the printer's hotspot": ([], "10.42.0.50", "home"),
+    "another network in the house": ([WIFI], "192.168.7.50", "home"),
+    "another one, 172.16": ([WIFI], "172.31.0.9", "home"),
+    "another one, IPv6": ([WIFI], "fd12:3456:789a:9::50", "home"),
+    "a VPN": ([WIFI], "10.8.0.2", "home"),
+    "a VPN with shared addresses": ([WIFI], "100.101.102.103", "home"),
+    "networks unread": (None, "192.168.1.50", "home"),
+    "networks unread, a VPN": (None, "10.8.0.2", "home"),
+    "a public address": ([WIFI], "203.0.113.9", "away"),
+    "a public address, written as IPv6": ([WIFI], "::ffff:203.0.113.9", "away"),
+    "just beside a private one": ([WIFI], "172.32.0.9", "away"),
+    "a public IPv6 address": ([WIFI], "2001:db8:1:3::50", "away"),
+    "networks unread, a public address": (None, "203.0.113.9", "away"),
+    "networks unread, public IPv6": (None, "2001:db8:1:2::50", "away"),
+}
+
+
+@pytest.mark.parametrize("name", NETWORKS)
+def test_home_is_the_printers_networks_and_every_private_address(name):
+    interfaces, address, kind = NETWORKS[name]
+
     async def test(bench: Bench) -> None:
-        for bench.interfaces in (None, [], "?"):
-            await ask(bench, "reboot")
-        assert bench.aux.asked == ["/system/restart?caller=away"] * 3
+        bench.interfaces = interfaces
+        await ask(bench, "reboot", ipaddress.ip_address(address))
+        assert bench.aux.asked == [f"/system/restart?caller={kind}"]
 
     run(test)
 
