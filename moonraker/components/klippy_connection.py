@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 import os
+import re
 import time
 import logging
 import getpass
@@ -70,6 +71,11 @@ UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 # between two "pending" log lines for the same Klippy method (KAN-2243).
 PENDING_CHECK_INTERVAL = 60.
 PENDING_LOG_INTERVAL = 60.
+# A script line that stops the printer or cancels the print
+STOP_LINE_RE = re.compile(
+    r"^[ \t]*(?:N[ \t]*\d+[ \t]*)?(?:M112|CANCEL_PRINT|CANCEL_AND_CLOSE)(?![0-9A-Z_])",
+    re.IGNORECASE | re.MULTILINE
+)
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
 PY_EXEC_KEY = "klippy_connection.executable"
@@ -108,6 +114,9 @@ class KlippyConnection:
         # registered remote methods should be of the notification type,
         # they do not return a response to Klippy after execution
         self.pending_requests: Dict[int, KlippyRequest] = {}
+        # Goes up with every stop, cancel, shutdown and lost connection.  A
+        # print start that had to wait compares it before it sends.
+        self.stop_count = 0
         self.remote_methods: Dict[str, FlexCallback] = {}
         self.klippy_reg_methods: List[str] = []
         self.register_remote_method(
@@ -595,6 +604,11 @@ class KlippyConnection:
                 new_state = KlippyState.from_string(wh["state"], state_message)
                 if (
                     new_state == KlippyState.SHUTDOWN and
+                    self._state != KlippyState.SHUTDOWN
+                ):
+                    self.stop_count += 1
+                if (
+                    new_state == KlippyState.SHUTDOWN and
                     not self._klippy_initializing and
                     self._state != KlippyState.SHUTDOWN
                 ):
@@ -614,7 +628,17 @@ class KlippyConnection:
                         conn_status[name] = val
             conn.send_status(conn_status, eventtime)
 
+    def _note_stop(self, web_request: WebRequest) -> None:
+        rpc_method = web_request.get_endpoint()
+        if rpc_method in ("emergency_stop", "pause_resume/cancel") or (
+            rpc_method == "gcode/script" and
+            STOP_LINE_RE.search(str(web_request.get_args().get("script", "")))
+        ):
+            self.stop_count += 1
+
     async def request(self, web_request: WebRequest) -> Any:
+        # Noted on arrival, however long the command then takes
+        self._note_stop(web_request)
         if not self.is_connected():
             raise ServerError("Klippy Host not connected", 503)
         rpc_method = web_request.get_endpoint()
@@ -778,6 +802,7 @@ class KlippyConnection:
         await machine.do_service_action("start", self.unit_name)
 
     async def _on_connection_closed(self) -> None:
+        self.stop_count += 1
         self._klippy_identified = False
         self._klippy_initializing = False
         self._klippy_started = False

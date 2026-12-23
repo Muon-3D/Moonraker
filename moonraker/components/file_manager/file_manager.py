@@ -1502,8 +1502,9 @@ class FileManager:
                 dest_path = upload_info['dest_path']
                 if upload_info["is_link"]:
                     dest_path = os.path.realpath(dest_path)
-                shutil.move(
-                    upload_info['tmp_file_path'], dest_path)
+                # A move between filesystems copies the whole file
+                await self.event_loop.run_in_thread(
+                    shutil.move, upload_info['tmp_file_path'], dest_path)
                 finfo = self.get_path_info(upload_info['dest_path'],
                                            upload_info['root'])
         except Exception:

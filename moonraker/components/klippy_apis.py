@@ -138,6 +138,12 @@ class KlippyAPI(APITransport):
         # XXX - validate that file is on disk
         if filename[0] == '/':
             filename = filename[1:]
+        # Refused before the file is read, which can take seconds
+        if self.klippy.is_printing():
+            raise self.server.error(
+                "A print is running, a new one was not started", 400)
+        # A stop or cancel that arrives from here on calls this start off
+        stops_before = self.klippy.stop_count
         # --- MUON, KAN-193 / invariant I5 -----------------------------------
         # The authoritative G-code safety gate.  It verifies the safety marker
         # against the bytes actually on disk and re-runs the postprocessor if
@@ -166,6 +172,10 @@ class KlippyAPI(APITransport):
         script = f'SDCARD_PRINT_FILE FILENAME="{filename}"'
         if wait_klippy_started:
             await self.klippy.wait_started()
+        if self.klippy.stop_count != stops_before:
+            raise self.server.error(
+                "Print not started: a stop or cancel arrived while it was "
+                "being prepared", 409)
         logging.info(f"Requesting Job Start, filename = {filename}")
         ret = await self.run_gcode(script)
         self.server.send_event("klippy_apis:job_start_complete", user)

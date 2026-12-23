@@ -1,0 +1,435 @@
+"""A stop is served while a G-code file is being uploaded or a print start is
+still checking it, and calls that start off.  The memory used does not grow
+with the size of the file.
+
+The component objects are real; Klippy's end of the socket is a stub, and so
+is the external postprocessor.
+"""
+from __future__ import annotations
+
+import asyncio
+import shutil
+import sys
+import time
+import tracemalloc
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+import pytest
+import tornado.web
+from tornado.httpserver import HTTPServer
+from tornado.testing import bind_unused_port
+
+try:
+    import inotify_simple  # noqa: F401
+except ImportError:
+    # Linux only; the upload path under test does not watch anything
+    _flags = SimpleNamespace(**{n: 0 for n in (
+        "CREATE", "DELETE", "MODIFY", "MOVED_TO", "MOVED_FROM", "ONLYDIR",
+        "CLOSE_WRITE", "IGNORED", "ISDIR")})
+    sys.modules["inotify_simple"] = SimpleNamespace(  # type: ignore
+        INotify=None, Event=None, flags=_flags)
+
+from moonraker.common import KlippyState, WebRequest
+from moonraker.components import gcode_preprocessor
+from moonraker.components.application import FileUploadHandler
+from moonraker.components.file_manager.file_manager import FileManager
+from moonraker.components.klippy_apis import KlippyAPI
+from moonraker.components.klippy_connection import KlippyConnection
+from moonraker.utils.exceptions import ServerError
+
+MiB = 1 << 20
+BIG_SIZE = 500 * MiB
+MIN_BIG_SIZE = 100 * MiB
+ANSWER_LIMIT = .2
+# Ten times as often as a person could press it, so every step is sampled
+STOP_INTERVAL = .01
+# Peak of Python's own allocations (tracemalloc), whatever the file's size
+MEMORY_LIMIT = 32 * MiB
+
+
+class _EventLoop:
+    def __init__(self, spans: List[Any]) -> None:
+        self.spans = spans
+
+    def run_in_thread(self, callback: Any, *args: Any) -> Any:
+        start = time.monotonic()
+        fut = asyncio.get_running_loop().run_in_executor(None, callback, *args)
+        name = getattr(callback, "__name__", "?")
+        fut.add_done_callback(
+            lambda _: self.spans.append((name, start, time.monotonic())))
+        return fut
+
+    def get_loop_time(self) -> float:
+        return asyncio.get_running_loop().time()
+
+    def register_callback(self, callback: Any, *args: Any) -> None:
+        loop = asyncio.get_running_loop()
+        loop.call_soon(lambda: loop.create_task(callback(*args)))
+
+
+class _Server:
+    error = ServerError
+
+    def __init__(self) -> None:
+        self.components: Dict[str, Any] = {}
+        # (step, start, end) of everything handed to a worker thread
+        self.spans: List[Any] = []
+
+    def lookup_component(self, name: str, default: Any = None) -> Any:
+        return self.components.get(name, default)
+
+    def get_event_loop(self) -> _EventLoop:
+        return _EventLoop(self.spans)
+
+    def send_event(self, *args: Any) -> None:
+        pass
+
+
+class _Printer:
+    """KlippyAPI, KlippyConnection and the G-code check, over a stub Klippy."""
+
+    def __init__(self, tmp_path: Any) -> None:
+        self.server = server = _Server()
+        self.sent: List[str] = []
+        self.print_state = "standby"
+        self.root = tmp_path / "gcodes"
+        self.root.mkdir()
+        binary = tmp_path / "postprocessor"
+        binary.write_bytes(b"stand-in")
+
+        klippy = KlippyConnection.__new__(KlippyConnection)
+        klippy.server = server  # type: ignore
+        klippy.event_loop = server.get_event_loop()  # type: ignore
+        klippy.pending_requests = {}
+        klippy.stop_count = 0
+        klippy.writer = object()  # type: ignore
+        klippy.closing = False
+        klippy._state = KlippyState.READY
+        klippy._klippy_initializing = False
+        klippy.subscriptions = {}
+        klippy.subscription_cache = {}
+
+        async def write(request: Any) -> None:
+            self.sent.append(request.params.get("script", request.rpc_method))
+            request.set_result("ok")
+
+        klippy._write_request = write  # type: ignore
+        self.klippy = klippy
+
+        guard = gcode_preprocessor.GCodePreprocessorComponent.__new__(
+            gcode_preprocessor.GCodePreprocessorComponent)
+        guard.server = server  # type: ignore
+        guard.binary = str(binary)
+        guard.timeout = 10.
+        guard.key_path = str(tmp_path / "marker.key")
+        guard._key = None
+        guard._binary_digest = None
+        self.guard = guard
+
+        kapis = KlippyAPI.__new__(KlippyAPI)
+        kapis.server = server  # type: ignore
+        kapis.klippy = klippy
+        self.kapis = kapis
+
+        server.components.update(
+            gcode_preprocessor=guard,
+            file_manager=SimpleNamespace(
+                get_directory=lambda _: str(self.root)),
+            job_state=SimpleNamespace(
+                get_last_stats=lambda: {"state": self.print_state}))
+
+    def make_file(self, path: Any, size: int) -> None:
+        """A G-code file with no marker, written a block at a time."""
+        line = b"G1 X10 Y10 E0.1 F3000\n"
+        block = line * (MiB // len(line))
+        with open(path, "wb") as f:
+            for _ in range(max(1, size // len(block))):
+                f.write(block)
+
+    def make_marked(self, name: str, size: int = MiB) -> None:
+        self.make_file(self.root / name, size)
+        self.guard._write_marker(str(self.root / name))
+
+    async def request(self, endpoint: str, **args: Any) -> Any:
+        return await self.klippy.request(
+            WebRequest(endpoint, args))  # type: ignore[arg-type]
+
+
+def _big_size(path: Any) -> int:
+    # An upload holds two copies on disk for a moment
+    return min(BIG_SIZE, shutil.disk_usage(path).free // 4)
+
+
+def _shutdown(printer: _Printer) -> None:
+    printer.server.send_event = lambda *_: None  # type: ignore
+    printer.klippy._process_status_update(
+        0., {"webhooks": {"state": "shutdown"}})
+
+
+STOPS = {
+    "emergency_stop": lambda p: p.request("emergency_stop"),
+    "m112": lambda p: p.request("gcode/script", script="M112"),
+    "m112-numbered": lambda p: p.request(
+        "gcode/script", script="n5 m112*97"),
+    "cancel_print": lambda p: p.request(
+        "gcode/script", script="CANCEL_PRINT"),
+    "pause_resume-cancel": lambda p: p.kapis.cancel_print(),
+    "klippy-shutdown": _shutdown,
+}
+
+
+def _run_with_stop(printer: _Printer, name: str, stop: Any) -> Any:
+    """Starts ``name``, stops while its file is being checked, and returns
+    (start outcome, whether the check was still going at the stop)."""
+    async def run() -> Any:
+        checking = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        verify = printer.guard.verify_file
+
+        def verify_in_thread(path: str) -> bool:
+            loop.call_soon_threadsafe(checking.set)
+            result = verify(path)
+            time.sleep(.05)  # a small file is not over before the stop
+            return result
+
+        printer.guard.verify_file = verify_in_thread  # type: ignore
+        start = loop.create_task(printer.kapis.start_print(name))
+        await checking.wait()
+        answer = stop(printer)
+        if answer is not None:
+            await answer
+        still_checking = not start.done()
+        try:
+            await start
+        except ServerError as e:
+            return e, still_checking
+        return None, still_checking
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("stop", list(STOPS))
+def test_stop_during_the_check_calls_the_start_off(
+    tmp_path: Any, stop: str
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.make_marked("a.gcode")
+    error, still_checking = _run_with_stop(printer, "a.gcode", STOPS[stop])
+    assert still_checking
+    assert error is not None and error.status_code == 409
+    assert not any("SDCARD_PRINT_FILE" in s for s in printer.sent)
+
+
+async def _stops_while(printer: _Printer, work: Any) -> Any:
+    """Runs ``work`` while a stop falls due every STOP_INTERVAL.  Returns
+    (when due, seconds until answered) of each stop, the peak of memory
+    allocated meanwhile, and what ``work`` raised."""
+    stops: List[Any] = []
+    done = False
+
+    async def press() -> None:
+        due = time.monotonic()
+        while not done:
+            due += STOP_INTERVAL
+            await asyncio.sleep(max(0., due - time.monotonic()))
+            await printer.request("emergency_stop")
+            stops.append((due, time.monotonic() - due))
+
+    tracemalloc.start()
+    presser = asyncio.ensure_future(press())
+    error = None
+    try:
+        # the first stop is pending when the work begins
+        await asyncio.sleep(0)
+        await work
+    except ServerError as e:
+        error = e
+    finally:
+        done = True
+        await presser
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+    return stops, peak, error
+
+
+def _by_step(printer: _Printer, stops: List[Any]) -> str:
+    """The slowest stop that fell within each worker thread step."""
+    worst: Dict[str, float] = {}
+    for name, start, end in printer.server.spans:
+        for due, took in stops:
+            if due <= end and due + took >= start:
+                worst[name] = max(took, worst.get(name, 0.))
+    return ", ".join(f"{n} {t * 1000:.0f} ms" for n, t in worst.items())
+
+
+# Sends an upload with "start the print" ticked, as a slicer does, from a
+# process of its own so that it takes no time from the server's
+CLIENT = """
+import http.client, sys
+port, path = int(sys.argv[1]), sys.argv[2]
+edge = "muonboundary"
+def field(name, value):
+    return ('--%s\\r\\nContent-Disposition: form-data; name="%s"\\r\\n'
+            '\\r\\n%s\\r\\n' % (edge, name, value)).encode()
+head = field("print", "true") + (
+    '--%s\\r\\nContent-Disposition: form-data; name="file"; '
+    'filename="big.gcode"\\r\\n\\r\\n' % edge).encode()
+tail = ('\\r\\n--%s--\\r\\n' % edge).encode()
+import os
+conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+conn.putrequest("POST", "/server/files/upload")
+conn.putheader("Content-Type", "multipart/form-data; boundary=" + edge)
+conn.putheader("Content-Length", str(len(head) + os.path.getsize(path) + len(tail)))
+conn.endheaders()
+conn.send(head)
+with open(path, "rb") as f:
+    for block in iter(lambda: f.read(1 << 20), b""):
+        conn.send(block)
+conn.send(tail)
+print(conn.getresponse().status)
+"""
+
+
+async def _http_upload(printer: _Printer, path: Any) -> None:
+    """The file at ``path`` through the real upload handler."""
+    fm = _file_manager(printer)
+    printer.server.components["file_manager"] = fm
+    fm.get_directory = lambda _: str(printer.root)  # type: ignore
+    app = tornado.web.Application(
+        [("/server/files/upload", FileUploadHandler,
+          {"max_upload_size": 1024 * MiB})],
+        server=printer.server)
+    sock, port = bind_unused_port()
+    server = HTTPServer(app)
+    server.add_sockets([sock])
+    try:
+        client = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", CLIENT, str(port), str(path),
+            stdout=asyncio.subprocess.PIPE)
+        out, _ = await client.communicate()
+        assert out.strip() == b"201", out
+    finally:
+        server.stop()
+
+
+def _file_manager(printer: _Printer) -> FileManager:
+    """The parts of FileManager an upload of a G-code file goes through."""
+    class _Lock(asyncio.Lock):
+        def setup(self, *args: Any) -> None:
+            pass
+
+    done = asyncio.Event()
+    done.set()
+    fm = FileManager.__new__(FileManager)
+    fm.server = printer.server  # type: ignore
+    fm.event_loop = printer.server.get_event_loop()  # type: ignore
+    fm.sync_lock = _Lock()  # type: ignore
+    fm.file_paths = {"gcodes": str(printer.root)}
+    fm.full_access_roots = {"gcodes"}
+    fm.queue_gcodes = False
+    fm.gcode_metadata = SimpleNamespace(  # type: ignore
+        parse_metadata=lambda *_: done)
+    fm.fs_observer = SimpleNamespace(  # type: ignore
+        on_item_create=lambda *_: None)
+    fm.check_reserved_path = lambda *_: True  # type: ignore
+    fm._check_calibration_path = lambda *_: None  # type: ignore
+    fm._handle_operation_check = lambda *_: True  # type: ignore
+    fm.get_path_info = lambda *_: {}  # type: ignore
+    fm._sched_changed_event = lambda *_, **__: {}  # type: ignore
+    printer.server.components["klippy_apis"] = printer.kapis
+    return fm
+
+
+@pytest.mark.parametrize("work", ["upload", "start", "start-unmarked"])
+def test_stops_are_answered_around_a_large_file(
+    tmp_path: Any, work: str
+) -> None:
+    size = _big_size(tmp_path)
+    if size < MIN_BIG_SIZE:
+        pytest.skip(f"not enough free disk: {size // MiB} MiB")
+    printer = _Printer(tmp_path)
+
+    async def no_postprocessor(path: str) -> None:
+        pass
+
+    printer.guard._invoke_preprocessor = no_postprocessor  # type: ignore
+    target = printer.root / "big.gcode"
+    staged = tmp_path / "staged"
+    if work == "upload":
+        printer.make_file(staged, size)
+    elif work == "start":
+        printer.make_marked("big.gcode", size)
+    else:
+        printer.make_file(target, size)
+
+    async def run() -> Any:
+        if work == "upload":
+            job = _http_upload(printer, staged)
+        else:
+            job = printer.kapis.start_print("big.gcode")
+        return await _stops_while(printer, job)
+
+    try:
+        stops, peak, error = asyncio.run(run())
+        assert printer.guard.verify_file(str(target))
+    finally:
+        for path in (target, staged):
+            if path.exists():
+                path.unlink()
+    slowest = max(took for _, took in stops)
+    figures = (
+        f"{work}: {size // MiB} MiB, {len(stops)} stops, slowest answer "
+        f"{slowest * 1000:.0f} ms, peak allocation {peak / MiB:.1f} MiB; "
+        f"per step: {_by_step(printer, stops)}")
+    print(figures)
+    assert slowest < ANSWER_LIMIT, figures
+    assert peak < MEMORY_LIMIT, figures
+    assert set(printer.sent) == {"emergency_stop"}, printer.sent
+    if work != "upload":
+        assert error is not None and error.status_code == 409
+
+
+@pytest.mark.parametrize("content", [
+    b"", b"G28", b"G28\n", b"G28\nG1 X1\n\n", b"A" * 9000,
+    b"; muon-safety-pass v1 sha256=" + b"0" * 64 + b" tag=" + b"0" * 64 + b"\n",
+])
+def test_marker_round_trip(tmp_path: Any, content: bytes) -> None:
+    printer = _Printer(tmp_path)
+    path = str(printer.root / "a.gcode")
+    with open(path, "wb") as f:
+        f.write(content)
+    assert not printer.guard.verify_file(path)
+    printer.guard._write_marker(path)
+    assert printer.guard.verify_file(path)
+    with open(path, "rb") as f:
+        once = f.read()
+    printer.guard._write_marker(path)  # markers do not stack
+    with open(path, "rb") as f:
+        assert f.read() == once
+    body = once[:once.rindex(b"; muon-safety-pass")]
+    if not content.startswith(b";"):
+        assert body == content + (
+            b"\n" if content and not content.endswith(b"\n") else b"")
+    with open(path, "r+b") as f:
+        f.write(b"X")
+    assert not printer.guard.verify_file(path)
+
+
+def test_start_without_a_stop_is_sent(tmp_path: Any) -> None:
+    printer = _Printer(tmp_path)
+    printer.make_marked("a.gcode")
+    printer.server.send_event = lambda *_: None  # type: ignore
+    asyncio.run(printer.kapis.start_print("a.gcode"))
+    assert printer.sent == ['SDCARD_PRINT_FILE FILENAME="a.gcode"']
+
+
+def test_start_while_printing_is_refused_unread(tmp_path: Any) -> None:
+    printer = _Printer(tmp_path)
+    printer.make_marked("a.gcode")
+    printer.print_state = "printing"
+    printer.guard.verify_file = None  # type: ignore
+    with pytest.raises(ServerError) as err:
+        asyncio.run(printer.kapis.start_print("a.gcode"))
+    assert err.value.status_code == 400
+    assert printer.sent == []

@@ -89,6 +89,8 @@ import logging
 import tempfile
 import contextlib
 
+from typing import BinaryIO, Iterator
+
 from moonraker.confighelper import ConfigHelper
 
 # Create a module-level logger
@@ -104,16 +106,21 @@ MARKER_RE = re.compile(
 
 DEFAULT_TIMEOUT = 120.0
 KEY_BYTES = 32
+# A file is read, hashed and written this much at a time, so that no copy of
+# the whole of it is ever held and everything else gets its turn in between.
+BLOCK_SIZE = 1 << 20
+# The longest line taken for a marker
+MAX_MARKER_LINE = 4096
 
 
-def split_marker(data: bytes) -> tuple[bytes, tuple[str, str] | None]:
-    """Split ``data`` into (body, marker_fields).
+def split_marker(f: BinaryIO) -> tuple[int, tuple[str, str] | None]:
+    """Find the body of the open file ``f``: (length of the body, marker_fields).
 
-    ``body`` is the file with its trailing marker block removed and *every other
+    The body is the file with its trailing marker block removed and *every other
     byte preserved exactly*, including the newline that terminates the last real
     G-code line.  Getting that boundary wrong in either direction silently
     breaks verification for every file, so it is spelled out rather than done
-    with a regex over the whole buffer:
+    with a regex over the whole file:
 
       - a marker only counts at the very end of the file.  A marker line pasted
         into the middle is ordinary content and is hashed as such.
@@ -121,22 +128,40 @@ def split_marker(data: bytes) -> tuple[bytes, tuple[str, str] | None]:
         them) but the fields returned are those of the last line in the file,
         which is the one verification must check.
       - the marker line's own newline goes with the marker, not the body.
+
+    Only the tail of the file is read.
     """
     fields: tuple[str, str] | None = None
-    end = len(data)
+    end = f.seek(0, os.SEEK_END)
     while end:
-        chunk = data[:end]
-        # Drop the line's terminating newline, if it has one, before locating
-        # the start of that line.
-        without_nl = chunk[:-1] if chunk.endswith(b"\n") else chunk
-        line_start = without_nl.rfind(b"\n") + 1
-        match = MARKER_RE.match(without_nl[line_start:])
+        start = max(0, end - MAX_MARKER_LINE)
+        f.seek(start)
+        tail = f.read(end - start)
+        # Leave out the line's terminating newline, if it has one, before
+        # locating the start of that line.
+        stop = len(tail) - 1 if tail.endswith(b"\n") else len(tail)
+        line_start = tail.rfind(b"\n", 0, stop) + 1
+        if line_start == 0 and start > 0:
+            break
+        match = MARKER_RE.match(tail[line_start:stop])
         if match is None:
             break
         if fields is None:
             fields = (match.group(1).decode(), match.group(2).decode())
-        end = line_start
-    return data[:end], fields
+        end = start + line_start
+    return end, fields
+
+
+def _read_blocks(f: BinaryIO, length: int) -> Iterator[memoryview]:
+    """The first ``length`` bytes of ``f``, in one reused buffer."""
+    view = memoryview(bytearray(BLOCK_SIZE))
+    f.seek(0)
+    while length > 0:
+        count = f.readinto(view[:min(length, BLOCK_SIZE)])
+        if not count:
+            return
+        length -= count
+        yield view[:count]
 
 
 # avoid_excluded_zone exit codes (GCodePostprocessor main.rs): 1 = REFUSED, the
@@ -261,12 +286,16 @@ class GCodePreprocessorComponent:
     # marker read/write (synchronous; callers run these off the event loop)
     # ------------------------------------------------------------------
 
-    def verify_bytes(self, data: bytes) -> bool:
-        body, fields = split_marker(data)
-        if fields is None:
-            return False
-        body_digest, tag = fields
-        if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), body_digest):
+    def verify_file(self, path: str) -> bool:
+        with open(path, "rb") as f:
+            end, fields = split_marker(f)
+            if fields is None:
+                return False
+            body_digest, tag = fields
+            digest = hashlib.sha256()
+            for block in _read_blocks(f, end):
+                digest.update(block)
+        if not hmac.compare_digest(digest.hexdigest(), body_digest):
             return False
         try:
             expected = self._tag(body_digest)
@@ -278,26 +307,31 @@ class GCodePreprocessorComponent:
 
     def _write_marker(self, path: str) -> str:
         """Re-write ``path`` with a fresh trailer.  Returns the body digest."""
-        with open(path, "rb") as f:
-            raw = f.read()
-        body, _ = split_marker(raw)
-        # The digest must cover the bytes as they will be stored, so normalise
-        # the final newline *before* hashing.  A file that did not end in a
-        # newline gains one; that is the only content change this makes.
-        if body and not body.endswith(b"\n"):
-            body += b"\n"
-        body_digest = hashlib.sha256(body).hexdigest()
-        marker = b"; %s sha256=%s tag=%s\n" % (
-            MARKER_VERSION, body_digest.encode(), self._tag(body_digest).encode()
-        )
         directory = os.path.dirname(path) or "."
         fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".muon-marker-")
         try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(body)
-                f.write(marker)
-                f.flush()
-                os.fsync(f.fileno())
+            digest = hashlib.sha256()
+            with os.fdopen(fd, "wb") as out, open(path, "rb") as f:
+                end, _ = split_marker(f)
+                last = b"\n"
+                for block in _read_blocks(f, end):
+                    digest.update(block)
+                    out.write(block)
+                    last = bytes(block[-1:])
+                # The digest must cover the bytes as they will be stored, so
+                # normalise the final newline *before* hashing.  A file that
+                # did not end in a newline gains one; that is the only content
+                # change this makes.
+                if last != b"\n":
+                    digest.update(b"\n")
+                    out.write(b"\n")
+                body_digest = digest.hexdigest()
+                out.write(b"; %s sha256=%s tag=%s\n" % (
+                    MARKER_VERSION, body_digest.encode(),
+                    self._tag(body_digest).encode()
+                ))
+                out.flush()
+                os.fsync(out.fileno())
             shutil.copymode(path, tmp_path)
             # os.replace is atomic within a directory, so a crash here leaves
             # either the pre-marker file or the marked one, never a torn file.
@@ -307,10 +341,6 @@ class GCodePreprocessorComponent:
                 os.remove(tmp_path)
             raise
         return body_digest
-
-    def _read(self, path: str) -> bytes:
-        with open(path, "rb") as f:
-            return f.read()
 
     # ------------------------------------------------------------------
     # enforcement entry points
@@ -361,8 +391,7 @@ class GCodePreprocessorComponent:
             # Not our error to raise -- let Klipper report the missing file.
             return
         eventloop = self.server.get_event_loop()
-        data = await eventloop.run_in_thread(self._read, full_path)
-        if self.verify_bytes(data):
+        if await eventloop.run_in_thread(self.verify_file, full_path):
             return
         LOG.info(
             "[gcode_preprocessor] '%s' has no valid safety marker; processing "
