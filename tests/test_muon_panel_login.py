@@ -100,6 +100,10 @@ def _authorization(force_logins: bool = True) -> Authorization:
     """An Authorization holding what the M1 config gives it, no more."""
     auth = Authorization.__new__(Authorization)
     auth._credential_lock = asyncio.Lock()
+    auth._hash_lock = asyncio.Semaphore(1)
+    auth._login_failures = {}
+    auth.failed_logins = {}
+    auth.max_logins = None
     auth.server = _AuthServer()  # type: ignore[assignment]
     auth.server.auth = auth
     auth.force_logins = force_logins

@@ -8,8 +8,10 @@ from this machine, as the printer's proxy's do, so X-Real-IP names the caller.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
+import time
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
@@ -20,8 +22,9 @@ from tornado.httpserver import HTTPServer
 from tornado.testing import bind_unused_port
 from tornado.web import HTTPError
 
-from moonraker.common import APIDefinition
+from moonraker.common import APIDefinition, RequestType, WebRequest
 from moonraker.components import application
+from moonraker.components import authorization as auth_mod
 from moonraker.components.aux_api_proxy import AuxAutoProxy
 from moonraker.utils.exceptions import ServerError
 
@@ -275,3 +278,75 @@ def test_other_muon_requests_are_unchanged(
     with pytest.raises(HTTPError) as err:
         _run(auth.authenticate_request(request))
     assert err.value.status_code == 401
+
+
+def _login(auth: Any, ip: str, password: str) -> Any:
+    request = WebRequest(
+        "/access/login", {"username": "admin", "password": password},
+        RequestType.POST, ip_addr=ipaddress.ip_address(ip))
+    return auth._handle_login(request)
+
+
+def test_sign_ins_are_hashed_off_the_loop_one_at_a_time(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    auth.login_timeout = 90
+    running, most = 0, 0
+    real = hashlib.pbkdf2_hmac
+
+    def slow(*args: Any) -> bytes:
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        time.sleep(.2)
+        running -= 1
+        return real(*args)
+
+    monkeypatch.setattr(auth_mod.hashlib, "pbkdf2_hmac", slow)
+
+    async def run() -> float:
+        auth._credential_lock = asyncio.Lock()
+        auth._hash_lock = asyncio.Semaphore(1)
+        job = asyncio.gather(*[
+            _login(auth, f"192.168.1.{n}", "wrong") for n in (1, 2, 3)
+        ], return_exceptions=True)
+        held, last = 0., time.monotonic()
+        while not job.done():
+            await asyncio.sleep(.01)
+            held, last = max(held, time.monotonic() - last), time.monotonic()
+        return held
+
+    assert asyncio.run(run()) < .1
+    assert most == 1
+
+
+def test_failed_sign_ins_are_limited_per_address(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    auth.login_timeout = 90
+    clock = [1000.]
+    monkeypatch.setattr(auth_mod.time, "monotonic", lambda: clock[0])
+
+    def attempt(ip: str, password: str = "wrong") -> int:
+        async def run() -> Any:
+            auth._credential_lock = asyncio.Lock()
+            auth._hash_lock = asyncio.Semaphore(1)
+            return await _login(auth, ip, password)
+        try:
+            asyncio.run(run())
+        except ServerError as e:
+            return e.status_code
+        return 200
+
+    limit = auth_mod.LOGIN_FAILURE_LIMIT
+    assert 429 not in [attempt(LAN) for _ in range(limit)]
+    assert attempt(LAN) == 429
+    assert attempt(LAN, "correct horse") == 429
+    assert attempt("192.168.1.51", "correct horse") == 200
+    # the stop and the identity are not sign-ins
+    assert _send(auth, STOP, "POST", LAN)[0] == 200
+    assert _read_identity(auth, LAN)[0] == 200
+    clock[0] += auth_mod.LOGIN_FAILURE_TIME
+    assert attempt(LAN, "correct horse") == 200

@@ -67,6 +67,10 @@ PRUNE_CHECK_TIME = 300.
 USER_TABLE = "authorized_users"
 AUTH_SOURCES = ["moonraker", "ldap"]
 HASH_ITER = 100000
+# Sign-ins that did not succeed, counted per address over the last
+# LOGIN_FAILURE_TIME seconds; at LOGIN_FAILURE_LIMIT the next one is refused.
+LOGIN_FAILURE_LIMIT = 10
+LOGIN_FAILURE_TIME = 60.
 API_USER = "_API_KEY_USER_"
 TRUSTED_USER = "_TRUSTED_USER_"
 RESERVED_USERS = [API_USER, TRUSTED_USER]
@@ -163,6 +167,9 @@ class UserSqlDefinition(SqlTableDefinition):
 class Authorization:
     def __init__(self, config: ConfigHelper) -> None:
         self._credential_lock = asyncio.Lock()
+        # Password hashes are made off the loop, one at a time
+        self._hash_lock = asyncio.Semaphore(1)
+        self._login_failures: Dict[IPAddr, List[float]] = {}
         self.server = config.get_server()
         self.login_timeout = config.getint('login_timeout', 90)
         self.force_logins = config.getboolean('force_logins', False)
@@ -403,6 +410,15 @@ class Authorization:
             raise HTTPError(
                 401, "Unauthorized, Maximum Login Attempts Reached"
             )
+        if ip is not None:
+            now = time.monotonic()
+            recent = [t for t in self._login_failures.get(ip, ())
+                      if now - t < LOGIN_FAILURE_TIME]
+            if len(recent) >= LOGIN_FAILURE_LIMIT:
+                raise self.server.error(
+                    "Too many failed sign-ins. Try again in a minute.", 429)
+            # Counted now, taken back on success: ones still being checked count
+            self._login_failures[ip] = recent + [now]
         try:
             ret = await self._login_jwt_user(web_request)
         except asyncio.CancelledError:
@@ -414,7 +430,16 @@ class Authorization:
             raise
         if ip is not None:
             self.failed_logins.pop(ip, None)
+            self._login_failures.pop(ip, None)
         return ret
+
+    async def _hash_password(self, password: str, salt: bytes) -> str:
+        # A fraction of a second of work: everything else goes on meanwhile
+        async with self._hash_lock:
+            digest = await asyncio.get_running_loop().run_in_executor(
+                None, hashlib.pbkdf2_hmac,
+                'sha256', password.encode(), salt, HASH_ITER)
+        return digest.hex()
 
     async def _handle_logout(self, web_request: WebRequest) -> Dict[str, str]:
         async with self._credential_lock:
@@ -558,12 +583,14 @@ class Authorization:
             raise self.server.error(
                 "This password can only be changed at the printer's panel.", 403)
         salt = bytes.fromhex(user_info.salt)
-        hashed_pass = hashlib.pbkdf2_hmac(
-            'sha256', password.encode(), salt, HASH_ITER).hex()
-        if hashed_pass != user_info.password:
+        current_pass = user_info.password
+        hashed_pass = await self._hash_password(password, salt)
+        if hashed_pass != current_pass:
             raise self.server.error("Invalid Password")
-        new_hashed_pass = hashlib.pbkdf2_hmac(
-            'sha256', new_pass.encode(), salt, HASH_ITER).hex()
+        new_hashed_pass = await self._hash_password(new_pass, salt)
+        if (self.users.get(username) is not user_info
+                or user_info.password != current_pass):
+            raise self.server.error("The user changed meanwhile", 409)
         self.users[username].password = new_hashed_pass
         await self._sync_user(username)
         return {
@@ -631,8 +658,9 @@ class Authorization:
             if username in self.users:
                 raise self.server.error(f"User {username} already exists")
             salt = secrets.token_bytes(32)
-            hashed_pass = hashlib.pbkdf2_hmac(
-                'sha256', password.encode(), salt, HASH_ITER).hex()
+            hashed_pass = await self._hash_password(password, salt)
+            if username in self.users:
+                raise self.server.error(f"User {username} already exists")
             user_info = UserInfo(
                 username=username,
                 password=hashed_pass,
@@ -657,8 +685,9 @@ class Authorization:
                     f"specify source '{auth_src}'", 401
                 )
             salt = bytes.fromhex(user_info.salt)
-            hashed_pass = hashlib.pbkdf2_hmac(
-                'sha256', password.encode(), salt, HASH_ITER).hex()
+            hashed_pass = await self._hash_password(password, salt)
+            if self.users.get(username) is not user_info:
+                raise self.server.error(f"Unregistered User: {username}")
             action = "user_logged_in"
             if hashed_pass != user_info.password:
                 raise self.server.error("Invalid Password")
@@ -834,8 +863,7 @@ class Authorization:
             event = "authorization:user_deleted"
         else:
             salt = secrets.token_bytes(32)
-            hashed_pass = hashlib.pbkdf2_hmac(
-                'sha256', password.encode(), salt, HASH_ITER).hex()
+            hashed_pass = await self._hash_password(password, salt)
             user = UserInfo(
                 username=username, password=hashed_pass, salt=salt.hex(),
                 groups=[muon_floor.NETWORK_ROLE, muon_floor.PANEL_LOGIN_GROUP]
@@ -998,6 +1026,9 @@ class Authorization:
 
     def _prune_conn_handler(self, eventtime: float) -> float:
         cur_time = time.time()
+        for ip, times in list(self._login_failures.items()):
+            if time.monotonic() - times[-1] >= LOGIN_FAILURE_TIME:
+                del self._login_failures[ip]
         for ip, user_info in list(self.trusted_users.items()):
             exp_time: float = user_info['expires_at']
             if cur_time >= exp_time:
