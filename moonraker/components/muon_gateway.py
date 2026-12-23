@@ -65,6 +65,15 @@
 # request without them names nobody, and `muon_access` decides it as the least
 # there is: a signed-out guest with a Viewer's role, off the home network and
 # unidentified (KAN-877). It used to be admin with Operator.
+#
+# THE NEARBY STOP (KAN-12440)
+#
+# `"nearby_estop": true` says the caller has no access and is here to stop the
+# printer. It comes only with level signed_out_guest and role viewer. A token
+# with it reaches POST /printer/emergency_stop and the JSON-RPC
+# printer.emergency_stop and nothing else, also during Bluetooth set-up.
+# muon-link has applied the owner's "Anyone nearby can emergency-stop" switch
+# before it asks, so it is not read again here.
 
 from __future__ import annotations
 
@@ -125,6 +134,8 @@ class GatewayUser(UserInfo):
     #: folder (the Owner only). Absent means False, so a Moonraker newer than
     #: its muon-link fails closed.
     may_edit_calibration: bool = False
+    #: KAN-12440: the emergency stop and nothing else (see THE NEARBY STOP).
+    nearby_estop: bool = False
 
 
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
@@ -184,6 +195,13 @@ def parse_principal(line: bytes) -> Dict[str, Any]:
     principal = request.get("principal")
     home = request.get("home", False)
     may_edit = request.get("may_edit_calibration", False)
+    if "nearby_estop" in request and (
+        not isinstance(request["nearby_estop"], bool)
+        or level != "signed_out_guest" or role != "viewer"
+    ):
+        raise ValueError(
+            "nearby_estop is true or false, with level signed_out_guest "
+            "and role viewer only")
     if level is None and role is None:
         if (principal is not None or "home" in request
                 or "may_edit_calibration" in request):
@@ -210,6 +228,8 @@ def parse_principal(line: bytes) -> Dict[str, Any]:
     }
     if "may_edit_calibration" in request:
         fields["may_edit_calibration"] = may_edit
+    if "nearby_estop" in request:
+        fields["nearby_estop"] = request["nearby_estop"]
     if principal is not None:
         fields["principal"] = principal
     return fields

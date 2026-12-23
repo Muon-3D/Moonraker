@@ -97,6 +97,13 @@ NEARBY_STOP_REQUEST = ("/printer/emergency_stop", "POST")
 # is. aux_api_proxy answers nobody signed in with the name and identity only.
 NEARBY_IDENTITY_REQUEST = ("/server/muon/identity", "GET")
 NEARBY_ESTOP_PATH = "/run/muon-link/nearby_estop"
+# MUON, KAN-12440: what a no-access stop token is accepted on: the stop, and the
+# two transports its JSON-RPC form comes over, where each call is checked.
+NEARBY_STOP_TOKEN_REQUESTS = frozenset((
+    ("/printer/emergency_stop", "POST"),
+    ("/websocket", "GET"),
+    ("/server/jsonrpc", "POST"),
+))
 # muon_gateway token levels above a signed-out guest. No level at all, or one
 # this module does not know, is a signed-out guest (KAN-877).
 SIGNED_IN_LEVELS = frozenset(("signed_in_guest", "member", "admin"))
@@ -1113,6 +1120,9 @@ class Authorization:
                 logging.info(f"Oneshot Token IP Mismatch: expected{ip_addr}"
                              f", Recd: {cur_ip}")
                 return None
+            if (muon_floor.nearby_stop_only(user)
+                    and (endpoint, method) not in NEARBY_STOP_TOKEN_REQUESTS):
+                raise HTTPError(403, "This token is for the emergency stop only")
             if not self.panel_password_allows(user, cur_ip, endpoint, method):
                 if (user is not None and
                         user.source == muon_floor.GATEWAY_USER_SOURCE):

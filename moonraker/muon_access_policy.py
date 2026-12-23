@@ -1044,6 +1044,9 @@ def check_access(
         if _files is not None:
             _files.check(endpoint, request_type, args or {}, PANEL_PRINCIPAL)
         return
+    if endpoint == "emergency_stop" and muon_floor.nearby_stop_only(user):
+        # KAN-12440: also from a phone in Bluetooth set-up, held below
+        return
     if (
         (endpoint, getattr(request_type, "name", None)) in AUTH_BOOTSTRAP
         and ip_addr is not None
@@ -1152,6 +1155,8 @@ def register_notification_filter(name: str, func: NotificationFilter) -> None:
 
 
 def filter_notification(name: str, data: Any, connection: Any) -> Any:
+    if muon_floor.nearby_stop_only(getattr(connection, "user_info", None)):
+        return None
     extra = _notification_filters.get(name)
     if extra is not None:
         data = extra(data, connection)

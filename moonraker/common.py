@@ -246,6 +246,8 @@ class APIDefinition:
         # JSON-RPC calls -- which authenticate once and are never matched
         # against a path again -- as well as plain HTTP.  See muon_floor.py.
         muon_floor.check_floor(self.endpoint, transport, ip_addr, request_type)
+        # MUON, KAN-12440: a no-access stop token is for the stop alone
+        muon_floor.check_nearby_stop(self.endpoint, user)
         # MUON, KAN-436: a phone setting the printer up over Bluetooth reaches
         # the setup routes only, whatever muon-link let through.
         muon_floor.check_bluetooth(self.endpoint, transport, ip_addr, user)

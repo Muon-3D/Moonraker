@@ -641,6 +641,21 @@ def is_bluetooth_setup_endpoint(endpoint: str) -> bool:
     return _matches(endpoint, BLUETOOTH_SETUP_PREFIXES)
 
 
+def nearby_stop_only(user: Optional[Any]) -> bool:
+    """KAN-12440: a muon_gateway token that says it is here for the emergency
+    stop. It reaches that and nothing else (check_nearby_stop)."""
+    return (
+        getattr(user, "source", None) == GATEWAY_USER_SOURCE
+        and getattr(user, "nearby_estop", False) is True
+    )
+
+
+def check_nearby_stop(endpoint: str, user: Optional[Any] = None) -> None:
+    """Refuse such a token every call but the stop."""
+    if nearby_stop_only(user) and endpoint != "emergency_stop":
+        raise ServerError(f"'{endpoint}' is not available to this caller", 403)
+
+
 def bluetooth_setup_caller(
     transport: Optional[Any] = None, ip_addr: Optional[Any] = None,
     user: Optional[Any] = None,
@@ -672,6 +687,8 @@ def check_bluetooth(
     user: Optional[Any] = None,
 ) -> None:
     """Hold an unenrolled Bluetooth caller to the setup routes."""
+    if endpoint == "emergency_stop" and nearby_stop_only(user):
+        return
     if not bluetooth_setup_caller(transport, ip_addr, user):
         return
     if is_bluetooth_setup_endpoint(endpoint):

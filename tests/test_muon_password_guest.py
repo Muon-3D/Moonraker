@@ -296,3 +296,26 @@ def test_the_access_table_still_allows_the_guest_the_stop(guest):
             ipaddress.ip_address(address), _user(line))
     finally:
         muon_access_policy.set_state(None)
+
+
+# KAN-12440: the claim of a no-access stop token narrows it to the stop
+NEARBY_STOP = {
+    name: (address, _line("signed_out_guest", "viewer", nearby_estop=True))
+    for name, address in (("network", SENTINEL), ("bluetooth", BLUETOOTH))
+}
+
+
+@pytest.mark.parametrize("password", [True, False])
+@pytest.mark.parametrize("shape", list(NEARBY_STOP))
+def test_a_stop_token_is_accepted_for_the_stop_alone(
+    shape: str, password: bool
+) -> None:
+    auth = _printer(password)
+    for path, verb in (("/printer/emergency_stop", "POST"),
+                       ("/websocket", "GET"), ("/server/jsonrpc", "POST")):
+        _send(auth, NEARBY_STOP[shape], path, verb)
+    for path, verb in LOST + [("/server/info", "GET"),
+                              ("/access/info", "GET")]:
+        with pytest.raises(HTTPError) as err:
+            _send(auth, NEARBY_STOP[shape], path, verb, False)
+        assert err.value.status_code == 403, path

@@ -83,6 +83,13 @@ TOKENS = [
     token("signed_out_guest", "viewer", False),
 ]
 
+#: KAN-12440: the token of a caller with no access who is here for the stop.
+NEARBY_STOP_TOKEN = GatewayUser(
+    "muon-link:0123456789abcdef", "", source="muon_gateway",
+    principal="device:abcd", access_level="signed_out_guest",
+    access_role="viewer", nearby_estop=True,
+)
+
 # muon-link's BLUETOOTH_SETUP_RULES, written out: what a phone being set up
 # over Bluetooth reaches.
 SETUP_ROUTES: List[Tuple[str, RequestType, Dict[str, Any]]] = [
@@ -207,9 +214,15 @@ def access_states() -> List[policy.AccessState]:
 
 
 class TestTheFloorHoldsBluetoothToSetup:
-    @pytest.mark.parametrize("user", TOKENS + [None, TRUSTED_USER])
+    @pytest.mark.parametrize(
+        "user", TOKENS + [None, TRUSTED_USER, NEARBY_STOP_TOKEN])
     @pytest.mark.parametrize("endpoint,rtype,args", OUTSIDE)
     def test_everything_but_setup_is_refused(self, endpoint, rtype, args, user):
+        if user is NEARBY_STOP_TOKEN:
+            # the stop, by that claim only, and not one thing more
+            message = refusal(endpoint, rtype, args, BLUETOOTH, user)
+            assert (message is None) == (endpoint == "emergency_stop"), message
+            return
         for level in (muon_floor.LEVEL_OPEN, muon_floor.LEVEL_PROTECTED):
             muon_floor.set_protection_level(level)
             message = refusal(endpoint, rtype, args, BLUETOOTH, user)
@@ -523,6 +536,69 @@ class TestAfterSetupIsComplete:
         harness.setup.doc["state"] = "new"
         p = policy.resolve_principal(HTTP, BLUETOOTH, enrolled, "open", HOME)
         assert p is not None and p.kind == "bluetooth"
+
+
+class TestTheNearbyStopClaim:
+    @pytest.mark.parametrize("ip_addr", [BLUETOOTH, SENTINEL])
+    @pytest.mark.parametrize("complete", [False, True])
+    # POST over HTTP; the JSON-RPC call of a Klipper endpoint arrives as GET
+    @pytest.mark.parametrize("rtype", [RequestType.POST, RequestType.GET])
+    def test_the_stop_is_reached_under_every_setting(
+        self, ip_addr, complete, rtype
+    ):
+        if complete:
+            setup_is_complete()
+        for state in access_states():
+            policy.set_state(state)
+            assert refusal("emergency_stop", rtype, {}, ip_addr,
+                           NEARBY_STOP_TOKEN) is None, state
+
+    @pytest.mark.parametrize("ip_addr", [BLUETOOTH, SENTINEL])
+    @pytest.mark.parametrize("complete", [False, True])
+    @pytest.mark.parametrize("endpoint,rtype,args", SETUP_ROUTES + [
+        r for r in OUTSIDE if r[0] != "emergency_stop"])
+    def test_nothing_else_is(self, ip_addr, complete, endpoint, rtype, args):
+        if complete:
+            setup_is_complete()
+        assert refusal(
+            endpoint, rtype, args, ip_addr, NEARBY_STOP_TOKEN) is not None
+
+    def test_it_hears_no_notification(self):
+        connection = SimpleNamespace(
+            user_info=NEARBY_STOP_TOKEN, ip_addr=SENTINEL,
+            transport_type=HTTP.transport_type)
+        for name in ("muon_setup:state_changed", "gcode_response",
+                     "filelist_changed"):
+            assert policy.filter_notification(name, {}, connection) is None
+
+    def test_it_is_not_the_claim_of_another_kind_of_user(self):
+        user = SimpleNamespace(source="moonraker", nearby_estop=True)
+        assert not muon_floor.nearby_stop_only(user)
+
+    @pytest.mark.parametrize("transport", [{}, {"transport": "bluetooth"}])
+    def test_the_token_request_carries_it(self, transport):
+        line = json.dumps(dict(
+            client="a" * 64, principal="d" * 128, level="signed_out_guest",
+            role="viewer", home=False, nearby_estop=True, **transport,
+        )).encode()
+        muon_gateway.parse_token_request(line)
+        assert muon_gateway.parse_principal(line)["nearby_estop"] is True
+
+    @pytest.mark.parametrize("fields", [
+        {"level": "signed_out_guest", "role": "operator", "nearby_estop": True},
+        {"level": "signed_in_guest", "role": "viewer", "nearby_estop": True},
+        {"level": "member", "role": "viewer", "nearby_estop": True},
+        {"level": "admin", "role": "operator", "nearby_estop": True},
+        {"nearby_estop": True},
+        {"level": "admin", "role": "operator", "nearby_estop": False},
+        {"level": "signed_out_guest", "role": "viewer", "nearby_estop": "true"},
+        {"level": "signed_out_guest", "role": "viewer", "nearby_estop": 1},
+        {"level": "signed_out_guest", "role": "viewer", "nearby_estop": None},
+    ])
+    def test_otherwise_no_token_is_given(self, fields):
+        line = json.dumps(dict(client="ab", **fields)).encode()
+        with pytest.raises(ValueError):
+            muon_gateway.parse_principal(line)
 
 
 class TestTheTokenRequest:
