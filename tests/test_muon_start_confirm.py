@@ -109,6 +109,26 @@ class TestConfirm:
             endpoint, RequestType.POST, {"id": "abc"}) == start
         assert [action.name for action in start] == ["print"]
 
+    @pytest.mark.parametrize("endpoint", [
+        "/printer/print/confirm", "m1_machine/confirm_start"])
+    def test_one_name_makes_it_the_printers_screen_only(
+        self, endpoint: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def refused(level: int) -> bool:
+            who = policy.Principal("gateway", "a", level, policy.OPERATOR,
+                                   True, True)
+            state = policy.AccessState(
+                entry=policy.ENTRY_OPEN, owner=policy.OWNER_ACCOUNT)
+            action, = policy.classify(endpoint, RequestType.POST, {"id": "a"})
+            assert policy.decide_action(
+                action, policy.PANEL_PRINCIPAL, state).allowed
+            return not policy.decide_action(action, who, state).allowed
+
+        assert not refused(policy.SIGNED_OUT_GUEST)
+        monkeypatch.setattr(policy, "CONFIRM_START_ACTION", "panel_only")
+        assert refused(policy.SIGNED_OUT_GUEST)
+        assert refused(policy.ADMIN)
+
 
 class TestStartTime:
     def test_a_start_tells_klipper_until_when(self, server: _Server) -> None:
