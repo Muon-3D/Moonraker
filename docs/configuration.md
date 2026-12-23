@@ -525,6 +525,10 @@ force_logins: False
 default_source: moonraker
 #   The default source used to authenticate user logins. Can be "ldap" or
 #   "moonraker"  The default is "moonraker".
+nearby_estop_path: /run/muon-link/nearby_estop
+#   The file that holds the owner's "Anyone nearby can emergency-stop" switch.
+#   Unless it says "off", POST /printer/emergency_stop needs no sign-in from
+#   the printer's own networks.  The default is shown.
 ```
 
 /// Tip

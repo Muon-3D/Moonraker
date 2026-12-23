@@ -17,6 +17,7 @@ import ipaddress
 import re
 import socket
 import logging
+from urllib.parse import urlsplit
 from tornado.web import HTTPError
 from libnacl.sign import Signer, Verifier
 from ..utils import json_wrapper as jsonw
@@ -87,6 +88,12 @@ PASSWORD_GUEST_REQUESTS = frozenset((
 PASSWORD_GUEST_CALLS = frozenset((
     "/server/info", "/access/info", "/server/muon/identity", "emergency_stop",
 ))
+# MUON, KAN-12440: the one request a signed-out caller on the printer's own
+# networks may make whether or not sign-in is required, unless the owner has
+# switched "Anyone nearby can emergency-stop" off. muon-link publishes the
+# switch in this file.
+NEARBY_STOP_REQUEST = ("/printer/emergency_stop", "POST")
+NEARBY_ESTOP_PATH = "/run/muon-link/nearby_estop"
 # muon_gateway token levels above a signed-out guest. No level at all, or one
 # this module does not know, is a signed-out guest (KAN-877).
 SIGNED_IN_LEVELS = frozenset(("signed_in_guest", "member", "admin"))
@@ -149,6 +156,8 @@ class Authorization:
         self.server = config.get_server()
         self.login_timeout = config.getint('login_timeout', 90)
         self.force_logins = config.getboolean('force_logins', False)
+        self.nearby_estop_path = config.get(
+            'nearby_estop_path', NEARBY_ESTOP_PATH)
         self.default_source = config.get('default_source', "moonraker").lower()
         self.enable_api_key = config.getboolean('enable_api_key', True)
         self.max_logins = config.getint("max_login_attempts", None, above=0)
@@ -1117,8 +1126,70 @@ class Authorization:
             return False
         return self.failed_logins.get(ip_addr, 0) >= self.max_logins
 
+    def _endpoint_of(self, request: HTTPServerRequest) -> str:
+        path: str = getattr(request, "path", "")
+        app = self.server.lookup_component("application", None)
+        return path if app is None else app.parse_endpoint(path)
+
+    @staticmethod
+    def _client_address(request: HTTPServerRequest) -> Optional[IPAddr]:
+        """The address the caller is really at. ``remote_ip`` comes from a
+        header, which is believed only from a proxy on this machine; from any
+        other peer it is the connection's own address that counts."""
+        try:
+            context = request.connection.context  # type: ignore
+            peer = ipaddress.ip_address(context._orig_remote_ip)
+            if not muon_floor.local_address(peer):
+                return peer
+            return ipaddress.ip_address(request.remote_ip)  # type: ignore
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    async def _from_own_network(self, request: HTTPServerRequest) -> bool:
+        """A caller on the printer's own networks, not sent by a foreign
+        website."""
+        ip = self._client_address(request)
+        if ip is None or not await self._check_authorized_ip(ip):
+            return False
+        origin: Optional[str] = request.headers.get("Origin")
+        if origin is None:
+            return True
+        # The same two ways a websocket's origin is accepted
+        host = urlsplit(origin).netloc.lower()
+        if host and host == request.headers.get("Host", "").lower():
+            return True
+        return await self.check_cors(origin)
+
+    def _nearby_estop_on(self) -> bool:
+        # Off only when the file says exactly that. It is written in place, so
+        # it may be empty or partly written; that is on, like a missing file.
+        try:
+            with open(self.nearby_estop_path, "rb") as f:
+                return f.read(64).strip() != b"off"
+        except OSError:
+            return True
+
+    async def _nearby_stop_allowed(self, request: HTTPServerRequest) -> bool:
+        return (
+            (self._endpoint_of(request), request.method) == NEARBY_STOP_REQUEST
+            and await self._from_own_network(request)
+            and self._nearby_estop_on()
+        )
+
     async def authenticate_request(
         self, request: HTTPServerRequest, auth_required: bool = True
+    ) -> Optional[UserInfo]:
+        try:
+            return await self._authenticate_request(request, auth_required)
+        except HTTPError as e:
+            # Whatever the reason for refusing, a nearby stop goes through,
+            # as nobody: a lapsed sign-in does not stand in its way either.
+            if e.status_code == 401 and await self._nearby_stop_allowed(request):
+                return None
+            raise
+
+    async def _authenticate_request(
+        self, request: HTTPServerRequest, auth_required: bool
     ) -> Optional[UserInfo]:
         if request.method == "OPTIONS":
             return None
@@ -1142,12 +1213,9 @@ class Authorization:
         # Check oneshot access token
         ost: Optional[List[bytes]] = request.arguments.get('token', None)
         if ost is not None:
-            path: str = getattr(request, "path", "")
-            app = self.server.lookup_component("application", None)
-            if app is not None:
-                path = app.parse_endpoint(path)
             ost_user = self._check_oneshot_token(
-                ost[-1].decode(), ip, path, request.method or "")
+                ost[-1].decode(), ip, self._endpoint_of(request),
+                request.method or "")
             if ost_user is not None:
                 return ost_user
 

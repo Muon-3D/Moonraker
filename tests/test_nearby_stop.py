@@ -1,0 +1,194 @@
+"""KAN-12440: with a connection password set, a signed-out caller on the
+printer's own networks can still send the emergency stop, unless the owner has
+switched that off.
+
+A real HTTP server, request handler and Authorization; the connections come
+from this machine, as the printer's proxy's do, so X-Real-IP names the caller.
+"""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+from types import SimpleNamespace
+from typing import Any, Dict, Optional
+
+import pytest
+import tornado.web
+from tornado.httpclient import AsyncHTTPClient
+from tornado.httpserver import HTTPServer
+from tornado.testing import bind_unused_port
+from tornado.web import HTTPError
+
+from moonraker.common import APIDefinition
+from moonraker.components import application
+from moonraker.utils.exceptions import ServerError
+
+from test_muon_panel_login import _authorization, _run
+
+LAN = "192.168.1.50"
+OUTSIDE = "8.8.8.8"
+GATEWAY = "192.0.2.1"
+STOP = "/printer/emergency_stop"
+
+
+def _printer(switch: Any, password: bool = True) -> Any:
+    auth = _authorization()
+    auth.cors_domains = [r".*://.*\.local", r".*://control\.muon3d\.com"]
+    auth.nearby_estop_path = str(switch)
+    handle = SimpleNamespace(cancel=lambda: None)
+    auth.server.loop.delay_callback = lambda *_a: handle  # type: ignore
+    if password:
+        _run(auth.set_panel_login("correct horse"))
+    return auth
+
+
+def _send(
+    auth: Any, path: str, verb: str, ip: str,
+    headers: Optional[Dict[str, str]] = None
+) -> Any:
+    reached = []
+
+    async def callback(web_request: Any) -> str:
+        reached.append(web_request.get_endpoint())
+        return "ok"
+
+    server = SimpleNamespace(
+        lookup_component=lambda n, d=None: auth if n == "authorization" else d,
+        is_verbose_enabled=lambda: False, error=ServerError)
+
+    async def run() -> Any:
+        APIDefinition._cache.clear()
+        definitions = [
+            APIDefinition.create(
+                "emergency_stop", ["GET", "POST"], callback, is_remote=True),
+            APIDefinition.create(
+                "gcode/script", ["GET", "POST"], callback, is_remote=True),
+        ]
+        app = tornado.web.Application(
+            [(d.http_path, application.DynamicRequestHandler,
+              {"api_definition": d}) for d in definitions],
+            server=server)
+        sock, port = bind_unused_port()
+        http = HTTPServer(app, xheaders=True)
+        http.add_sockets([sock])
+        client = AsyncHTTPClient(force_instance=True)
+        try:
+            response = await client.fetch(
+                f"http://127.0.0.1:{port}{path}", method=verb,
+                body=b"" if verb == "POST" else None,
+                headers={"X-Real-IP": ip, **(headers or {})},
+                raise_error=False)
+        finally:
+            client.close()
+            http.stop()
+            APIDefinition._cache.clear()
+        return response.code, response.body, reached
+
+    return asyncio.run(run())
+
+
+def _switch(tmp_path: Any, content: Optional[bytes]) -> Any:
+    path = tmp_path / "nearby_estop"
+    if content is not None:
+        path.write_bytes(content)
+    return path
+
+
+@pytest.mark.parametrize("content", [
+    None, b"", b"on\n", b"of", b"off?", b"OFF", b"\0", b"no"])
+def test_passes_unless_the_switch_says_off(tmp_path: Any, content: Any) -> None:
+    auth = _printer(_switch(tmp_path, content))
+    code, body, reached = _send(auth, STOP, "POST", LAN)
+    assert (code, reached) == (200, ["emergency_stop"])
+    assert json.loads(body) == {"result": "ok"}
+
+
+def test_passes_when_the_switch_cannot_be_read(tmp_path: Any) -> None:
+    auth = _printer(tmp_path)  # a directory
+    assert _send(auth, STOP, "POST", LAN)[0] == 200
+
+
+@pytest.mark.parametrize("content", [b"off\n", b"off", b" off \n"])
+def test_refused_when_the_switch_is_off(tmp_path: Any, content: bytes) -> None:
+    auth = _printer(_switch(tmp_path, content))
+    code, _, reached = _send(auth, STOP, "POST", LAN)
+    assert (code, reached) == (401, [])
+
+
+def test_the_switch_is_read_at_each_stop(tmp_path: Any) -> None:
+    path = _switch(tmp_path, b"off\n")
+    auth = _printer(path)
+    assert _send(auth, STOP, "POST", LAN)[0] == 401
+    path.write_bytes(b"on\n")
+    assert _send(auth, STOP, "POST", LAN)[0] == 200
+
+
+@pytest.mark.parametrize("ip", [OUTSIDE, GATEWAY, "192.0.2.2", "2001:db8::1"])
+def test_callers_from_elsewhere_are_refused(tmp_path: Any, ip: str) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    assert _send(auth, STOP, "POST", ip)[::2] == (401, [])
+
+
+def test_a_forwarded_for_header_does_not_override_the_proxy(
+    tmp_path: Any
+) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    headers = {"X-Forwarded-For": LAN}
+    assert _send(auth, STOP, "POST", OUTSIDE, headers)[0] == 401
+
+
+@pytest.mark.parametrize("peer,claimed,allowed", [
+    (OUTSIDE, LAN, False),       # an outside peer's headers count for nothing
+    (OUTSIDE, "127.0.0.1", False),
+    (LAN, OUTSIDE, True),        # its own address is what counts
+    ("127.0.0.1", LAN, True),    # the printer's proxy is believed
+    ("127.0.0.1", OUTSIDE, False),
+])
+def test_only_a_proxy_on_the_printer_names_the_caller(
+    tmp_path: Any, peer: str, claimed: str, allowed: bool
+) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    request = SimpleNamespace(
+        method="POST", path=STOP, remote_ip=claimed,
+        headers={"X-Real-IP": claimed, "X-Forwarded-For": claimed},
+        query_arguments={}, arguments={},
+        connection=SimpleNamespace(
+            context=SimpleNamespace(_orig_remote_ip=peer)))
+    assert _run(auth._nearby_stop_allowed(request)) is allowed
+    if not allowed and ipaddress.ip_address(claimed).is_global:
+        with pytest.raises(HTTPError):
+            _run(auth.authenticate_request(request))
+
+
+@pytest.mark.parametrize("origin,code", [
+    ("http://example.com", 401),
+    ("null", 401),
+    ("http://m1.local.example.com", 401),
+    ("http://m1.local", 200),
+    ("https://control.muon3d.com", 200),
+    ("http://192.168.1.10", 200),
+    ("http://printer.lan", 200),  # the page was served by this name
+])
+def test_a_foreign_website_stays_refused(
+    tmp_path: Any, origin: str, code: int
+) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    headers = {"Origin": origin, "Host": "printer.lan"}
+    assert _send(auth, STOP, "POST", LAN, headers)[0] == code
+
+
+@pytest.mark.parametrize("path,verb", [
+    (STOP, "GET"),
+    ("/printer/gcode/script?script=M112", "POST"),
+    ("/printer/gcode/script?script=M112", "GET"),
+])
+def test_nothing_else_opens(tmp_path: Any, path: str, verb: str) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    assert _send(auth, path, verb, LAN)[::2] == (401, [])
+
+
+def test_a_lapsed_sign_in_does_not_stand_in_the_way(tmp_path: Any) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    headers = {"Authorization": "Bearer not.a.token"}
+    assert _send(auth, STOP, "POST", LAN, headers)[0] == 200
