@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 import logging
+import time
 from ..utils import Sentinel
 from ..common import WebRequest, APITransport, RequestType
+from .klippy_connection import START_TIME
 
 # Annotation imports
 from typing import (
@@ -39,6 +41,7 @@ SUBSCRIPTION_ENDPOINT = "objects/subscribe"
 STATUS_ENDPOINT = "objects/query"
 OBJ_LIST_ENDPOINT = "objects/list"
 REG_METHOD_ENDPOINT = "register_remote_method"
+CONFIRM_START_ENDPOINT = "m1_machine/confirm_start"
 
 class KlippyAPI(APITransport):
     def __init__(self, config: ConfigHelper) -> None:
@@ -64,6 +67,9 @@ class KlippyAPI(APITransport):
         )
         self.server.register_endpoint(
             "/printer/print/start", RequestType.POST, self._gcode_start_print
+        )
+        self.server.register_endpoint(
+            "/printer/print/confirm", RequestType.POST, self._confirm_start
         )
         self.server.register_endpoint(
             "/printer/restart", RequestType.POST, self._gcode_restart
@@ -93,6 +99,15 @@ class KlippyAPI(APITransport):
         user = web_request.get_current_user()
         return await self.start_print(filename, user=user)
 
+    async def _confirm_start(self, web_request: WebRequest) -> str:
+        # MUON, KAN-13018: the yes to the question a print start asks after it
+        # waited for a person ("Is the plate empty?").  `id` names the question
+        # (printer object m1_machine, gate.confirm_id).  Klipper answers at
+        # once: this does not wait for the gcode lock the start holds.
+        return await self._send_klippy_request(
+            CONFIRM_START_ENDPOINT, {"id": web_request.get_str("id")}
+        )
+
     async def _gcode_restart(self, web_request: WebRequest) -> str:
         return await self.do_restart("RESTART")
 
@@ -117,9 +132,12 @@ class KlippyAPI(APITransport):
 
     async def run_gcode(self,
                         script: str,
-                        default: Any = Sentinel.MISSING
+                        default: Any = Sentinel.MISSING,
+                        start_by: Optional[float] = None
                         ) -> str:
-        params = {'script': script}
+        params: Dict[str, Any] = {'script': script}
+        if start_by is not None:
+            params['start_by'] = start_by
         result = await self._send_klippy_request(
             GCODE_ENDPOINT, params, default)
         return result
@@ -136,6 +154,8 @@ class KlippyAPI(APITransport):
         # Doing so will result in "wait_started" blocking for the specified
         # timeout (default 20s) and returning False.
         # XXX - validate that file is on disk
+        # MUON, KAN-13018: the time runs from here, the file check included
+        start_by = time.monotonic() + START_TIME
         if filename[0] == '/':
             filename = filename[1:]
         # --- MUON, KAN-193 / invariant I5 -----------------------------------
@@ -166,8 +186,15 @@ class KlippyAPI(APITransport):
         script = f'SDCARD_PRINT_FILE FILENAME="{filename}"'
         if wait_klippy_started:
             await self.klippy.wait_started()
+        if time.monotonic() >= start_by:
+            # Most likely the check above had to process the file.  That is
+            # done now and is not repeated, so a new start is quick.
+            raise self.server.error(
+                "Getting the file ready took too long, so the print was not "
+                "started. Start it again.", 400
+            )
         logging.info(f"Requesting Job Start, filename = {filename}")
-        ret = await self.run_gcode(script)
+        ret = await self.run_gcode(script, start_by=start_by)
         self.server.send_event("klippy_apis:job_start_complete", user)
         return ret
 

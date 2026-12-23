@@ -725,6 +725,16 @@ GCODE_MOTION = frozenset((
     "NOZZLE_WIPE_SMART_STOP",
 ))
 
+#: WHO MAY ANSWER the question a waiting print start asks, "Is the plate
+#: empty?" (KAN-13018). The one place that decides it, by naming a row of the
+#: table: "print" is whoever may start a print; "panel_only" would be the
+#: printer's own screen and nobody else.
+CONFIRM_START_ACTION = "print"
+#: The ways to answer: this server's endpoint and Klipper's own behind it.
+CONFIRM_START_ENDPOINTS = frozenset((
+    "/printer/print/confirm", "m1_machine/confirm_start",
+))
+
 _TRADITIONAL = re.compile(r"[GMT]\d+(\.\d+)?", re.IGNORECASE)
 _EXTENDED = re.compile(r"[A-Z_][A-Z0-9_]*", re.IGNORECASE)
 _LINE_NUMBER = re.compile(r"^N\d+\s*", re.IGNORECASE)
@@ -847,6 +857,8 @@ def classify(
     line. Unrecognised writes are `system`: fail closed."""
     args = args or {}
     method = getattr(request_type, "name", None)
+    if endpoint in CONFIRM_START_ENDPOINTS:
+        return (ACTIONS[CONFIRM_START_ACTION],)
     if not endpoint.startswith("/"):
         return _klippy_actions(endpoint, args)
     if endpoint == "/server/aux/proxy":

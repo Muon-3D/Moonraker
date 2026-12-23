@@ -614,6 +614,53 @@ POST /printer/print/start?filename=test_print.gcode
 "ok"
 ```
 
+/// Note
+A start either begins soon or it is refused; it never runs later.  Klipper gets
+5 seconds to complete the gcode it is processing, and the request 15 seconds in
+total, including the check of the file.  After that the response is an error with
+status `400`.  A client should therefore wait at least 20 seconds for the
+response.
+///
+
+### Confirm a print start
+```{.http .apirequest title="HTTP Request"}
+POST /printer/print/confirm?id=3f9c21ab77e0
+```
+```{.json .apirequest title="JSON-RPC Request"}
+{
+    "jsonrpc": "2.0",
+    "method": "printer.print.confirm",
+    "params": {
+        "id": "3f9c21ab77e0"
+    },
+    "id": 4655
+}
+```
+
+Available when Klipper has an `[m1_machine]` section.  A print start that had to
+wait for a person, for example to fit the build plate, asks "Is the plate empty?"
+once everything is in place.  This is the yes.  To answer no, cancel the print.
+
+The question is in the `gate` field of the `m1_machine` printer object: `state` is
+`confirm` and `confirm_id` is the `id` to send.  The request does not wait for
+gcode that is being processed.
+
+/// api-parameters
+    open: true
+| Name |  Type  | Default      | Description                                        |
+| ---- | :----: | ------------ | -------------------------------------------------- |
+| `id` | string | **REQUIRED** | The `confirm_id` of the question that is answered. |
+///
+
+```{.text .apiresponse title="Response"}
+"ok"
+```
+
+The response is an error with status `400` if no print start is waiting for an
+answer, if the question has been withdrawn or replaced by a new one, if something
+is missing again, or if the print is being cancelled.  Sending the same answer
+again returns `ok` and has no effect.
+
 ### Pause a print job
 ```{.http .apirequest title="HTTP Request"}
 POST /printer/print/pause
@@ -647,6 +694,11 @@ POST /printer/print/resume
 ```{.text .apiresponse title="Response"}
 "ok"
 ```
+
+/// Note
+Like a start, a resume that Klipper cannot run within 5 seconds is refused with
+status `400`.
+///
 
 ### Cancel a print job
 
