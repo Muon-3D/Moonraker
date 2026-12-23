@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import ipaddress
 import json
 import logging
 import math
@@ -118,6 +119,13 @@ MESSAGES: Dict[str, str] = {
                "Do this at the printer.",
 }
 
+
+#: Home for a restart, beside the networks the printer is on: whoever has such
+#: an address is on a network of the same house or office, or on its VPN, and
+#: can start a print from there already. Not home is a public address.
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(net) for net in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "100.64.0.0/10", "fc00::/7", "fe80::/10"))
 
 #: For the printer's own screen, before it is switched off there.
 QUESTIONS: Dict[str, str] = {
@@ -234,16 +242,16 @@ def check_print(status: Dict[str, Any]) -> None:
 def caller_kind(web_request: Optional[WebRequest],
                 home: policy.HomeNetwork) -> str:
     """Who asks, for the Aux API's rule: `screen` (the printer's own),
-    `owner` (an owner's device, which muon-link vouches for), `home` (somebody
-    on one of the printer's own networks) or `away` (everybody else)."""
+    `owner` (an owner's device, which muon-link vouches for), `home` (on one of
+    the printer's networks, or with a private address) or `away` (the rest)."""
     if web_request is None:
         return "home"  # Klipper's remote method: a macro, not a person
     principal = policy.resolve_principal(
         web_request.transport, web_request.get_ip_address(),
         web_request.get_current_user(), policy.ENTRY_OPEN, home)
     if principal is None:
-        # Through muon-link without its word on who it is, from outside the
-        # printer's networks (a forwarded port, a VPN), or with no address.
+        # Through muon-link without its word on who it is, from a public
+        # address (a forwarded port), or with no address.
         return "away"
     if principal.kind == "panel":
         return "screen"
@@ -293,16 +301,17 @@ class MuonRestart:
         return caller_kind(web_request, await self._home_network())
 
     async def _home_network(self) -> policy.HomeNetwork:
-        """The printer's networks as they are now; the hotspot alone if they
-        cannot be read, and then nobody else is at home."""
+        """The printer's networks as they are now, for their public IPv6
+        addresses, and every private one."""
         machine = self.server.lookup_component("machine")
         try:
             answer = await machine.addr_cmd.run_with_response(log_complete=False)
             addresses = policy.interface_addresses(json.loads(answer))
         except Exception as err:
             logging.info(f"[muon_restart] cannot read the interfaces: {err}")
-            return policy.HomeNetwork()
-        return policy.HomeNetwork.from_interface_addresses(addresses)
+            addresses = []
+        own = policy.HomeNetwork.from_interface_addresses(addresses)
+        return policy.HomeNetwork(own.subnets + PRIVATE_NETWORKS)
 
     async def _under_way(self) -> Optional[str]:
         """What is worth a question before the screen switches the printer off:

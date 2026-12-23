@@ -33,7 +33,7 @@ from moonraker.utils.exceptions import BodyError, ServerError
 
 LOOPBACK = ipaddress.ip_address("127.0.0.1")
 LAN = ipaddress.ip_address("192.168.1.50")
-#: Not on the printer's network: a forwarded port, a VPN
+#: A public address: a forwarded port
 OUTSIDE = ipaddress.ip_address("203.0.113.9")
 GATEWAY = ipaddress.ip_address("192.0.2.1")
 BLUETOOTH = ipaddress.ip_address("192.0.2.2")
@@ -919,7 +919,7 @@ def user(**fields: Any) -> GatewayUser:
 CALLERS = {
     "the printer's screen": (LOOPBACK, None, "screen"),
     "a browser at home": (LAN, None, "home"),
-    "a browser on another network": (OUTSIDE, None, "away"),
+    "a browser with a public address": (OUTSIDE, None, "away"),
     "a client without an address": (None, None, "away"),
     "the owner's device": (GATEWAY, dict(
         access_level="admin", access_role="operator",
@@ -968,64 +968,46 @@ def _link(name: str, *addresses: str) -> Dict[str, Any]:
          "local": str(a.ip), "prefixlen": a.network.prefixlen} for a in found]}
 
 
-WIFI = _link("wlan0", "192.168.1.40/24", "fd12:3456:789a:1::40/64",
-             "2001:db8:1:2::40/64", "fe80::40/64")
+# 2001:db8:: and 203.0.113.x stand for public addresses
+WIFI = _link("wlan0", "192.168.1.40/24", "2001:db8:1:2::40/64", "fe80::40/64")
 IPV6_ONLY = _link("wlan0", "2001:db8:1:2::40/128", "fe80::40/64")
 WIRED = _link("eth0", "10.20.0.7/16")
-SMALL = _link("wlan0", "192.168.1.40/25")
 
-#: The printer's interfaces, who asks, and where that person is.
+#: The printer's interfaces (None: they cannot be read), who asks, and where
+#: that person is.
 NETWORKS = {
-    "IPv4": ([WIFI], "192.168.1.50", "home"),
-    "IPv4 written as IPv6": ([WIFI], "::ffff:192.168.1.50", "home"),
-    "the home network's own IPv6": ([WIFI], "fd12:3456:789a:1::50", "home"),
-    "a public IPv6 address of the same network": (
+    "the printer's network": ([WIFI], "192.168.1.50", "home"),
+    "the same, written as IPv6": ([WIFI], "::ffff:192.168.1.50", "home"),
+    "its public IPv6 addresses": (
         [WIFI], "2001:db8:1:2:a1b2:c3d4:e5f6:1", "home"),
-    "an IPv6 address of the link": ([WIFI], "fe80::50", "home"),
-    "the same with its interface": ([WIFI], "fe80::50%wlan0", "home"),
     "no IPv4 at all": ([IPV6_ONLY], "2001:db8:1:2::50", "home"),
-    "no IPv4 at all, by the link": ([IPV6_ONLY], "fe80::50%wlan0", "home"),
-    "the first of two networks": ([WIFI, WIRED], "192.168.1.50", "home"),
+    "the link": ([IPV6_ONLY], "fe80::50%wlan0", "home"),
     "the second of two networks": ([WIFI, WIRED], "10.20.200.9", "home"),
-    "the printer's hotspot": ([WIFI], "10.42.0.50", "home"),
-    "the hotspot, with no other network": ([], "10.42.0.50", "home"),
-    # Routed, not on one of the printer's networks: the rule for `away`
-    "a VPN": ([WIFI], "10.8.0.2", "away"),
-    "another part of a divided network": ([SMALL], "192.168.1.200", "away"),
-    "a network next to it": ([WIFI], "192.168.2.50", "away"),
-    "IPv6 from elsewhere": ([WIFI], "2001:db8:1:3::50", "away"),
+    "the printer's hotspot": ([], "10.42.0.50", "home"),
+    "another network in the house": ([WIFI], "192.168.7.50", "home"),
+    "another one, 172.16": ([WIFI], "172.31.0.9", "home"),
+    "another one, IPv6": ([WIFI], "fd12:3456:789a:9::50", "home"),
+    "a VPN": ([WIFI], "10.8.0.2", "home"),
+    "a VPN with shared addresses": ([WIFI], "100.101.102.103", "home"),
+    "networks unread": (None, "192.168.1.50", "home"),
+    "networks unread, a VPN": (None, "10.8.0.2", "home"),
+    "a public address": ([WIFI], "203.0.113.9", "away"),
+    "a public address, written as IPv6": ([WIFI], "::ffff:203.0.113.9", "away"),
+    "just beside a private one": ([WIFI], "172.32.0.9", "away"),
+    "a public IPv6 address": ([WIFI], "2001:db8:1:3::50", "away"),
+    "networks unread, a public address": (None, "203.0.113.9", "away"),
+    "networks unread, public IPv6": (None, "2001:db8:1:2::50", "away"),
 }
 
 
 @pytest.mark.parametrize("name", NETWORKS)
-def test_home_is_every_network_the_printer_is_on(name):
+def test_home_is_the_printers_networks_and_every_private_address(name):
     interfaces, address, kind = NETWORKS[name]
 
     async def test(bench: Bench) -> None:
         bench.interfaces = interfaces
         await ask(bench, "reboot", ipaddress.ip_address(address))
         assert bench.aux.asked == [f"/system/restart?caller={kind}"]
-
-    run(test)
-
-
-def test_a_new_network_counts_at_once():
-    async def test(bench: Bench) -> None:
-        address = ipaddress.ip_address("10.20.0.9")
-        await ask(bench, "reboot", address)
-        bench.interfaces = [WIFI, WIRED]
-        await ask(bench, "reboot", address)
-        assert bench.aux.asked == [
-            "/system/restart?caller=away", "/system/restart?caller=home"]
-
-    run(test)
-
-
-def test_nobody_is_at_home_when_the_networks_cannot_be_read():
-    async def test(bench: Bench) -> None:
-        for bench.interfaces in (None, [], "?"):
-            await ask(bench, "reboot")
-        assert bench.aux.asked == ["/system/restart?caller=away"] * 3
 
     run(test)
 
