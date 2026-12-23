@@ -652,3 +652,52 @@ def test_line_is_read_as_klipper_reads_it(
     assert (answer[0], answer[2]) == (command, raw)
     if params is not None:
         assert answer[1] == params
+
+
+@pytest.mark.parametrize("script, stops, rest", [
+    ("SDCARD_PRINT_FILE FILENAME=good.gcode\nCANCEL_PRINT", "CANCEL_PRINT",
+     "SDCARD_PRINT_FILE FILENAME=good.gcode\nCANCEL_PRINT"),
+    ("SDCARD_PRINT_FILE FILENAME=good.gcode\nTURN_OFF_HEATERS",
+     "TURN_OFF_HEATERS",
+     "SDCARD_PRINT_FILE FILENAME=good.gcode\nTURN_OFF_HEATERS"),
+    ("G28\nCANCEL_PRINT\nM23 good.gcode\nM24\nM84", "CANCEL_PRINT\nM84",
+     "G28\nM23 good.gcode\nM24\nM84"),
+])
+def test_a_stop_after_the_start_still_acts_after_it(
+    printer: _Printer, script: str, stops: str, rest: str
+) -> None:
+    printer.script(script)
+    assert _sent(printer) == [stops, rest]
+
+
+def test_no_print_is_left_running(printer: _Printer) -> None:
+    printer.script("SDCARD_PRINT_FILE FILENAME=good.gcode\nCANCEL_PRINT")
+    printing = False
+    for line in "\n".join(_sent(printer)).split("\n"):
+        command = klipper_line(line)[0]
+        if command in ("SDCARD_PRINT_FILE", "CANCEL_PRINT"):
+            printing = command == "SDCARD_PRINT_FILE"
+    assert not printing
+
+
+@pytest.mark.parametrize("name, opened", [
+    ("A.TXT", "a.txt"), ("a.txt", "a.txt"), ("/B.GCODE", "B.GCODE"),
+    ("sub/c.gcode", None), (".hidden.gcode", None), ("missing.gcode", None),
+])
+def test_m23_checks_the_file_m23_opens(
+    printer: _Printer, tmp_path: pathlib.Path, name: str, opened: Optional[str]
+) -> None:
+    (tmp_path / "sub").mkdir()
+    for path in ("a.txt", "B.GCODE", "sub/c.gcode", ".hidden.gcode"):
+        (tmp_path / path).write_bytes(b"G28\n")
+    printer.script(f"M23 {name}")
+    assert printer.guard.processed == ([opened] if opened else [])
+
+
+@pytest.mark.parametrize("script, starts", [
+    ("N5M24", True), ("m24", True), ("M107\nresume", True),
+    ("N2 PRINT_START BED=60", True), ("M117 RESUME", False), ("M240", False),
+    ("; M24", False),
+])
+def test_starts_print(script: str, starts: bool) -> None:
+    assert klippy_connection.starts_print(script) is starts

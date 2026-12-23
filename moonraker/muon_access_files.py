@@ -226,9 +226,10 @@ READ_BY_FILENAME = (
     "/server/analysis/process", "/printer/print/start",
 )
 
-def printed_files(script: Any) -> list:
-    """The files a G-code script names to print: SDCARD_PRINT_FILE and M23.
-    Lines are read the way Klipper reads them (muon_gcode_line)."""
+def print_starts(script: Any) -> list:
+    """(command, file) for each line of a G-code script that names a file to
+    print: SDCARD_PRINT_FILE and M23.  Lines are read the way Klipper reads
+    them (muon_gcode_line)."""
     found = []
     for line in str(script or "").split("\n"):
         command, params, raw = klipper_line(line)
@@ -240,8 +241,13 @@ def printed_files(script: Any) -> list:
         else:
             continue
         if name:
-            found.append(name)
+            found.append((command, name))
     return found
+
+
+def printed_files(script: Any) -> list:
+    """The files a G-code script names to print."""
+    return [name for _, name in print_starts(script)]
 
 
 class FileGuard:

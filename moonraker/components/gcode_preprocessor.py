@@ -114,7 +114,22 @@ CHECKED_SCRIPT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "muon_checked_script", default=None)
 
 
-async def check_print_start(server: Any, filename: str) -> None:
+def _m23_file(root: str, filename: str) -> Optional[str]:
+    """The file M23 opens for a name, or None: virtual_sdcard.py _load_file
+    with get_file_list(check_subdirs=False), Muon3D_Klipper 43f502c7.  The top
+    folder only, any ending, no hidden files."""
+    try:
+        names = sorted(os.listdir(root), key=str.lower)
+    except OSError:
+        return None
+    files = [n for n in names if not n.startswith(".")
+             and os.path.isfile(os.path.join(root, n))]
+    if filename in files:
+        return filename
+    return {n.lower(): n for n in files}.get(filename.lower())
+
+
+async def check_print_start(server: Any, filename: str, m23: bool = False) -> None:
     """The one check made before a print is started from a file, however it is
     started.  ``filename`` is as Klipper is given it.  Raises to refuse."""
     if filename.startswith("/"):
@@ -126,6 +141,14 @@ async def check_print_start(server: Any, filename: str) -> None:
             "'%s' without a G-code safety check", filename
         )
         return
+    files = server.lookup_component("file_manager", None) if m23 else None
+    if files is not None:
+        found = await server.get_event_loop().run_in_thread(
+            _m23_file, files.get_directory("gcodes"), filename)
+        if found is None:
+            # Klipper opens nothing for it
+            return
+        filename = found
     await guard.ensure_verified(filename)
 
 

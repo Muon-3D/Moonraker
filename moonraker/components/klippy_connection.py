@@ -19,7 +19,7 @@ import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
 from ..common import KlippyState, RequestType
-from ..muon_access_files import printed_files
+from ..muon_access_files import print_starts
 from ..muon_gcode_line import klipper_line
 from .gcode_preprocessor import CHECKED_SCRIPT, check_print_start
 
@@ -76,8 +76,8 @@ UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 START_TIME = 15.
 TOO_SLOW = ("Getting the file ready took too long, so the print was not "
             "started. Start it again.")
-START_SCRIPT = re.compile(
-    r"\b(SDCARD_PRINT_FILE|M24|PRINT_START|RESUME)\b", re.IGNORECASE)
+START_COMMANDS = frozenset({
+    "SDCARD_PRINT_FILE", "M24", "PRINT_START", "RESUME"})
 
 # How often a request with no timeout re-checks itself, and the least time
 # between two "pending" log lines for the same Klippy method (KAN-2243).
@@ -674,10 +674,10 @@ class KlippyConnection:
         elif rpc_method == SCRIPT_METHOD:
             script = web_request.get_str('script', "")
             # start_print has checked the file of its own script already
-            filenames = (printed_files(script)
-                         if script != CHECKED_SCRIPT.get() else [])
-            if filenames:
-                return await self._start_from_script(web_request, script, filenames)
+            starts = (print_starts(script)
+                      if script != CHECKED_SCRIPT.get() else [])
+            if starts:
+                return await self._start_from_script(web_request, script, starts)
             return await self._send_script(web_request, script)
         else:
             return await self._request_standard(web_request)
@@ -691,7 +691,8 @@ class KlippyConnection:
             return await self._request_standard(web_request)
 
     async def _start_from_script(
-        self, web_request: WebRequest, script: str, filenames: List[str]
+        self, web_request: WebRequest, script: str,
+        starts: List[Tuple[str, str]]
     ) -> Any:
         # MUON, KAN-1794: a script that names a file to print gets the same
         # check as /printer/print/start before the start reaches Klipper.  Its
@@ -705,15 +706,20 @@ class KlippyConnection:
             stop_request.get_args().pop("start_by", None)
             await self._send_script(stop_request, stop_script)
             sent = ", ".join(stops)
+            # A stop written after the start has to act after it too, so it
+            # is sent again in its place; twice does no harm
+            first = next(i for i, ln in enumerate(lines)
+                         if starts_print(ln) or print_starts(ln))
             script = "\n".join(
-                ln for ln in lines if ln.strip() and not is_stop_line(ln))
+                ln for i, ln in enumerate(lines)
+                if ln.strip() and (i > first or not is_stop_line(ln)))
             web_request = _with_script(web_request, script)
         sending = False
         try:
             if any(_is_emergency_stop(klipper_line(ln)[0]) for ln in stops):
                 raise ServerError("the printer was stopped", 503)
             with self._script_slot(script_client(web_request)):
-                await self._check_start(web_request, script, filenames)
+                await self._check_start(web_request, script, starts)
                 sending = True
                 self._script_received(script)
                 return await self._request_standard(web_request)
@@ -726,12 +732,13 @@ class KlippyConnection:
                 e.status_code)
 
     async def _check_start(
-        self, web_request: WebRequest, script: str, filenames: List[str]
+        self, web_request: WebRequest, script: str,
+        starts: List[Tuple[str, str]]
     ) -> None:
         start_by = time.monotonic() + START_TIME
-        for filename in filenames:
-            await check_print_start(self.server, filename)
-        if START_SCRIPT.search(script):
+        for command, filename in starts:
+            await check_print_start(self.server, filename, m23=command == "M23")
+        if starts_print(script):
             # The time of KAN-13018 runs from the request, the check included
             if time.monotonic() >= start_by:
                 raise ServerError(TOO_SLOW, 400)
@@ -880,7 +887,7 @@ class KlippyConnection:
         args = web_request.get_args()
         if rpc_method == "pause_resume/resume" or (
             rpc_method == "gcode/script"
-            and START_SCRIPT.search(str(args.get("script", "")))
+            and starts_print(str(args.get("script", "")))
         ):
             args = {"start_by": time.monotonic() + START_TIME, **args}
         # Create a base klippy request
@@ -1025,6 +1032,12 @@ def is_stop_script(script: str) -> bool:
         return True
     commands = [ln for ln in lines if klipper_line(ln)[0]]
     return bool(commands) and all(map(is_stop_line, commands))
+
+
+def starts_print(script: str) -> bool:
+    """True for a script with a line that starts or resumes a print."""
+    return any(klipper_line(ln)[0] in START_COMMANDS
+               for ln in script.split("\n"))
 
 
 def is_stop_line(line: str) -> bool:
