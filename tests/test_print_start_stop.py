@@ -31,7 +31,7 @@ except ImportError:
         INotify=None, Event=None, flags=_flags)
 
 from moonraker.common import KlippyState, WebRequest
-from moonraker.components import gcode_preprocessor
+from moonraker.components import gcode_preprocessor, klippy_connection
 from moonraker.components.application import FileUploadHandler
 from moonraker.components.file_manager.file_manager import FileManager
 from moonraker.components.klippy_apis import KlippyAPI
@@ -621,3 +621,12 @@ def test_start_while_printing_is_refused_unread(tmp_path: Any) -> None:
         asyncio.run(printer.kapis.start_print("a.gcode"))
     assert err.value.status_code == 400
     assert printer.sent == []
+
+
+@pytest.mark.parametrize("space", ["\x0b", "\x0c", "\xa0", "\t ", "N5\x0c"])
+@pytest.mark.parametrize("command", [
+    "SDCARD_PRINT_FILE FILENAME=a.gcode", "M23 a.gcode", "SDCARD_RESET_FILE"])
+def test_a_start_line_is_read_past_any_white_space(
+    space: str, command: str
+) -> None:
+    assert klippy_connection.FILE_LINE_RE.search("G28\n" + space + command)

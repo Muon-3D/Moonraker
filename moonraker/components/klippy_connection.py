@@ -80,7 +80,8 @@ STOP_LINE_RE = re.compile(
 # KAN-13311: a script line that starts a file, or takes the loaded one away.
 # Refused while a print is paused, as /printer/print/start is.
 FILE_LINE_RE = re.compile(
-    r"^[ \t]*(?:N[ \t]*\d+[ \t]*)?(?:SDCARD_PRINT_FILE(?![0-9A-Z_])"
+    # Klipper strips any leading white space, not only spaces and tabs
+    r"^\s*(?:N\s*\d+\s*)?(?:SDCARD_PRINT_FILE(?![0-9A-Z_])"
     r"|SDCARD_RESET_FILE(?![0-9A-Z_])|M23(?![0-9]))",
     re.IGNORECASE | re.MULTILINE
 )
