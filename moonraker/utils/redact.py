@@ -11,6 +11,10 @@
 #   * psk -- the Wi-Fi PSK that POST /server/muon/setup/network carries
 #     (07 S2), which the field list above does not cover.
 #   * reentry_token -- the token that lets a phone back into setup.
+#   * psk_sealed, password_sealed, enc, ct -- KAN-12608: a sealed secret.
+#     Ciphertext is not the secret, but a log has no use for it, and a
+#     replayed envelope should not be in a file.
+#   * identity -- the enterprise Wi-Fi user name.
 #
 # Matched by field name, case-insensitively, at any depth.
 
@@ -21,7 +25,8 @@ from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 SENSITIVE_FIELDS = frozenset(
-    ("signer_name", "password", "key", "psk", "reentry_token"))
+    ("signer_name", "password", "key", "psk", "reentry_token",
+     "psk_sealed", "password_sealed", "enc", "ct", "identity"))
 REDACTED = "<redacted>"
 
 
