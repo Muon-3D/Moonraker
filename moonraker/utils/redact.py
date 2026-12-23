@@ -13,6 +13,10 @@
 #   * reentry_token -- the token that lets a phone back into setup.
 #   * driver_token -- says which device sets the printer up (KAN-13115).
 #   * live -- what somebody setting it up is typing (KAN-13115).
+#   * psk_sealed, password_sealed, enc, ct -- KAN-12608: a sealed secret.
+#     Ciphertext is not the secret, but a log has no use for it, and a
+#     replayed envelope should not be in a file.
+#   * identity -- the enterprise Wi-Fi user name.
 #
 # Matched by field name, case-insensitively, at any depth.
 
@@ -25,7 +29,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 SENSITIVE_FIELDS = frozenset(
     ("signer_name", "password", "key", "psk", "reentry_token", "driver_token",
-     "live"))
+     "live", "psk_sealed", "password_sealed", "enc", "ct", "identity"))
 REDACTED = "<redacted>"
 
 # Query-string parameters (HTTP access log, Aux API proxy URL, KAN-9410). A

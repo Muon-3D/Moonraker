@@ -28,6 +28,8 @@ def test_m1_image_runs_first_run_setup_with_the_spec_settings():
         "hotspot_off_delay": "900",
         "driver_lease": "30",
         "join_timeout": "45",
+        # KAN-12608: off until the apps that seal are the floor (Jack's call).
+        "require_sealed_psk": "False",
         "ready_manifest": "/usr/share/muon/setup/ready.json",
     }
     # muon_setup classifies hotspot callers by this subnet, and they only get

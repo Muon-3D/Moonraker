@@ -1444,7 +1444,7 @@ class TestLiveFields:
         async def go():
             return (await Harness().start()).setup.public_state()
         assert list(run(go())) == [
-            "version", "rev", "state", "cursor", "driver", "nearby",
+            "version", "rev", "state", "cursor", "driver", "nearby", "nearby_reason",
             "ask_first", "ask", "turned_away", "show", "can_turn_away",
             "needs_press", "live", "op", "printer", "hotspot", "clock",
             "region", "capabilities", "card_dismissed", "steps"]

@@ -18,7 +18,7 @@ import re
 import socket
 from typing import (
     TYPE_CHECKING, AbstractSet, Any, Callable, Iterable, List, Mapping,
-    Optional, Set
+    Optional, Pattern, Set
 )
 from urllib.parse import urlsplit
 
@@ -307,24 +307,42 @@ BLE_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _BLE_CODE_RE = re.compile(r"[0-9A-HJKMNP-TV-Z]{6}")
 
 
-def ble_code(webreq: WebRequest) -> Optional[str]:
-    """The well-formed code this request carries, else None.
+#: KAN-13265: the EndpointId of the client at the other end of the Bluetooth
+#: connection, as muon-link proved it: 64 lower-case hex digits. A client's
+#: own copy never gets here, no muon-link forwards an `X-Muon-*` header. An
+#: older muon-link does not send it.
+BLE_CLIENT_HEADER = "X-Muon-Ble-Client"
+_BLE_CLIENT_RE = re.compile(r"[0-9a-f]{64}")
 
-    Only a header from the gateway is read, so call it for a `bluetooth`
-    caller only. A second copy of the header is malformed, not a choice.
-    """
+
+def ble_code(webreq: WebRequest) -> Optional[str]:
+    """The well-formed code this request carries, else None. Call it for a
+    `bluetooth` caller only."""
+    return _gateway_header(webreq, BLE_CODE_HEADER, _BLE_CODE_RE)
+
+
+def ble_client(webreq: WebRequest) -> Optional[str]:
+    """The client's EndpointId, else None. For a `bluetooth` caller only."""
+    return _gateway_header(webreq, BLE_CLIENT_HEADER, _BLE_CLIENT_RE)
+
+
+def _gateway_header(
+    webreq: WebRequest, name: str, shape: Pattern[str]
+) -> Optional[str]:
+    """A header the gateway writes. A second copy of it is malformed, not a
+    choice."""
     headers = webreq.get_http_headers()
     if headers is None:
         return None
     get_list = getattr(headers, "get_list", None)
     if get_list is not None:
-        values = get_list(BLE_CODE_HEADER)
+        values = get_list(name)
         if len(values) != 1:
             return None
         value: Optional[str] = values[0]
     else:
-        value = headers.get(BLE_CODE_HEADER)
-    if not isinstance(value, str) or not _BLE_CODE_RE.fullmatch(value):
+        value = headers.get(name)
+    if not isinstance(value, str) or not shape.fullmatch(value):
         return None
     return value
 

@@ -36,7 +36,8 @@ class TestTheHelper:
     def test_the_fields(self):
         assert redact.SENSITIVE_FIELDS == {
             "signer_name", "password", "key", "psk", "reentry_token",
-            "driver_token", "live"}
+            "driver_token", "live",
+            "psk_sealed", "password_sealed", "enc", "ct", "identity"}
 
     def test_every_field_at_any_depth_and_case(self):
         value = {

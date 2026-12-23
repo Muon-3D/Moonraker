@@ -259,9 +259,10 @@ class Holder:
         #: What the holder's page shows. Only ever here: not in the document.
         self._live: Optional[Dict[str, Any]] = None
         self._live_sent = float("-inf")
-        #: Whether the characters on the phone and on the printer have been
-        #: compared for this holder. The route for it comes with the sealed
-        #: password (KAN-12608); until then nobody has.
+        #: This holder has both numbers for the characters on the phone and
+        #: on the printer (compare.py), on the connection it is on. Only for
+        #: whether the screen is told a password's length: the printer does
+        #: not know what the person said, so it decides nothing else by it.
         self.compared = False
         self._timers: Dict[str, asyncio.TimerHandle] = {}
 
@@ -382,7 +383,8 @@ class Holder:
             "ask_first": not complete and self.asks_first(doc),
             "ask": None if ask is None else {
                 "id": ask["id"], "device": ask["device"],
-                "person": ask["person"], "code": ask["code"],
+                "person": ask["person"],
+                "code": None if self.setup.compare_required else ask["code"],
                 **self._expiry(ask["until"] - now)},
             "turned_away": [] if complete else [
                 {key: gone.get(key) for key in ("id", "device", "person")}
@@ -451,6 +453,9 @@ class Holder:
         driver. A press at the printer for one step leaves the holder be."""
         doc = self._doc()
         self._live = None  # That page is done.
+        if device.kind not in caller.PANEL_ONLY:
+            self.compared = False  # And its characters.
+            self.setup.comparing.drop()
         surface = caller.SURFACE_FOR_KIND.get(device.kind)
         if surface is None or doc["state"] == "complete":
             return
@@ -622,6 +627,24 @@ class Holder:
                 self._start_question(entry)
                 return
 
+    def only_the_holder(self, device: Device) -> Optional[Error]:
+        """Why this request is not the holder's, or None."""
+        error = self.refusal(device)
+        if error is None and not self._is_holder(device):
+            error = self._held(self._doc())
+        return error
+
+    @property
+    def asking(self) -> bool:
+        return self._ask is not None
+
+    def left(self) -> None:
+        """The holder is another one, or on another connection, or its key is
+        gone: nothing of what it showed or compared holds any more."""
+        self._live = None
+        self.compared = False
+        self.setup.comparing.drop()
+
     # ------------------------------------------------------------------
     # POST .../driver/live
     # ------------------------------------------------------------------
@@ -630,11 +653,9 @@ class Holder:
                   value: Optional[Dict[str, Any]]) -> Optional[Error]:
         """What the holder's page shows now. It also counts as a renewal."""
         doc = self._doc()
-        error = self.refusal(device)
+        error = self.only_the_holder(device)
         if error is not None:
             return error
-        if not self._is_holder(device):
-            return self._held(doc)
         self._renew(doc["driver"], time.time(), device)
         if value is not None and not self.compared:
             # "Somebody is typing": how much stays out until the person has
@@ -683,7 +704,7 @@ class Holder:
             record.update(
                 token=ask["token"], surface=ask["surface"],
                 origin=ask["origin"], last=entry)
-            self._live = None
+            self.left()
             self._renewed = self.clock()
             self._arm("lapse", self.setup.driver_lease + 0.5, self._on_lapse)
             return None
@@ -709,7 +730,8 @@ class Holder:
         doc["driver"] = None
         record.update(token=None, surface=None, origin=None, last=None,
                       ask_first=True)
-        self._renewed = self._live = None
+        self._renewed = None
+        self.left()
 
     def _add_away(self, entry: Dict[str, Any]) -> None:
         record = access(self._doc())
@@ -736,7 +758,8 @@ class Holder:
         if all(step["status"] in (model.PENDING, model.HIDDEN)
                for name, step in doc["steps"].items() if name != "language"):
             record["last"] = None  # It changed nothing, so nothing to undo.
-        self._renewed = self._live = None
+        self._renewed = None
+        self.left()
         return None
 
     def finished(self) -> None:
@@ -745,7 +768,8 @@ class Holder:
         doc = self._doc()
         self._end_question()
         self._show_until = 0.0
-        self._unanswered, self._live = [], None
+        self._unanswered = []
+        self.left()
         doc["driver"] = None
         access(doc).update(token=None, surface=None, origin=None,
                            ask_first=False, progressed=False,
@@ -755,7 +779,8 @@ class Holder:
         """The document was replaced (a setup reset)."""
         self._end_question()
         self._show_until = 0.0
-        self._unanswered, self._live = [], None
+        self._unanswered = []
+        self.left()
         self._renewed = None
 
     # ------------------------------------------------------------------
@@ -803,15 +828,19 @@ class Holder:
             "person": None if surface == "panel" else device.person,
         }
         access(self._doc())["origin"] = device.origin
-        self._live = None
+        self.left()
         self._renewed = self.clock()
         self._arm("lapse", self.setup.driver_lease + 0.5, self._on_lapse)
 
     def _renew(self, driver: Dict[str, Any], now: float,
                device: Device) -> None:
         driver["renewed"] = now
-        if device.origin is not None:
-            access(self._doc())["origin"] = device.origin
+        record = access(self._doc())
+        if not self.live(self._doc()):
+            self.left()  # It was away.
+        if device.origin is not None and device.origin != record["origin"]:
+            record["origin"] = device.origin
+            self.left()
         self._renewed = self.clock()
         self._arm("lapse", self.setup.driver_lease + 0.5, self._on_lapse)
 

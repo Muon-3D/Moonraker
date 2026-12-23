@@ -38,8 +38,8 @@ from typing import (
 from urllib.parse import urlencode
 
 from . import (
-    caller, clock, holder, language, lights, manifest, model, name, network,
-    ready, region, remote, update)
+    caller, clock, compare, holder, language, lights, manifest, model, name,
+    network, psk_seal, ready, region, remote, update)
 from .model import DONE, FINISH, HIDDEN, PENDING, SKIPPED
 from ... import muon_access_policy, muon_floor
 from ...utils.exceptions import ServerError
@@ -99,6 +99,9 @@ DRIVER_KINDS = ("panel", "phone", "web", "app", "bluetooth")
 #: ADR 0032 D7 "State": `nearby` is cleared this long after the last
 #: Bluetooth request that carried a well-formed code.
 NEARBY_TTL = 20.0
+#: A phone connected over Bluetooth for this long without a claim has an app
+#: that waits for characters this printer does not show.
+NEARBY_UNCLAIMED = 10.0
 
 #: A migration signal that cannot say yet (01 §7), as distinct from "no".
 UNSURE = "unsure"
@@ -153,6 +156,10 @@ class WriteContext:
         #: Set by a handler whose change lives outside the document (the
         #: time zone's `tz_source`), so it is still committed and announced.
         self.changed = False
+        #: KAN-12608: callables run once the change is committed, inside the
+        #: write lock (a sealed secret's `enc` is recorded here, so a refused
+        #: or failed write leaves it usable).
+        self.after_commit: List[Callable[[], None]] = []
 
     @property
     def doc(self) -> Dict[str, Any]:
@@ -219,6 +226,20 @@ class MuonSetup:
         self.join_timeout = config.getint("join_timeout", 45, minval=5)
         self.manifest_path = config.get("ready_manifest", DEFAULT_READY_MANIFEST)
         self.manifest = manifest.load(self.manifest_path)
+        # KAN-12608: with this on, a Wi-Fi password sent as plain `psk` is
+        # refused (`sealed_required`). Off in the first image, so apps that do
+        # not seal yet keep working; flipping it is Jack's decision, once the
+        # app versions that seal are the floor.
+        self.require_sealed_psk = config.getboolean(
+            "require_sealed_psk", False)
+        #: The per-session key the sealed secrets are opened with. In RAM
+        #: only, made again at start, set-up complete and reset.
+        self.psk_sealer = psk_seal.PskSealer()
+        self.psk_plaintext_accepted = 0
+        if self.require_sealed_psk and not self.psk_sealer.enabled:
+            logging.warning(
+                "muon_setup: require_sealed_psk is on but sealing is not "
+                "available on this image; plaintext stays accepted")
 
         self.database = self.server.lookup_component("database")
         self.database.register_local_namespace(NAMESPACE, forbidden=True)
@@ -272,6 +293,8 @@ class MuonSetup:
         self._tasks: Set[asyncio.Task] = set()
         #: KAN-13115: which device sets the printer up.
         self.holder = holder.Holder(self)
+        #: KAN-12608, KAN-13265: the characters it compares.
+        self.comparing = compare.Comparing(self)
         self._poll_task: Optional[asyncio.Task] = None
         #: remote.py's link-phase poller (MR-5), while the remote step
         #: waits on muon-link.
@@ -336,7 +359,7 @@ class MuonSetup:
             lambda webreq: remote.handle_cancel(self, webreq))
         # The steps' own endpoints, one module each.
         for step_module in (language, clock, name, update, ready, network,
-                            remote):
+                            remote, compare):
             step_module.register(self)
 
     # ------------------------------------------------------------------
@@ -676,6 +699,7 @@ class MuonSetup:
         public.update(self.holder.public(doc))
         public["nearby"] = (
             None if public["state"] == "complete" else self._nearby_public())
+        public["nearby_reason"] = self._nearby_reason()
         live = self._live
         if live["printer"] is not None:
             public["printer"] = copy.deepcopy(live["printer"])
@@ -698,8 +722,13 @@ class MuonSetup:
         public["clock"] = clock
         public["region"] = copy.deepcopy(live["region"])
         public["capabilities"] = dict(live["capabilities"])
+        seal = self.psk_sealer.public()
+        if seal is not None:
+            public["capabilities"]["psk_seal"] = seal
+            public["capabilities"]["compare_required"] = compare.VERSION
         # Key order as in 02 §6, for anyone reading a dump.
         order = ("version", "rev", "state", "cursor", "driver", "nearby",
+                 "nearby_reason",
                  "ask_first", "ask", "turned_away", "show", "can_turn_away",
                  "needs_press", "live", "op",
                  "printer", "hotspot", "clock", "region", "capabilities",
@@ -713,6 +742,31 @@ class MuonSetup:
         """Only `live` changed: for the printer's own screen."""
         self.server.send_event(
             "muon_setup:muon_setup_changed", caller.LiveState(self.public_state()))
+
+    def count_plaintext_psk(self) -> None:
+        """KAN-12608: a plaintext Wi-Fi password was taken while sealing was
+        on offer. A count only; never the value."""
+        self.psk_plaintext_accepted += 1
+        logging.info("muon_setup: psk_plaintext_accepted=%d",
+                     self.psk_plaintext_accepted)
+
+    def rotate_seal(self) -> None:
+        """A new seal key, announced to whoever uses it."""
+        self.new_seal_key()
+        self._notify()
+
+    def new_seal_key(self) -> None:
+        self.psk_sealer.rotate()
+        self.holder.left()  # What was compared was the old key.
+
+    def record_sealed(self, enc: bytes) -> None:
+        """Remember an accepted sealed secret; a full replay set rotates the
+        key, and the new one is announced."""
+        before = self.psk_sealer.rotations
+        self.psk_sealer.record(enc)
+        if self.psk_sealer.rotations != before:
+            self.holder.left()
+            self._notify()
 
     async def _persist(self) -> None:
         assert self.doc is not None
@@ -898,6 +952,13 @@ class MuonSetup:
                     self.doc = before
                     self._pending_op = None
                     raise
+            for hook in ctx.after_commit:
+                try:
+                    hook()
+                except Exception:
+                    # Committed already: a bookkeeping hook must not turn
+                    # the answer into a 500 or drop the op started above.
+                    logging.exception("muon_setup: after-commit hook failed")
             started_op, self._pending_op = self._pending_op, None
         if started_op is not None:
             self._op_task = asyncio.ensure_future(self._run_op(*started_op))
@@ -1220,6 +1281,8 @@ class MuonSetup:
                 was_complete = self.doc["state"] == "complete"
                 self.doc["state"] = "in_progress"
                 self.holder.turn_away()
+                # The next device gets a key of its own.
+                self.new_seal_key()
                 await self._commit()
             try:
                 await self._stop_join()
@@ -1299,6 +1362,18 @@ class MuonSetup:
         as long as it is heard: never whoever spoke last."""
         if self.doc is None:
             return None
+        if self.compare_required:
+            # The holder's, once it has compared (compare.py), or none.
+            decided, _ = self.holder.shown_origin(self.doc)
+            shown = self.comparing.shown
+            if not decided or self.holder.asking or shown is None:
+                return None
+            return shown if shown["code"] else None
+        return self._nearby_heard()
+
+    def _nearby_heard(self) -> Optional[Dict[str, Any]]:
+        """The Bluetooth connection the screen is about."""
+        assert self.doc is not None
         decided, origin = self.holder.shown_origin(self.doc)
         if not decided:
             origin = self._first_nearby
@@ -1306,6 +1381,31 @@ class MuonSetup:
         if record is None or self._nearby_age(record) >= NEARBY_TTL:
             return None
         return record
+
+    @property
+    def compare_required(self) -> bool:
+        """This printer shows only the characters of a comparison, on every
+        way and from its first state on (`capabilities.compare_required`)."""
+        return self.psk_sealer.public() is not None
+
+    def _nearby_reason(self) -> Optional[str]:
+        """Why there are no characters: `update_app`, the app of the phone
+        the screen is about does not know the comparison. While nobody is in
+        charge or asks, any phone that waits for them counts."""
+        if self.doc is None or self.is_complete() or not self.compare_required:
+            return None
+        decided, _ = self.holder.shown_origin(self.doc)
+        if decided:
+            record = self._nearby_heard()
+            old = record is not None and not record["current"]
+        else:
+            now = self.nearby_clock()
+            old = any(
+                not record["current"]
+                and self._nearby_age(record) < NEARBY_TTL
+                and now - record["since"] >= NEARBY_UNCLAIMED
+                for record in self._nearby.values())
+        return "update_app" if old else None
 
     def _nearby_age(self, record: Dict[str, Any]) -> float:
         return self.nearby_clock() - record["seen"]
@@ -1320,27 +1420,39 @@ class MuonSetup:
         on, and is not announced (like a driver renewal)."""
         if self.is_complete() or device.code is None or device.origin is None:
             return
-        before = self._nearby_public()
+        before = self._nearby_public(), self._nearby_reason()
         self._nearby = {
             origin: record for origin, record in self._nearby.items()
             if self._nearby_age(record) < NEARBY_TTL}
         if self._first_nearby not in self._nearby:
             self._first_nearby = device.origin
+        now = self.nearby_clock()
+        known = self._nearby.get(device.origin) or {"since": now, "current": False}
         self._nearby[device.origin] = {
-            "code": device.code, "seen": self.nearby_clock()}
-        self._arm_nearby_timer(NEARBY_TTL)
-        if self._nearby_public() != before:
+            "code": device.code, "seen": now, "since": known["since"],
+            "current": known["current"] or device.current}
+        self._arm_nearby_timer()
+        if (self._nearby_public(), self._nearby_reason()) != before:
             self._notify()
 
-    def _arm_nearby_timer(self, delay: float) -> None:
+    def _arm_nearby_timer(self) -> None:
+        """For the next change that no request announces: a phone that has
+        gone, or one that has waited."""
         if self._nearby_timer is not None:
             self._nearby_timer.cancel()
+        now = self.nearby_clock()
+        delay = min(
+            min((left for left in (
+                NEARBY_TTL - self._nearby_age(record),
+                NEARBY_UNCLAIMED - (now - record["since"])) if left > 0),
+                default=NEARBY_TTL)
+            for record in self._nearby.values())
         loop = asyncio.get_event_loop()
         self._nearby_timer = loop.call_later(delay, self._on_nearby_timer)
 
     def _on_nearby_timer(self) -> None:
         """Forget the codes not heard for NEARBY_TTL, and say so: nothing else
-        would tell the panel that a phone has gone."""
+        would tell the panel that a phone has gone, or has waited."""
         self._nearby_timer = None
         if not self._nearby or self._closed:
             return
@@ -1350,9 +1462,8 @@ class MuonSetup:
         for origin in gone:
             del self._nearby[origin]
         if self._nearby:
-            self._arm_nearby_timer(NEARBY_TTL - max(
-                age for age in ages.values() if age < NEARBY_TTL))
-        if gone and not self.is_complete():
+            self._arm_nearby_timer()
+        if (gone or self._nearby_reason()) and not self.is_complete():
             self._notify()
 
     def _clear_nearby(self) -> None:
@@ -1442,6 +1553,8 @@ class MuonSetup:
             doc["state"] = "complete"
             doc["cursor"] = FINISH
             self.holder.finished()
+            # KAN-12608: the set-up session's seal key ends with set-up.
+            ctx.after_commit.append(self.rotate_seal)
             self._spawn(self._on_complete(webreq))
             return None
         return await self.write(webreq, handler, after_complete=True)
@@ -1642,6 +1755,7 @@ class MuonSetup:
                 await self._persist()
                 await self._persist_internal()
                 self._resolved.set()
+                self.new_seal_key()
                 self._notify()
         # OS-7's DELETE /setup/complete, so the hotspot's H1 rule sees a new
         # printer again. Retried every 30 s while Aux is down, for as long as
@@ -1766,6 +1880,7 @@ class MuonSetup:
             "fingerprint": identity.get("fingerprint"),
         }
         self._live["derived_name"] = derived
+        self._live["endpoint_id"] = identity.get("endpoint_id")
         self._live["hotspot"]["ssid"] = identity.get("ssid")
 
     async def _refresh_region(self) -> None:

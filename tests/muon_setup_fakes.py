@@ -425,6 +425,13 @@ class FakeConfig:
             raise ValueError(f"missing option {option}")
         return default
 
+    def getboolean(self, option: str, default: Any = MISSING,
+                   **kwargs: Any) -> bool:
+        value = self.get(option, default)
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes", "on")
+        return bool(value)
+
     def getint(self, option: str, default: Any = MISSING, **kwargs: Any) -> int:
         return int(self.get(option, default))
 
@@ -500,6 +507,7 @@ def request(
     websocket: bool = False,
     method: str = "POST",
     ble_code: Optional[str] = None,
+    ble_client: Optional[str] = None,
     response_sent: Optional[Any] = None,
     device: str = "",
 ) -> WebRequest:
@@ -507,6 +515,7 @@ def request(
 
     `ble_code` adds the `X-Muon-Ble-Code` header muon-link's gateway sends on
     a Bluetooth connection (ADR 0032 D7), to whatever kind of caller this is.
+    `ble_client` adds `X-Muon-Ble-Client`, the client's proven EndpointId.
     `device` tells one phone from another: its key over Bluetooth, its address
     on a network.
     """
@@ -514,6 +523,8 @@ def request(
     transport: Any = None
     if ble_code is not None:
         headers = dict(headers or {}, **{"X-Muon-Ble-Code": ble_code})
+    if ble_client is not None:
+        headers = dict(headers or {}, **{"X-Muon-Ble-Client": ble_client})
     http_headers: Optional[Dict[str, str]] = dict(headers) if headers else None
     if kind == "internal":
         return WebRequest(endpoint, dict(args or {}), rtype,
@@ -666,6 +677,13 @@ class Harness:
         return self.db.namespaces["muon_setup"]["state"]
 
 
+def cannot_seal(monkeypatch: Any) -> None:
+    """An image without what sealing needs: like a printer from before the
+    comparison, its screen shows the characters of a Bluetooth connection."""
+    from moonraker.components.muon_setup import psk_seal
+    monkeypatch.setattr(psk_seal, "_SODIUM", False)
+
+
 def run(coro: Any) -> Any:
     return asyncio.run(coro)
 
@@ -683,6 +701,7 @@ def state_with(**steps: Dict[str, Any]) -> Dict[str, Any]:
 
 
 __all__ = [
+    "cannot_seal",
     "FakeAux", "FakeDatabase", "FakeMuonLink", "FakeServer", "Harness",
     "IDENTITY", "JoinScript", "REGION_174", "REGION_OPTIONS_174",
     "fresh_aux", "muon_setup_pkg", "request", "run", "state_with",
