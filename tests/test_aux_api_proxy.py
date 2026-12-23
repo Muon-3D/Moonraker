@@ -142,6 +142,7 @@ class FakeServer:
         # Without these, AuxAutoProxy.__init__ raised on the database lookup
         # and every test that built a proxy failed (42 of them, KAN-203 MR-9).
         self.transports: Dict[str, Any] = {}
+        self.loaded: List[str] = []
         self.components: Dict[str, Any] = {
             "http_client": http_client,
             "database": FakeDatabase(),
@@ -149,6 +150,10 @@ class FakeServer:
 
     def lookup_component(self, name: str, default: Any = None) -> Any:
         return self.components.get(name, default)
+
+    def load_component(self, _config: Any, name: str, default: Any = None) -> Any:
+        self.loaded.append(name)
+        return default
 
     def register_endpoint(self, path: str, verbs: List[str], handler: Any,
                           **options: Any) -> None:
@@ -302,6 +307,19 @@ def test_non_verb_keys_in_a_path_item_are_ignored():
     assert server.verbs_for("/server/aux/thing") == ["GET"]
 
 
+def test_the_restart_routes_are_never_mirrored():
+    """They are not in the Aux API's document. Were they, Moonraker's own
+    /machine/reboot, which says who is asking, would still be the only way."""
+    proxy, server, _client = make_proxy()
+
+    proxy._register_from_spec({"paths": {
+        "/system/restart": {"post": {}}, "/system/shutdown": {"post": {}},
+        "/system/other": {"get": {}}}})
+
+    assert [p for p in server.paths() if "/system" in p] == [
+        "/server/aux/system/other"]
+
+
 def test_a_path_with_no_verbs_at_all_is_skipped():
     proxy, server, _client = make_proxy()
 
@@ -356,6 +374,9 @@ def test_the_muon_endpoints_exist_before_any_spec():
         "/server/muon/identity",
         "/server/muon/identity/name",
     ]
+    # A restart of the printer goes through the Aux API: muon_restart.py is
+    # loaded with this component, and server.info lists it by that name.
+    assert server.loaded == ["muon_restart"]
     assert server.verbs_for("/server/muon/identity") == ["GET"]
     assert server.verbs_for("/server/muon/identity/name") == ["POST"]
 

@@ -59,7 +59,9 @@ _PATH_PARAM_RE = re.compile(r"\{[^}]+\}")
 # the internal helper. They are never mirrored under /server/aux. The `dev_mode`
 # access row is delegated to Aux, so a mirror of /dev_mode/request would let any
 # admitted client skip the owner rule that guards /server/muon/dev_mode/request.
-INTERNAL_ONLY_AUX_PATHS = frozenset({"/dev_mode/request"})
+# /system/restart and /system/shutdown are muon_restart's (KAN-13065).
+INTERNAL_ONLY_AUX_PATHS = frozenset({
+    "/dev_mode/request", "/system/restart", "/system/shutdown"})
 # KAN-4768: every Aux route under /dev_mode changes developer mode or its
 # working copy (/dev_mode, /consent, /refresh, /backup, /reentry/revoke, and
 # any later subpath), and Aux checks no caller on some of them. Prefix match.
@@ -267,6 +269,9 @@ class AuxAutoProxy:
         # them missing until Moonraker restarted: a printer that could not
         # say its own name. Registered here, they answer 503 until Aux does.
         self._register_muon_endpoints()
+        # Restarting the printer goes through the Aux API, so it is there
+        # exactly where this component is.
+        self.server.load_component(config, "muon_restart", None)
 
     # Moonraker calls this coroutine right after all components load
     async def component_init(self):

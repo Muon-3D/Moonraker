@@ -655,6 +655,7 @@ WRITE_ACTIONS: Tuple[Tuple[str, str], ...] = (
     # KAN-4812: the panel's live state is a read (GET, below); navigating it
     # is a write, a Viewer may not. publish and navigate_result come only
     # from the panel's own connection, which the component checks again.
+    ("/server/muon/restart_hold", "panel_only"),
     ("/server/muon/panel/publish", "panel_only"),
     ("/server/muon/panel/navigate_result", "panel_only"),
     ("/server/muon/panel/navigate", "ui_settings"),

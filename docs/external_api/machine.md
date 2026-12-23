@@ -340,6 +340,13 @@ met to successfully perform this action:
 - Moonraker must have permission to shutdown the host.
 - Moonraker must not be running inside a container.
 
+On a Muon printer the same checks come first as for a
+[reboot](#reboot-the-operating-system), with the same reasons. Somebody at the
+printer's own screen can always switch it off. With `ask_first` set to `true`
+the screen gets a `409` while a print runs, is paused or waits, or while
+firmware or an update is being written: `ask` is `true` and `message` is a
+question to show. Sent again without `ask_first`, the printer is switched off.
+
 ```{.http .apirequest title="HTTP Request"}
 POST /machine/shutdown
 ```
@@ -364,6 +371,32 @@ met to successfully perform this action:
 - The `provider` must be `systemd_cli` or `systemd_dbus`.
 - Moonraker must have permission to reboot the host.
 - Moonraker must not be running inside a container.
+
+On a Muon printer the restart is checked first and is refused unless the
+printer is at rest and cool, and unless this caller may restart it. Then
+`error.data` (over HTTP, the fields beside `error`) carries a `reason` and a
+`message` to show. `server.info` lists `muon_restart` among its `components` on
+such a printer.
+
+| `reason` | Meaning |
+| --- | --- |
+| `printing`, `paused`, `print_waiting` | A print runs, is paused, or is waiting or queued |
+| `moving` | Klipper is moving or has not finished a command |
+| `heating` | A heater has a target |
+| `cooling` | The hot end still needs its fan |
+| `stopped` | An emergency stop, or anything else that stopped Klipper, called it off |
+| `starting`, `just_started` | Klipper is still starting, or the printer started only minutes ago |
+| `updating`, `update_waiting`, `update_trial` | An update is being installed, would begin at the next start, or is still being checked |
+| `toolhead_silent` | The toolhead does not answer; only at the printer's screen |
+| `restarting` | It has been asked for already |
+| `owner_only`, `paired_only`, `restart_local_only` | This caller may not, or not from here |
+| `unknown` | Something could not be read, so the answer is no |
+
+With Klipper stopped (shutdown or error) the printer may restart. The answer
+comes before the restart, which follows about two seconds later. Until then
+only reads and what makes the printer safer (the emergency stop, pause, cancel,
+heaters off) reach Klipper; other commands get a `503` and are not carried out
+later. An emergency stop in that time also calls the restart off.
 
 ```{.http .apirequest title="HTTP Request"}
 POST /machine/reboot
