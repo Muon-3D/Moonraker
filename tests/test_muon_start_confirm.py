@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any, Dict, List, Optional
+from unittest.mock import Mock
 
 import pytest
 
 from moonraker import muon_access_policy as policy
 from moonraker.common import RequestType, WebRequest
 from moonraker.components import klippy_apis, klippy_connection
+from moonraker.eventloop import EventLoop
 from moonraker.utils.exceptions import ServerError
-from test_klippy_request_limits import call, connect
 
 
 class _Klippy:
@@ -153,25 +154,35 @@ class TestStartTime:
 
     @pytest.mark.asyncio
     async def test_scripts_and_resume_straight_to_klipper(self) -> None:
-        async with connect() as (connection, klippy, _):
-            sent = [
-                ("gcode/script", {"script": "SDCARD_PRINT_FILE FILENAME=a"}),
-                ("gcode/script", {"script": "M107\nresume"}),
-                ("pause_resume/resume", {}),
-                ("gcode/script", {"script": "G28"}),
-                ("pause_resume/cancel", {}),
-            ]
-            before = time.monotonic()
-            calls = [call(connection, method, dict(args))
-                     for method, args in sent]
-            for request in await klippy.receive(len(sent)):
-                has_limit = "start_by" in request["params"]
-                script = request["params"].get("script", "")
-                assert has_limit == (
-                    request["method"] == "pause_resume/resume"
-                    or "PRINT" in script or "resume" in script), request
-                if has_limit:
-                    assert request["params"]["start_by"] >= (
-                        before + klippy_connection.START_TIME)
-                await klippy.reply(request, "ok")
-            assert await asyncio.gather(*calls) == ["ok"] * len(sent)
+        sent: List[Dict[str, Any]] = []
+        event_loop = EventLoop()
+        server = Mock(get_event_loop=lambda: event_loop, is_running=lambda: False)
+        connection = klippy_connection.KlippyConnection(Mock(
+            get_server=lambda: server, getpath=lambda _, default: default,
+            getboolean=lambda _, default: default))
+        connection.writer = Mock()
+
+        async def write(request: Any) -> None:
+            sent.append(request.to_dict())
+            request.set_result("ok")
+        connection._write_request = write  # type: ignore[method-assign]
+        before = time.monotonic()
+        for method, args, limited in (
+            ("gcode/script", {"script": "SDCARD_PRINT_FILE FILENAME=a"}, True),
+            ("gcode/script", {"script": "M107\nresume"}, True),
+            ("pause_resume/resume", {}, True),
+            ("gcode/script", {"script": "G28"}, False),
+            ("pause_resume/cancel", {}, False),
+        ):
+            request = WebRequest(method, dict(args))
+            assert await connection.request(request) == "ok"
+            params = sent.pop()["params"]
+            assert ("start_by" in params) == limited, (method, args)
+            assert params.get("script") == args.get("script")
+            if limited:
+                assert params["start_by"] >= (
+                    before + klippy_connection.START_TIME)
+        # an earlier limit, from start_print, is kept
+        await connection.request(WebRequest(
+            "gcode/script", {"script": "M24", "start_by": 1.}))
+        assert sent.pop()["params"]["start_by"] == 1.
