@@ -8,6 +8,7 @@ then asks before the next one, and everybody can always stop the printer.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -31,7 +32,8 @@ from moonraker.utils.exceptions import BodyError, ServerError
 
 from muon_setup_fakes import (
     BLUETOOTH_IP, GATEWAY_IP, HOTSPOT_IP, LAN_IP, PANEL_IP, FakeConfig, FakeMuonLink,
-    Harness, JoinScript, fresh_aux, phone_name, request, run, state_with, user
+    Harness, JoinScript, address_of, fresh_aux, phone_name, request, run,
+    state_with, user
 )
 
 PSK = "correct horse battery"
@@ -1129,6 +1131,37 @@ def test_a_second_phone_never_gets_the_code(finished, kind):
     run(go())
 
 
+def test_a_waiting_link_of_somebody_else_can_be_told_apart_and_cancelled():
+    async def go():
+        link = FakeMuonLink([])
+        link.last = {"phase": "offer", "account": " Other@Example.com",
+                     "authority": "Muon3D", "fingerprint": "0" * 16}
+        h = await printer(
+            link=link, network={"status": "done", "internet": True},
+            name={"status": "done"}, update={"status": "hidden"})
+        h.setup._live["clock"]["synced"] = True
+        token = (await claim(h, IPHONE, kind="lan"))["driver_token"]
+        mine = {"driver_token": token}
+        asked = await h.post("/remote", dict(
+            mine, rev=h.doc["rev"], mode="cloud"), kind="lan",
+            device="iphone-1")
+        waiting = asked["state"]["steps"]["remote"]["link"]
+        assert waiting["phase"] == "offer"
+        assert waiting["account_check"] == hashlib.sha256(
+            b"other@example.com").hexdigest()[:16]
+        assert "xample.com" not in json.dumps(asked)
+        # Only for the device that sets up; the screen has the name itself.
+        assert "account_check" not in json.dumps(await h.get(kind="lan"))
+        assert "account_check" not in json.dumps(Listener("lan").hears(h))
+        shown = (await h.get())["steps"]["remote"]["link"]
+        assert shown["account"] == " Other@Example.com"
+        gone = await h.post("/remote/cancel", mine, kind="lan",
+                            device="iphone-1")
+        assert gone["ok"] and link.cancels == 1
+        assert gone["state"]["steps"]["remote"]["link"] is None
+    run(go())
+
+
 # --------------------------------------------------------------------------
 # A second phone that misbehaves
 # --------------------------------------------------------------------------
@@ -1565,6 +1598,47 @@ def test_every_phone_in_bluetooth_setup_can_stop_the_printer(user, table):
             with pytest.raises(ServerError) as refused:
                 await _reach(endpoint, rtype, user)
             assert refused.value.status_code == 403
+    run(go())
+
+
+@pytest.mark.parametrize("table", [False, True])
+@pytest.mark.parametrize("moment", [
+    "new", "language", "held", "joining", "check runs", "turned away",
+    "asking", "update runs", "finished unpressed", "finished"])
+def test_the_stop_works_on_the_printers_own_wifi_at_every_moment(moment, table):
+    """From a phone that sets up, one that looks, and one that was turned
+    away: all of them have the same address rights there."""
+    async def go():
+        h = await new_printer()
+        h.setup.holder.clock = Clock()
+        if moment != "new":
+            await h.post("/language", {
+                "rev": h.doc["rev"], "code": "en"},
+                kind="hotspot" if moment == "finished unpressed" else "panel")
+        if moment not in ("new", "language"):
+            token = (await claim(h, IPHONE, kind="hotspot")).get(
+                "driver_token")
+        op = {"joining": "join", "check runs": "ready_item",
+              "update runs": "update_install"}.get(moment)
+        if op:
+            h.doc["op"] = {"kind": op, "id": "op_1", "phase": None}
+        elif moment in ("turned away", "asking"):
+            await h.post("/driver/turn_away", {})
+            if moment == "asking":
+                assert code(await claim(
+                    h, ANDROID, kind="hotspot")) == "ask_at_printer"
+        elif moment.startswith("finished"):
+            assert (await h.post("/finish", {
+                "rev": h.doc["rev"], "driver_token": token},
+                kind="hotspot"))["ok"]
+            await h.setup.drain()
+            assert h.doc["state"] == "complete"
+        if table:
+            policy.set_state(policy.AccessState(entry="open"))
+        for ip in (HOTSPOT_IP, *(address_of("hotspot", who["client_id"])
+                                 for who in (IPHONE, ANDROID))):
+            assert await reached(
+                "emergency_stop", RequestType.POST, ip, TRUSTED)
     run(go())
 
 
