@@ -28,6 +28,7 @@ from typing import (
     Callable,
     Coroutine,
     Dict,
+    Hashable,
     Iterator,
     List,
     Set,
@@ -89,6 +90,25 @@ SUBSCRIBE_TIMEOUT = 20.
 MAX_WAITING_QUERIES = 32
 # Requests given up on whose late answer is expected and dropped quietly.
 MAX_ABANDONED = 1000
+# KAN-2304: G-code scripts. Klippy runs them one at a time, so while it is busy
+# or not answering every script sent waits there and runs when its turn comes,
+# however late that is. Once one client has MAX_WAITING_SCRIPTS sent scripts
+# unanswered, its next is refused before it is sent ("Not sent"). Each client
+# has its own count, so one that keeps sending cannot use up another's.
+# Nothing is queued here, repeated later or timed out: a script that was sent
+# is waited for as long as it takes. A script that only stops the printer is
+# never refused or counted, and neither is one that holds an emergency stop
+# (see is_stop_script).
+SCRIPT_METHOD = "gcode/script"
+MAX_WAITING_SCRIPTS = 16
+# Commands that only stop: the printer, a print, heat or the motors.
+# CANCEL_AND_CLOSE is the M1's own cancel button (CANCEL_PRINT, then it
+# closes the prompt); NOZZLE_WIPE_SMART_STOP ends a wipe.
+STOP_COMMANDS = frozenset({
+    "M112", "CANCEL_PRINT", "TURN_OFF_HEATERS", "M84", "M18",
+    "RESTART", "FIRMWARE_RESTART", "CANCEL_AND_CLOSE",
+    "NOZZLE_WIPE_SMART_STOP",
+})
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
 PY_EXEC_KEY = "klippy_connection.executable"
@@ -129,6 +149,7 @@ class KlippyConnection:
         self.pending_requests: Dict[int, KlippyRequest] = {}
         self._abandoned: Dict[int, bool] = {}
         self._waiting: Dict[str, int] = {}
+        self._waiting_scripts: Dict[Hashable, int] = {}
         self._last_limit_log: Dict[str, float] = {}
         self.remote_methods: Dict[str, FlexCallback] = {}
         self.klippy_reg_methods: List[str] = []
@@ -644,13 +665,39 @@ class KlippyConnection:
         if rpc_method == SUBSCRIBE_METHOD:
             with self._waiting_slot(rpc_method):
                 return await self._request_subscripton(web_request)
+        elif rpc_method == SCRIPT_METHOD:
+            script = web_request.get_str('script', "")
+            if is_stop_script(script):
+                self._script_received(script)
+                return await self._request_standard(web_request)
+            with self._script_slot(script_client(web_request)):
+                self._script_received(script)
+                return await self._request_standard(web_request)
         else:
-            if rpc_method == "gcode/script":
-                script = web_request.get_str('script', "")
-                if script:
-                    self.server.send_event(
-                        "klippy_connection:gcode_received", script)
             return await self._request_standard(web_request)
+
+    def _script_received(self, script: str) -> None:
+        if script:
+            self.server.send_event("klippy_connection:gcode_received", script)
+
+    @contextlib.contextmanager
+    def _script_slot(self, client: Hashable) -> Iterator[None]:
+        # Before sending, never after: a refused script did not reach Klippy.
+        count = self._waiting_scripts.get(client, 0)
+        if count >= MAX_WAITING_SCRIPTS:
+            self._log_limit(SCRIPT_METHOD, f"{count} scripts still running")
+            raise ServerError(
+                f"Not sent: the printer is still working through {count} "
+                "earlier commands. Try again when they have finished.", 503)
+        self._waiting_scripts[client] = count + 1
+        try:
+            yield
+        finally:
+            left = self._waiting_scripts[client] - 1
+            if left:
+                self._waiting_scripts[client] = left
+            else:
+                del self._waiting_scripts[client]
 
     async def _request_subscripton(self, web_request: WebRequest) -> Dict[str, Any]:
         async with self.subscription_lock:
@@ -888,6 +935,65 @@ class KlippyConnection:
                 self.writer = None
                 await self._on_connection_closed()
         self.closing = False
+
+
+def script_client(web_request: WebRequest) -> Hashable:
+    """Who a script is counted against (KAN-2304): its WebSocket or other
+    connection, else the address an HTTP request came from, else Moonraker
+    itself. Moonraker's own components (print start, job queue, setup,
+    update and power) share that one count, and so does every HTTP client
+    behind one address (a proxy). A script refused there was never sent;
+    stops are never counted, so they are never refused."""
+    get_conn = getattr(web_request, "get_client_connection", None)
+    conn = get_conn() if get_conn is not None else None
+    if conn is not None:
+        return conn
+    get_ip = getattr(web_request, "get_ip_address", None)
+    ip = get_ip() if get_ip is not None else None
+    if ip is not None:
+        return ("ip", str(ip))
+    return "moonraker"
+
+
+def is_stop_script(script: str) -> bool:
+    """True for a script that is never refused (KAN-2304): one that holds an
+    emergency stop anywhere, or whose every command only stops. Anything that
+    cannot be read as such is not a stop, so it is counted like any other."""
+    lines = []
+    for line in script.split("\n"):
+        line = _NUMBERED.sub("", line.split(";", 1)[0].strip().upper())
+        if not line:
+            continue
+        if _is_emergency_stop(line):
+            return True
+        lines.append(line)
+    if not lines:
+        return False
+    return all(_only_stops(line) for line in lines)
+
+
+_NUMBERED = re.compile(r"^N\d+\s*")
+# Heaters set to 0, in the one plain form each: anything more (another
+# value, a quote, a checksum) is counted like any other script.
+_HEATER_OFF = re.compile(
+    r"^(M104|M140)(\s+(S0+(\.0*)?|T\d+))*$"
+    r"|^SET_HEATER_TEMPERATURE(\s+(HEATER=[A-Z0-9_]+|TARGET=0+(\.0*)?))*$"
+)
+
+
+def _is_emergency_stop(line: str) -> bool:
+    # Wider than Klipper on purpose ("M112*33", and "M 112", which Klipper
+    # rejects): a line read as a stop is only ever sent, never refused.
+    joined = "".join(line.split("*", 1)[0].split())
+    return joined.startswith("M112") and not joined[4:5].isdigit()
+
+
+def _only_stops(line: str) -> bool:
+    words = line.split("*", 1)[0].split()
+    if words and words[0] in STOP_COMMANDS:
+        return True
+    return _HEATER_OFF.match(line) is not None
+
 
 # Basic KlippyRequest class, easily converted to dict for json encoding
 class KlippyRequest:
