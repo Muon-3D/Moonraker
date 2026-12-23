@@ -259,8 +259,9 @@ class Holder:
         #: What the holder's page shows. Only ever here: not in the document.
         self._live: Optional[Dict[str, Any]] = None
         self._live_sent = float("-inf")
-        #: The person has the same characters on the phone and on the printer
-        #: (POST .../driver/compare). Ends with the holder.
+        #: Whether the characters on the phone and on the printer have been
+        #: compared for this holder. The route for it comes with the sealed
+        #: password (KAN-12608); until then nobody has.
         self.compared = False
         self._timers: Dict[str, asyncio.TimerHandle] = {}
 

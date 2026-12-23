@@ -160,10 +160,11 @@ def refuse_if_protected(kind: str, state: str) -> None:
 # KAN-429, KAN-13115: who is shown the account link's code.
 #
 # 02 §5.9 mirrors muon-link's LinkPhase into `steps.remote.link`, `code` and
-# `url` included. They go to the printer's own screen, and to the device that sets the printer up, in answers
-# to requests that carry its token (Holder.view). Every other reader, and every
-# notification to anybody but the screen, gets `remote.link` without them. The
-# rest of it, `phase` and `expires_at` included, is unchanged.
+# `url` included. They go to the printer's own screen, and to the device that
+# sets the printer up, in answers to requests that carry its token
+# (Holder.view). Every other reader, and every notification to anybody but the
+# screen, gets `remote.link` without them. The rest of it, `phase` and
+# `expires_at` included, is unchanged.
 # --------------------------------------------------------------------------
 
 LINK_SECRETS = ("code", "url")
