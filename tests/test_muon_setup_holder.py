@@ -31,7 +31,7 @@ from moonraker.utils.exceptions import BodyError, ServerError
 
 from muon_setup_fakes import (
     BLUETOOTH_IP, GATEWAY_IP, HOTSPOT_IP, LAN_IP, PANEL_IP, FakeConfig, FakeMuonLink,
-    Harness, JoinScript, fresh_aux, request, run, state_with, user
+    Harness, JoinScript, fresh_aux, phone_name, request, run, state_with, user
 )
 
 PSK = "correct horse battery"
@@ -1215,6 +1215,26 @@ def test_one_phone_cannot_fill_the_line():
         assert code(full) == "busy"
         assert full["error"]["detail"]["place"] is None
         assert len(h.setup.holder._waiting) == holder_mod.WAITING_MAX
+    run(go())
+
+
+def test_muon_link_is_told_which_phone_keeps_its_place():
+    async def go():
+        h = await printer()
+        holds = h.setup.holds_setup
+        assert not holds(phone_name("iphone-1"))
+        token = (await claim(h, IPHONE))["driver_token"]
+        assert holds(phone_name("iphone-1"))
+        assert not holds(phone_name("thief"))
+        # Reading, claiming in vain and standing in line keep no place.
+        await claim(h, ANDROID)
+        assert not holds(phone_name("android-1"))
+        h.clock.now += 31
+        assert not holds(phone_name("iphone-1"))
+        await claim(h, IPHONE, token=token)
+        assert holds(phone_name("iphone-1"))
+        await h.post("/driver/turn_away", {})
+        assert not holds(phone_name("iphone-1"))
     run(go())
 
 
