@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlencode
 from tornado.httpclient import HTTPClientError
 
 from .. import muon_access_policy as policy
+from ..common import TransportType
 from ..utils import ServerError
 from ..utils import redact
 
@@ -63,6 +64,18 @@ INTERNAL_ONLY_AUX_PATHS = frozenset({"/dev_mode/request"})
 # any later subpath), and Aux checks no caller on some of them. Prefix match.
 DEV_MODE_GATED_PREFIX = "/dev_mode"
 _READ_VERBS = frozenset({"GET", "HEAD"})
+
+
+# Aux routes mirrored over plain HTTP only: no websocket method, no JSON-RPC
+# (/server/jsonrpc), no MQTT. The printer's web server judges requests for
+# these by their HTTP headers, so they have no other way in. Prefix match on
+# whole segments.
+HTTP_ONLY_AUX_PREFIXES = ("/web-names",)
+
+
+def _is_http_only_path(fast_path: str) -> bool:
+    return any(fast_path == prefix or fast_path.startswith(prefix + "/")
+               for prefix in HTTP_ONLY_AUX_PREFIXES)
 
 
 def _is_dev_mode_path(fast_path: str) -> bool:
@@ -416,6 +429,9 @@ class AuxAutoProxy:
         for fast_path, path_item in spec.get("paths", {}).items():
             # Paths with {...} are handled by the generic /proxy endpoint
             if _PATH_PARAM_RE.search(fast_path):
+                # The generic proxy below is reachable over the websocket.
+                if _is_http_only_path(fast_path):
+                    continue
                 # Record the verbs the spec publishes for this route, not
                 # just its shape. Without them the proxy accepted any verb
                 # on any allowed path, so a route the Aux API exposes only
@@ -441,8 +457,11 @@ class AuxAutoProxy:
                 continue
 
             moon_path = f"{MOON_PREFIX}{fast_path}"
+            options: Dict[str, Any] = {}
+            if _is_http_only_path(fast_path):
+                options["transports"] = TransportType.HTTP
             self.server.register_endpoint(
-                moon_path, verbs, self._make_static_handler(fast_path)
+                moon_path, verbs, self._make_static_handler(fast_path), **options
             )
             self.log.info(f"Registered {moon_path} → {fast_path} ({', '.join(verbs)})")
 

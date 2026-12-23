@@ -140,6 +140,7 @@ class FakeServer:
         self.endpoints: List[Tuple[str, List[str], Any]] = []
         # Without these, AuxAutoProxy.__init__ raised on the database lookup
         # and every test that built a proxy failed (42 of them, KAN-203 MR-9).
+        self.transports: Dict[str, Any] = {}
         self.components: Dict[str, Any] = {
             "http_client": http_client,
             "database": FakeDatabase(),
@@ -148,8 +149,11 @@ class FakeServer:
     def lookup_component(self, name: str, default: Any = None) -> Any:
         return self.components.get(name, default)
 
-    def register_endpoint(self, path: str, verbs: List[str], handler: Any) -> None:
+    def register_endpoint(self, path: str, verbs: List[str], handler: Any,
+                          **options: Any) -> None:
         self.endpoints.append((path, verbs, handler))
+        if "transports" in options:
+            self.transports[path] = options["transports"]
 
     def error(self, message: str, status_code: int = 500) -> FakeServerError:
         return FakeServerError(message, status_code)
@@ -1398,3 +1402,49 @@ def test_a_forwarded_request_is_never_marked_as_set_up():
     assert INTERNAL not in client.last["headers"]
     asyncio.run(proxy.get("/wifi/saved"))
     assert INTERNAL not in client.last["headers"]
+
+
+# --------------------------------------------------------------------------
+# HTTP-only routes
+# --------------------------------------------------------------------------
+
+HTTP_ONLY_SPEC: Dict[str, Any] = {
+    "paths": {
+        "/web-names": {"get": {}, "post": {"requestBody": {"content": {}}}},
+        "/web-names/remove": {"post": {"requestBody": {"content": {}}}},
+        "/web-names/{name}": {"delete": {}},
+        "/web-namesake": {"get": {}},
+    }
+}
+
+
+def test_web_names_are_mirrored_over_http_only():
+    from moonraker.common import TransportType
+
+    server = FakeServer(FakeHttpClient())
+    proxy = AuxAutoProxy(FakeConfig(server))
+    proxy._register_from_spec(HTTP_ONLY_SPEC)
+
+    assert server.transports == {
+        "/server/aux/web-names": TransportType.HTTP,
+        "/server/aux/web-names/remove": TransportType.HTTP,
+    }
+    assert "/server/aux/web-namesake" in server.paths()
+    # A route with a parameter would only be reachable through the generic
+    # proxy, which is not HTTP only: it is left out altogether.
+    assert "/server/aux/proxy" not in server.paths()
+    assert not any(p.match("/web-names/x") for p, _ in proxy._proxy_allowed)
+
+
+def test_an_http_only_endpoint_has_no_rpc_method():
+    from moonraker.common import APIDefinition, RequestType, TransportType
+
+    async def handler(webreq):
+        return None
+
+    api = APIDefinition.create(
+        "/server/aux/web-names-test", RequestType.GET | RequestType.POST,
+        handler, TransportType.HTTP, True, False
+    )
+    assert api.rpc_methods == []
+    assert api.transports == TransportType.HTTP
