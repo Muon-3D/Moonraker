@@ -38,8 +38,8 @@ from typing import (
 from urllib.parse import urlencode
 
 from . import (
-    caller, clock, holder, language, lights, manifest, model, name, network,
-    psk_seal, ready, region, remote, update)
+    caller, clock, compare, holder, language, lights, manifest, model, name,
+    network, psk_seal, ready, region, remote, update)
 from .model import DONE, FINISH, HIDDEN, PENDING, SKIPPED
 from ... import muon_access_policy, muon_floor
 from ...utils.exceptions import ServerError
@@ -290,6 +290,8 @@ class MuonSetup:
         self._tasks: Set[asyncio.Task] = set()
         #: KAN-13115: which device sets the printer up.
         self.holder = holder.Holder(self)
+        #: KAN-12608, KAN-13265: the characters it compares.
+        self.comparing = compare.Comparing(self)
         self._poll_task: Optional[asyncio.Task] = None
         #: remote.py's link-phase poller (MR-5), while the remote step
         #: waits on muon-link.
@@ -354,7 +356,7 @@ class MuonSetup:
             lambda webreq: remote.handle_cancel(self, webreq))
         # The steps' own endpoints, one module each.
         for step_module in (language, clock, name, update, ready, network,
-                            remote):
+                            remote, compare):
             step_module.register(self)
 
     # ------------------------------------------------------------------
@@ -743,9 +745,13 @@ class MuonSetup:
                      self.psk_plaintext_accepted)
 
     def rotate_seal(self) -> None:
-        """A new seal key, announced so the panel's QR follows it."""
-        self.psk_sealer.rotate()
+        """A new seal key, announced to whoever uses it."""
+        self.new_seal_key()
         self._notify()
+
+    def new_seal_key(self) -> None:
+        self.psk_sealer.rotate()
+        self.holder.left()  # What was compared was the old key.
 
     def record_sealed(self, enc: bytes) -> None:
         """Remember an accepted sealed secret; a full replay set rotates the
@@ -753,6 +759,7 @@ class MuonSetup:
         before = self.psk_sealer.rotations
         self.psk_sealer.record(enc)
         if self.psk_sealer.rotations != before:
+            self.holder.left()
             self._notify()
 
     async def _persist(self) -> None:
@@ -1269,7 +1276,7 @@ class MuonSetup:
                 self.doc["state"] = "in_progress"
                 self.holder.turn_away()
                 # The next device gets a key of its own.
-                self.psk_sealer.rotate()
+                self.new_seal_key()
                 await self._commit()
             try:
                 await self._stop_join()
@@ -1350,6 +1357,13 @@ class MuonSetup:
         if self.doc is None:
             return None
         decided, origin = self.holder.shown_origin(self.doc)
+        if decided and not self.holder.asking and (
+            self.comparing.shown is not None or self.holder.compared
+        ):
+            # Its own characters, not the connection's, from the moment it
+            # starts to compare.
+            shown = self.comparing.shown
+            return shown if shown is not None and shown["code"] else None
         if not decided:
             origin = self._first_nearby
         record = self._nearby.get(origin) if origin is not None else None
@@ -1694,7 +1708,7 @@ class MuonSetup:
                 await self._persist()
                 await self._persist_internal()
                 self._resolved.set()
-                self.psk_sealer.rotate()
+                self.new_seal_key()
                 self._notify()
         # OS-7's DELETE /setup/complete, so the hotspot's H1 rule sees a new
         # printer again. Retried every 30 s while Aux is down, for as long as
@@ -1819,6 +1833,7 @@ class MuonSetup:
             "fingerprint": identity.get("fingerprint"),
         }
         self._live["derived_name"] = derived
+        self._live["endpoint_id"] = identity.get("endpoint_id")
         self._live["hotspot"]["ssid"] = identity.get("ssid")
 
     async def _refresh_region(self) -> None:

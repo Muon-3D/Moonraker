@@ -507,6 +507,7 @@ def request(
     websocket: bool = False,
     method: str = "POST",
     ble_code: Optional[str] = None,
+    ble_client: Optional[str] = None,
     response_sent: Optional[Any] = None,
     device: str = "",
 ) -> WebRequest:
@@ -514,6 +515,7 @@ def request(
 
     `ble_code` adds the `X-Muon-Ble-Code` header muon-link's gateway sends on
     a Bluetooth connection (ADR 0032 D7), to whatever kind of caller this is.
+    `ble_client` adds `X-Muon-Ble-Client`, the client's proven EndpointId.
     `device` tells one phone from another: its key over Bluetooth, its address
     on a network.
     """
@@ -521,6 +523,8 @@ def request(
     transport: Any = None
     if ble_code is not None:
         headers = dict(headers or {}, **{"X-Muon-Ble-Code": ble_code})
+    if ble_client is not None:
+        headers = dict(headers or {}, **{"X-Muon-Ble-Client": ble_client})
     http_headers: Optional[Dict[str, str]] = dict(headers) if headers else None
     if kind == "internal":
         return WebRequest(endpoint, dict(args or {}), rtype,
