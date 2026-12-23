@@ -782,6 +782,9 @@ def _klippy_actions(endpoint: str, args: Mapping[str, Any]) -> Tuple[Action, ...
         return (ACTIONS["motion"],)
     if endpoint.startswith("pause_resume/"):
         return (ACTIONS["print"],)
+    if endpoint == "m1_machine/confirm_start":
+        # Who may start a print may answer the question it asks
+        return (ACTIONS["print"],)
     return (ACTIONS["console"],)
 
 
