@@ -429,6 +429,28 @@ class TestNetworksGet:
             assert nets["Corp"]["channel_permitted"] is False
         run(go())
 
+    @pytest.mark.parametrize("state, kind, marked", [
+        ("in_progress", "panel", True), ("in_progress", "lan", True),
+        ("in_progress", "hotspot", True),
+        ("complete", "panel", True), ("complete", "lan", False),
+        ("complete", "hotspot", False),
+    ])
+    def test_saved_marks_by_caller_and_setup_state(self, state, kind, marked):
+        async def go():
+            aux = fresh_aux()
+            aux.routes[("GET", "/wifi/saved")] = [{"name": "OldNet"}]
+            aux.routes[("GET", "/wifi/scan?rescan=false")] = [
+                {"ssid": "OldNet", "security": "WPA2", "signal": 50,
+                 "freq": 2437, "chan": 6, "in_use": False}]
+            stored = join_state()
+            stored["state"] = state
+            h = await Harness(stored=stored, aux=aux).start()
+            out = await h.call(kind, "/server/muon/setup/networks",
+                               {"rescan": False}, method="GET")
+            assert out["networks"][0]["saved"] is marked
+            assert ("/wifi/saved" in aux.setup_reads) is marked
+        run(go())
+
     def test_no_wifi_saved_route_means_nothing_saved(self):
         async def go():
             aux = fresh_aux()

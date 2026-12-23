@@ -453,8 +453,8 @@ async def handle_networks(
     setup: MuonSetup, webreq: WebRequest
 ) -> Dict[str, Any]:
     from . import AuxMissing, AuxRefused, AuxUnavailable, STARTUP_WAIT
-    caller.require(
-        caller.caller_kind(webreq), caller.READ, setup.is_complete())
+    kind = caller.caller_kind(webreq)
+    caller.require(kind, caller.READ, setup.is_complete())
     await setup.wait_resolved(STARTUP_WAIT)
     rescan = str(webreq.get_args().get("rescan", "")).lower() == "true"
     try:
@@ -466,7 +466,9 @@ async def handle_networks(
                 "error": model.error(
                     "aux_unavailable", f"Wi-Fi scan failed: {exc}"),
                 "state": setup.public_state()}
-    saved = await _saved_ssids(setup)
+    # KAN-12816: once set-up is complete the "saved" marks are the panel's.
+    saved = (await _saved_ssids(setup)
+             if not setup.is_complete() or kind in caller.PANEL_ONLY else [])
     return {
         "ok": True,
         "scanned_at": time.time(),

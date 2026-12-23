@@ -591,6 +591,10 @@ class MuonSetup:
             raise AuxUnavailable("aux_api_proxy is not loaded")
         try:
             if method == "GET":
+                # KAN-12816: the saved-profile reads say they are set-up's own.
+                if (path.split("?", 1)[0] in ("/wifi/saved", "/wifi/show")
+                        and hasattr(proxy, "get_for_setup")):
+                    return await proxy.get_for_setup(path)
                 return await proxy.get(path)
             if method == "DELETE":
                 if not hasattr(proxy, "delete"):

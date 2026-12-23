@@ -36,6 +36,13 @@ AUX_TOKEN_HEADER = "X-Aux-Api-Key"
 # it only from a loopback peer, which Moonraker is.
 CLIENT_IP_HEADER = "X-Muon-Client-Ip"
 
+# KAN-12816: set on muon_setup's own reads of the saved Wi-Fi profiles, so the
+# Aux API can tell them from a request forwarded for a client. Only
+# get_for_setup() sends it; no header of a client's request is ever forwarded.
+INTERNAL_CALLER_HEADER = "X-Muon-Internal-Caller"
+SETUP_CALLER = "setup"
+SETUP_READ_PATHS = frozenset({"/wifi/saved", "/wifi/show"})
+
 # Map lower-case OpenAPI keys → canonical HTTP verbs
 HTTP_VERBS = {"get": "GET", "post": "POST", "put": "PUT",
               "patch": "PATCH", "delete": "DELETE"}
@@ -1022,10 +1029,17 @@ class AuxAutoProxy:
         return {"zone": state["tz"]}
 
     # ===== Internal aux-api helpers for other Moonraker components =====
-    async def get(self, path: str) -> Any:
+    async def get_for_setup(self, path: str) -> Any:
+        """get() as muon_setup, for the saved Wi-Fi profile reads only."""
+        if path.split("?", 1)[0] not in SETUP_READ_PATHS:
+            raise self.server.error(f"Not a set-up read: {path}", 500)
+        return await self.get(path, {INTERNAL_CALLER_HEADER: SETUP_CALLER})
+
+    async def get(self, path: str,
+                  headers: Optional[Dict[str, str]] = None) -> Any:
         url = f"{FASTAPI_ROOT}{path}"
         resp = await self.http_client.get(
-            url, headers=self._auth_headers(),
+            url, headers=self._auth_headers(headers),
             connect_timeout=3., request_timeout=8.
         )
         _raise_for_aux_status(resp)

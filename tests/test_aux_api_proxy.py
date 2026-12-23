@@ -1346,3 +1346,55 @@ def test_the_proxy_log_redacts_a_query_but_forwards_it_whole(caplog):
     assert "correct" not in caplog.text
     assert "ssid=home" in caplog.text
     assert "password=correct" in client.last["url"]
+
+
+# --------------------------------------------------------------------------
+# muon_setup's own reads of the saved Wi-Fi profiles (KAN-12816)
+# --------------------------------------------------------------------------
+
+INTERNAL = aux_api_proxy.INTERNAL_CALLER_HEADER
+SPEC_SAVED: Dict[str, Any] = {"paths": {
+    "/wifi/saved": {"get": {}},
+    "/wifi/show": {"get": {}},
+    "/wifi/show/{ssid}": {"get": {}},
+}}
+
+
+@pytest.mark.parametrize("path", ["/wifi/saved", "/wifi/show?ssid=home"])
+def test_the_set_up_read_says_who_is_asking(path: str):
+    proxy, _server, client = make_proxy()
+
+    asyncio.run(proxy.get_for_setup(path))
+
+    assert client.last["url"].endswith(path)
+    assert client.last["headers"][INTERNAL] == "setup"
+
+
+@pytest.mark.parametrize("path", [
+    "/wifi/current", "/wifi/savedx", "/wifi/show/home", "/update/status"])
+def test_the_set_up_read_is_for_the_saved_profiles_only(path: str):
+    proxy, _server, client = make_proxy()
+
+    with pytest.raises(FakeServerError):
+        asyncio.run(proxy.get_for_setup(path))
+
+    assert client.calls == []
+
+
+def test_a_forwarded_request_is_never_marked_as_set_up():
+    """Mirrored and generic routes, and the plain internal helper. A client's
+    own headers are never forwarded, and an argument named like the header
+    stays an argument."""
+    proxy, server, client = make_proxy()
+    proxy._register_from_spec(SPEC_SAVED)
+    webreq = FakeWebRequest("GET", {INTERNAL: "setup"}, ip="192.168.1.20",
+                            plain_http=True)
+
+    for path in ("/wifi/saved", "/wifi/show"):
+        asyncio.run(server.handler_for(f"/server/aux{path}")(webreq))
+        assert INTERNAL not in client.last["headers"]
+    asyncio.run(proxy._handle_dynamic_proxy(FakeWebRequest(
+        args={"path": "/wifi/show/home", INTERNAL: "setup"})))
+    assert INTERNAL not in client.last["headers"]
+    asyncio.run(proxy.get("/wifi/saved"))
+    assert INTERNAL not in client.last["headers"]

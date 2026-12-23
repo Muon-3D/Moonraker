@@ -84,6 +84,8 @@ class FakeAux:
         self.routes: Dict[Tuple[str, str], Route] = dict(routes or {})
         self.calls: List[Tuple[str, str, Any]] = []
         self.down = False
+        #: The paths read through get_for_setup().
+        self.setup_reads: List[str] = []
         #: What get_identity() derives from; None is Aux not answering (503).
         self.identity: Optional[Dict[str, Any]] = None
         #: The `muon` namespace's friendly_name, as aux_api_proxy keeps it.
@@ -118,6 +120,11 @@ class FakeAux:
 
     async def get(self, path: str) -> Any:
         return await self._call("GET", path, None)
+
+    async def get_for_setup(self, path: str) -> Any:
+        assert path.split("?", 1)[0] in ("/wifi/saved", "/wifi/show"), path
+        self.setup_reads.append(path)
+        return await self.get(path)
 
     async def post(self, path: str, body: Any = None,
                    timeout: float = 15.0) -> Any:

@@ -96,3 +96,16 @@ back, across panel reconnects too.
 connections whose principal may read the state by GET (the `read` row). That
 is every admitted client, so the panel must never put secrets in `params`
 or `modal`.
+
+## muon_setup and the saved Wi-Fi profiles (KAN-12816)
+
+`muon_setup` reads the Aux API's `/wifi/saved` and `/wifi/show` through
+`aux_api_proxy.get_for_setup()`, which sends `X-Muon-Internal-Caller: setup`.
+Only those two reads carry it. Routes forwarded under `/server/aux` never do,
+and no client header is forwarded.
+
+In `GET /server/muon/setup/networks`, the `saved` mark is filled in for every
+caller of the route until set-up is complete, and after that for the panel
+(and in-process callers) only. Other callers then get `saved: false`.
+
+This needs a MuonOS image whose Aux API knows the header.
