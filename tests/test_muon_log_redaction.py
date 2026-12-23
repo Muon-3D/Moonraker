@@ -150,3 +150,140 @@ class TestJsonRpc:
         )
         assert "Response::" in caplog.text
         assert NAME not in caplog.text
+
+
+# KAN-9410: the HTTP access log wrote the whole query string on error
+# statuses. Written out, not imported, so dropping a name fails a test.
+QUERY_SECRETS = {
+    "password": "dummy-pass-1",
+    "PSK": "dummy-psk-2",
+    "Passphrase": "dummy-phrase-3",
+    "secret": "dummy-secret-4",
+    "Token": "dummy-token-5",
+    "KEY": "dummy-key-6",
+    "text": "dummy-typed-7",
+    "api_key": "dummy-apikey-8",
+    "access_token": "dummy-access-9",
+    "keyboard_text": "dummy-kbtext-10",
+}
+
+
+class _Req:
+    method = "GET"
+    remote_ip = "10.0.0.5"
+
+    def __init__(self, uri: str, elapsed: float = 0.001) -> None:
+        self.uri = uri
+        self._elapsed = elapsed
+
+    def request_time(self) -> float:
+        return self._elapsed
+
+
+class _AccessHandler:
+    current_user = None
+
+    def __init__(self, uri: str, status: int) -> None:
+        self.request = _Req(uri)
+        self._status = status
+
+    def get_status(self) -> int:
+        return self._status
+
+    def _request_summary(self) -> str:   # tornado's own, unredacted
+        raise AssertionError("the access log must not use tornado's summary")
+
+
+def _uri() -> str:
+    query = "&".join(f"{k}={v}" for k, v in QUERY_SECRETS.items())
+    return f"/server/muon/setup/network?ssid=home&{query}&layer=2"
+
+
+class TestTheAccessLog:
+    def _router(self, verbose: bool):
+        router = application.PrimaryRouter.__new__(application.PrimaryRouter)
+        router.verbose_logging = verbose
+        return router
+
+    @pytest.mark.parametrize("status", [400, 403, 404, 500])
+    def test_error_statuses(self, caplog, status):
+        caplog.set_level(logging.DEBUG)
+        self._router(False).log_request(_AccessHandler(_uri(), status))
+        assert f"{status} GET /server/muon/setup/network" in caplog.text
+        for secret in QUERY_SECRETS.values():
+            assert secret not in caplog.text
+        for name in QUERY_SECRETS:
+            assert f"{name}=" in caplog.text
+        assert "ssid=home" in caplog.text and "layer=2" in caplog.text
+
+    def test_success_status_when_verbose(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        self._router(True).log_request(_AccessHandler(_uri(), 200))
+        assert "200 GET /server/muon/setup/network" in caplog.text
+        for secret in QUERY_SECRETS.values():
+            assert secret not in caplog.text
+
+    def test_success_status_is_not_logged_when_quiet(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        self._router(False).log_request(_AccessHandler(_uri(), 200))
+        assert caplog.text == ""
+
+
+class _TornadoRequest:
+    method = "GET"
+    remote_ip = "10.0.0.5"
+    uri = _uri()
+
+
+class TestTornadoOwnLogging:
+    """tornado logs the request summary itself on HTTP errors, uncaught
+    exceptions and websocket upgrades."""
+
+    def _handler(self, cls):
+        handler = cls.__new__(cls)
+        handler.request = _TornadoRequest()
+        return handler
+
+    @pytest.mark.parametrize("cls_name", [
+        "AuthorizedRequestHandler", "AuthorizedFileHandler", "WelcomeHandler"])
+    def test_summary(self, cls_name):
+        summary = self._handler(getattr(application, cls_name))._request_summary()
+        assert "ssid=home" in summary
+        for secret in QUERY_SECRETS.values():
+            assert secret not in summary
+
+    def test_websocket_summary(self):
+        from moonraker.components import websockets
+        for cls in (websockets.WebSocket, websockets.BridgeSocket):
+            summary = self._handler(cls)._request_summary()
+            for secret in QUERY_SECRETS.values():
+                assert secret not in summary
+
+    def test_http_error_and_uncaught_exception(self, caplog):
+        import tornado.web
+        caplog.set_level(logging.DEBUG)
+        handler = self._handler(application.AuthorizedRequestHandler)
+        err = tornado.web.HTTPError(400, "Invalid request")
+        handler.log_exception(type(err), err, None)
+        boom = RuntimeError("boom")
+        handler.log_exception(type(boom), boom, None)
+        assert "Invalid request" in caplog.text
+        assert "Uncaught exception" in caplog.text
+        for secret in QUERY_SECRETS.values():
+            assert secret not in caplog.text
+
+
+class TestQueryNames:
+    def test_the_fields(self):
+        assert {"password", "psk", "passphrase", "secret", "token", "key",
+                "text"} <= redact.QUERY_FIELDS
+
+    def test_suffix_names_but_not_lookalikes(self):
+        assert redact.is_sensitive_query_name("API_KEY")
+        assert redact.is_sensitive_query_name("access_token")
+        assert not redact.is_sensitive_query_name("keyboard")
+        assert not redact.is_sensitive_query_name("key_count")
+        assert not redact.is_sensitive_query_name("context")
+
+    def test_a_uri_without_a_query_is_unchanged(self):
+        assert redact.redact_uri("/printer/info") == "/printer/info"
