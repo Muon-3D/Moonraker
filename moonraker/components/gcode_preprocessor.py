@@ -88,8 +88,10 @@ import hashlib
 import logging
 import tempfile
 import contextlib
+import contextvars
 
 from moonraker.confighelper import ConfigHelper
+from typing import Any, List, Optional
 
 # Create a module-level logger
 LOG = logging.getLogger(__name__)
@@ -104,6 +106,39 @@ MARKER_RE = re.compile(
 
 DEFAULT_TIMEOUT = 120.0
 KEY_BYTES = 32
+
+
+# The script a caller has just checked with check_print_start and is now
+# sending, so that the file is not read a second time.
+CHECKED_SCRIPT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "muon_checked_script", default=None)
+
+
+async def check_print_start(server: Any, filename: str) -> None:
+    """The one check made before a print is started from a file, however it is
+    started.  ``filename`` is as Klipper is given it.  Raises to refuse."""
+    if filename.startswith("/"):
+        filename = filename[1:]
+    guard = server.lookup_component("gcode_preprocessor", None)
+    if guard is None:
+        logging.error(
+            "[gcode_preprocessor] no gcode_preprocessor component: starting "
+            "'%s' without a G-code safety check", filename
+        )
+        return
+    await guard.ensure_verified(filename)
+
+
+def _other_case(root: str, filename: str) -> List[str]:
+    """Files Klipper would open for a name that differs only in case."""
+    wanted = filename.lower()
+    found: List[str] = []
+    for folder, _, names in os.walk(root, followlinks=True):
+        for name in names:
+            path = os.path.join(folder, name)
+            if os.path.relpath(path, root).replace(os.sep, "/").lower() == wanted:
+                found.append(path)
+    return found
 
 
 def split_marker(data: bytes) -> tuple[bytes, tuple[str, str] | None]:
@@ -357,10 +392,14 @@ class GCodePreprocessorComponent:
             raise self.server.error(
                 f"gcode_preprocessor: '{filename}' is outside the gcodes root", 400
             )
-        if not os.path.isfile(full_path):
-            # Not our error to raise -- let Klipper report the missing file.
-            return
         eventloop = self.server.get_event_loop()
+        if not os.path.isfile(full_path):
+            # Klipper matches names without regard to case.  With no match at
+            # all it is not our error to raise: Klipper reports the missing file.
+            for path in await eventloop.run_in_thread(
+                    _other_case, gc_path, filename):
+                await self.ensure_verified(os.path.relpath(path, gc_path))
+            return
         data = await eventloop.run_in_thread(self._read, full_path)
         if self.verify_bytes(data):
             return

@@ -41,6 +41,7 @@ import dataclasses
 import hashlib
 import posixpath
 import re
+import shlex
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from . import muon_access_policy as policy
@@ -225,20 +226,51 @@ READ_BY_FILENAME = (
     "/server/analysis/process", "/printer/print/start",
 )
 
-_PRINT_FILE = re.compile(r"^\s*SDCARD_PRINT_FILE\b(.*)$", re.IGNORECASE)
-_FILENAME_ARG = re.compile(r"FILENAME\s*=\s*(\"[^\"]*\"|\S+)", re.IGNORECASE)
+# Klipper's own split of a line into command and parameters (gcode.py args_r)
+_GCODE_PARTS = re.compile(r"([A-Z_]+|[A-Z*])")
+
+
+def _raw_parameters(line: str, command: str) -> str:
+    """What follows the command on a line, as Klipper takes it."""
+    start, end = len(command), len(line)
+    if line[:start].upper() != command:
+        # a line number in front, maybe a checksum behind
+        start += line.upper().find(command)
+        star = line.rfind("*")
+        if star >= 0 and line[star + 1:].isdigit():
+            end = star
+    return line[start:end]
+
+
+def _filename_parameter(raw: str) -> Optional[str]:
+    lexer = shlex.shlex(raw, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#;"
+    try:
+        params = {k.upper(): v for k, v in (a.split("=", 1) for a in lexer)}
+    except ValueError:
+        # Klipper refuses the line as malformed
+        return None
+    return params.get("FILENAME")
 
 
 def printed_files(script: Any) -> list:
-    """The files a G-code script prints with SDCARD_PRINT_FILE."""
+    """The files a G-code script names to print: SDCARD_PRINT_FILE and M23.
+    Lines are read the way Klipper reads them."""
     found = []
-    for line in str(script or "").splitlines():
-        match = _PRINT_FILE.match(line.split(";", 1)[0])
-        if match is None:
+    for line in str(script or "").split("\n"):
+        line = line.strip()
+        parts = _GCODE_PARTS.split(line.split(";", 1)[0].upper())
+        words = parts[3:5] if "".join(parts[:2]) == "N" else parts[:3]
+        command = "".join(words).strip()
+        if command.split(" ")[0] == "M23":
+            name: Optional[str] = _raw_parameters(line, "M23").strip()
+        elif command == "SDCARD_PRINT_FILE":
+            name = _filename_parameter(_raw_parameters(line, command))
+        else:
             continue
-        arg = _FILENAME_ARG.search(match.group(1))
-        if arg is not None:
-            found.append(arg.group(1).strip('"'))
+        if name:
+            found.append(name)
     return found
 
 

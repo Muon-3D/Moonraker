@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 import os
+import copy
 import re
 import time
 import logging
@@ -18,6 +19,8 @@ import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
 from ..common import KlippyState, RequestType
+from ..muon_access_files import printed_files
+from .gcode_preprocessor import CHECKED_SCRIPT, check_print_start
 
 # Annotation imports
 from typing import (
@@ -70,6 +73,8 @@ UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 # gets that time with the request (`start_by`, on this host's time.monotonic())
 # and also refuses one that it only read when it was over.
 START_TIME = 15.
+TOO_SLOW = ("Getting the file ready took too long, so the print was not "
+            "started. Start it again.")
 START_SCRIPT = re.compile(
     r"\b(SDCARD_PRINT_FILE|M24|PRINT_START|RESUME)\b", re.IGNORECASE)
 
@@ -667,14 +672,69 @@ class KlippyConnection:
                 return await self._request_subscripton(web_request)
         elif rpc_method == SCRIPT_METHOD:
             script = web_request.get_str('script', "")
-            if is_stop_script(script):
-                self._script_received(script)
-                return await self._request_standard(web_request)
-            with self._script_slot(script_client(web_request)):
-                self._script_received(script)
-                return await self._request_standard(web_request)
+            # start_print has checked the file of its own script already
+            filenames = (printed_files(script)
+                         if script != CHECKED_SCRIPT.get() else [])
+            if filenames:
+                return await self._start_from_script(web_request, script, filenames)
+            return await self._send_script(web_request, script)
         else:
             return await self._request_standard(web_request)
+
+    async def _send_script(self, web_request: WebRequest, script: str) -> Any:
+        if is_stop_script(script):
+            self._script_received(script)
+            return await self._request_standard(web_request)
+        with self._script_slot(script_client(web_request)):
+            self._script_received(script)
+            return await self._request_standard(web_request)
+
+    async def _start_from_script(
+        self, web_request: WebRequest, script: str, filenames: List[str]
+    ) -> Any:
+        # MUON, KAN-1794: a script that names a file to print gets the same
+        # check as /printer/print/start before the start reaches Klipper.  Its
+        # stop lines do not wait for that: they go first, and are never refused.
+        lines = script.split("\n")
+        stops = [ln.split(";", 1)[0].strip() for ln in lines if is_stop_line(ln)]
+        sent = ""
+        if stops:
+            stop_script = "\n".join(stops)
+            stop_request = _with_script(web_request, stop_script)
+            stop_request.get_args().pop("start_by", None)
+            await self._send_script(stop_request, stop_script)
+            sent = ", ".join(stops)
+            script = "\n".join(
+                ln for ln in lines if ln.strip() and not is_stop_line(ln))
+            web_request = _with_script(web_request, script)
+        sending = False
+        try:
+            if any(_is_emergency_stop(_line_text(ln)) for ln in stops):
+                raise ServerError("the printer was stopped", 503)
+            with self._script_slot(script_client(web_request)):
+                await self._check_start(web_request, script, filenames)
+                sending = True
+                self._script_received(script)
+                return await self._request_standard(web_request)
+        except ServerError as e:
+            if sending or not sent:
+                raise
+            reason = re.sub("^Not sent: ", "", str(e))
+            raise ServerError(
+                f"Sent: {sent}. Not sent: the print start: {reason}",
+                e.status_code)
+
+    async def _check_start(
+        self, web_request: WebRequest, script: str, filenames: List[str]
+    ) -> None:
+        start_by = time.monotonic() + START_TIME
+        for filename in filenames:
+            await check_print_start(self.server, filename)
+        if START_SCRIPT.search(script):
+            # The time of KAN-13018 runs from the request, the check included
+            if time.monotonic() >= start_by:
+                raise ServerError(TOO_SLOW, 400)
+            web_request.get_args().setdefault("start_by", start_by)
 
     def _script_received(self, script: str) -> None:
         if script:
@@ -698,7 +758,6 @@ class KlippyConnection:
                 self._waiting_scripts[client] = left
             else:
                 del self._waiting_scripts[client]
-
     async def _request_subscripton(self, web_request: WebRequest) -> Dict[str, Any]:
         async with self.subscription_lock:
             args = web_request.get_args()
@@ -959,17 +1018,29 @@ def is_stop_script(script: str) -> bool:
     """True for a script that is never refused (KAN-2304): one that holds an
     emergency stop anywhere, or whose every command only stops. Anything that
     cannot be read as such is not a stop, so it is counted like any other."""
-    lines = []
-    for line in script.split("\n"):
-        line = _NUMBERED.sub("", line.split(";", 1)[0].strip().upper())
-        if not line:
-            continue
-        if _is_emergency_stop(line):
-            return True
-        lines.append(line)
+    lines = [text for text in map(_line_text, script.split("\n")) if text]
+    if any(_is_emergency_stop(line) for line in lines):
+        return True
     if not lines:
         return False
     return all(_only_stops(line) for line in lines)
+
+
+def is_stop_line(line: str) -> bool:
+    """True for one line of a script that only stops."""
+    text = _line_text(line)
+    return bool(text) and (_is_emergency_stop(text) or _only_stops(text))
+
+
+def _line_text(line: str) -> str:
+    return _NUMBERED.sub("", line.split(";", 1)[0].strip().upper())
+
+
+def _with_script(web_request: WebRequest, script: str) -> WebRequest:
+    """The same request from the same client, carrying another script."""
+    request = copy.copy(web_request)
+    request.args = dict(web_request.get_args(), script=script)
+    return request
 
 
 _NUMBERED = re.compile(r"^N\d+\s*")

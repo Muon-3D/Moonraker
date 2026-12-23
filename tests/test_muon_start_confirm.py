@@ -136,7 +136,8 @@ class TestStartTime:
     async def test_scripts_and_resume_straight_to_klipper(self) -> None:
         sent: List[Dict[str, Any]] = []
         event_loop = EventLoop()
-        server = Mock(get_event_loop=lambda: event_loop, is_running=lambda: False)
+        server = Mock(get_event_loop=lambda: event_loop, is_running=lambda: False,
+                      lookup_component=lambda _, default=None: default)
         connection = klippy_connection.KlippyConnection(Mock(
             get_server=lambda: server, getpath=lambda _, default: default,
             getboolean=lambda _, default: default))
