@@ -67,10 +67,15 @@ PRUNE_CHECK_TIME = 300.
 USER_TABLE = "authorized_users"
 AUTH_SOURCES = ["moonraker", "ldap"]
 HASH_ITER = 100000
-# Sign-ins that did not succeed, counted per address over the last
-# LOGIN_FAILURE_TIME seconds; at LOGIN_FAILURE_LIMIT the next one is refused.
+# Sign-ins that did not succeed, counted per address and user name over the
+# last LOGIN_FAILURE_TIME seconds.  From LOGIN_FAILURE_LIMIT on, a caller with
+# an address of its own is refused.  Where many callers share one address (a
+# proxy that does not say who is behind it) refusing would let any one of them
+# shut out the rest, so there each attempt only waits LOGIN_SLOW_DELAY first,
+# and the right password still gets in.
 LOGIN_FAILURE_LIMIT = 10
 LOGIN_FAILURE_TIME = 60.
+LOGIN_SLOW_DELAY = 3.
 API_USER = "_API_KEY_USER_"
 TRUSTED_USER = "_TRUSTED_USER_"
 RESERVED_USERS = [API_USER, TRUSTED_USER]
@@ -169,7 +174,7 @@ class Authorization:
         self._credential_lock = asyncio.Lock()
         # Password hashes are made off the loop, one at a time
         self._hash_lock = asyncio.Semaphore(1)
-        self._login_failures: Dict[IPAddr, List[float]] = {}
+        self._login_failures: Dict[Tuple[IPAddr, str], List[float]] = {}
         self.server = config.get_server()
         self.login_timeout = config.getint('login_timeout', 90)
         self.force_logins = config.getboolean('force_logins', False)
@@ -410,15 +415,10 @@ class Authorization:
             raise HTTPError(
                 401, "Unauthorized, Maximum Login Attempts Reached"
             )
+        key: Optional[Tuple[IPAddr, str]] = None
         if ip is not None:
-            now = time.monotonic()
-            recent = [t for t in self._login_failures.get(ip, ())
-                      if now - t < LOGIN_FAILURE_TIME]
-            if len(recent) >= LOGIN_FAILURE_LIMIT:
-                raise self.server.error(
-                    "Too many failed sign-ins. Try again in a minute.", 429)
-            # Counted now, taken back on success: ones still being checked count
-            self._login_failures[ip] = recent + [now]
+            key = (ip, web_request.get_str('username', ""))
+            await self._limit_sign_in(key)
         try:
             ret = await self._login_jwt_user(web_request)
         except asyncio.CancelledError:
@@ -430,8 +430,28 @@ class Authorization:
             raise
         if ip is not None:
             self.failed_logins.pop(ip, None)
-            self._login_failures.pop(ip, None)
+        if key is not None:
+            self._login_failures.pop(key, None)
         return ret
+
+    async def _limit_sign_in(self, key: Tuple[IPAddr, str]) -> None:
+        # The address is the client's own as the printer's proxy gives it
+        # (Moonraker listens on loopback only).  The proxy's stand-in
+        # addresses and loopback are shared by whoever is behind them.
+        ip = key[0]
+        now = time.monotonic()
+        recent = [t for t in self._login_failures.get(key, ())
+                  if now - t < LOGIN_FAILURE_TIME]
+        over = len(recent) >= LOGIN_FAILURE_LIMIT
+        shared = (muon_floor.local_address(ip)
+                  or ip in muon_floor.GATEWAY_ADDRESSES)
+        if over and not shared:
+            raise self.server.error(
+                "Too many failed sign-ins. Try again in a minute.", 429)
+        # Counted now, taken back on success: ones still being checked count
+        self._login_failures[key] = (recent + [now])[-LOGIN_FAILURE_LIMIT:]
+        if over:
+            await asyncio.sleep(LOGIN_SLOW_DELAY)
 
     async def _hash_password(self, password: str, salt: bytes) -> str:
         # A fraction of a second of work: everything else goes on meanwhile
@@ -1026,9 +1046,9 @@ class Authorization:
 
     def _prune_conn_handler(self, eventtime: float) -> float:
         cur_time = time.time()
-        for ip, times in list(self._login_failures.items()):
+        for key, times in list(self._login_failures.items()):
             if time.monotonic() - times[-1] >= LOGIN_FAILURE_TIME:
-                del self._login_failures[ip]
+                del self._login_failures[key]
         for ip, user_info in list(self.trusted_users.items()):
             exp_time: float = user_info['expires_at']
             if cur_time >= exp_time:

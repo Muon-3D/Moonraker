@@ -321,13 +321,8 @@ def test_sign_ins_are_hashed_off_the_loop_one_at_a_time(
     assert most == 1
 
 
-def test_failed_sign_ins_are_limited_per_address(
-    tmp_path: Any, monkeypatch: Any
-) -> None:
-    auth = _printer(_switch(tmp_path, None))
+def _attempts(auth: Any) -> Any:
     auth.login_timeout = 90
-    clock = [1000.]
-    monkeypatch.setattr(auth_mod.time, "monotonic", lambda: clock[0])
 
     def attempt(ip: str, password: str = "wrong") -> int:
         async def run() -> Any:
@@ -339,14 +334,47 @@ def test_failed_sign_ins_are_limited_per_address(
         except ServerError as e:
             return e.status_code
         return 200
+    return attempt
+
+
+def test_failed_sign_ins_are_limited_per_address(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    attempt = _attempts(auth)
+    clock = [1000.]
+    monkeypatch.setattr(auth_mod.time, "monotonic", lambda: clock[0])
 
     limit = auth_mod.LOGIN_FAILURE_LIMIT
     assert 429 not in [attempt(LAN) for _ in range(limit)]
     assert attempt(LAN) == 429
     assert attempt(LAN, "correct horse") == 429
+    # a stranger's failures do not shut the owner out from elsewhere
     assert attempt("192.168.1.51", "correct horse") == 200
     # the stop and the identity are not sign-ins
     assert _send(auth, STOP, "POST", LAN)[0] == 200
     assert _read_identity(auth, LAN)[0] == 200
     clock[0] += auth_mod.LOGIN_FAILURE_TIME
     assert attempt(LAN, "correct horse") == 200
+
+
+@pytest.mark.parametrize("shared", ["127.0.0.1", GATEWAY, "192.0.2.2"])
+def test_a_shared_address_is_slowed_and_never_shut_out(
+    tmp_path: Any, monkeypatch: Any, shared: str
+) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    attempt = _attempts(auth)
+    waits = []
+
+    async def wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(auth_mod.asyncio, "sleep", wait)
+    limit = auth_mod.LOGIN_FAILURE_LIMIT
+    codes = [attempt(shared) for _ in range(limit + 3)]
+    assert 429 not in codes
+    assert waits == [auth_mod.LOGIN_SLOW_DELAY] * 3
+    assert attempt(shared, "correct horse") == 200
+    assert len(auth._login_failures) == 0
+    assert _send(auth, STOP, "POST", LAN)[0] == 200
+    assert _read_identity(auth, LAN)[0] == 200
