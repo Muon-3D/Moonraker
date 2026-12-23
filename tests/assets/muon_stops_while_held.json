@@ -1,0 +1,14 @@
+{
+  "about": "What reaches Moonraker while the printer is held for a restart (KAN-13065), as muon-link forwards it. Moonraker has the same file: its tests send these to its own hold, muon-link's send them through every session while the address is full. Change both.",
+  "stops": [
+    {"http": "POST /printer/emergency_stop"},
+    {"rpc": "printer.emergency_stop", "params": {}},
+    {"rpc": "printer.gcode.script", "params": {"script": "M112"}},
+    {"rpc": "printer.gcode.script", "params": {"script": "G28\nM112"}}
+  ],
+  "refused": [
+    {"http": "POST /printer/gcode/script?script=G28"},
+    {"rpc": "printer.gcode.script", "params": {"script": "G28"}},
+    {"rpc": "printer.gcode.script", "params": {"script": "M104 S200"}}
+  ]
+}

@@ -14,12 +14,16 @@ import asyncio
 import copy
 import ipaddress
 import json
+import pathlib
+import urllib.parse
 from typing import Any, Callable, Dict, List, Optional
 
 import pytest
 
 from moonraker import muon_floor
-from moonraker.common import JobEvent, KlippyState, RequestType, WebRequest
+from moonraker.common import (
+    APIDefinition, JobEvent, KlippyState, RequestType, WebRequest
+)
 from moonraker.components import job_queue, klippy_apis, machine
 from moonraker.components import klippy_connection, muon_restart, octoprint_compat
 from moonraker.components import websockets
@@ -540,6 +544,54 @@ def test_the_stop_goes_through_on_every_way_in(name):
         else:  # paneldue.py asks for the endpoint itself
             await bench.apis.emergency_stop()
             assert bench.sent == ["emergency_stop"]
+
+    run(test)
+
+
+WHILE_HELD = json.loads((
+    pathlib.Path(__file__).parent / "assets/muon_stops_while_held.json"
+).read_text())
+
+
+@pytest.mark.parametrize("caller", [LAN, GATEWAY, BLUETOOTH], ids=str)
+def test_every_stop_muon_link_forwards_reaches_klipper_while_it_is_held(caller):
+    """muon-link has the same file, and sends these while an address is full
+    (its test a_held_printer_and_a_full_address_lose_no_stop). Here they take
+    the way of a client's request, with every query slot taken."""
+    async def test(bench: Bench) -> None:
+        by_name: Dict[str, APIDefinition] = {}
+        for endpoint in ("emergency_stop", "gcode/script"):
+            APIDefinition.pop_cached_def(endpoint)
+            definition = APIDefinition.create(
+                endpoint, RequestType.GET | RequestType.POST,
+                bench.klippy.request, is_remote=True)
+            APIDefinition.pop_cached_def(endpoint)
+            for name in (f"POST {definition.http_path}", *definition.rpc_methods):
+                by_name[name] = definition
+
+        async def ask(asked: Dict[str, Any]) -> None:
+            if "rpc" in asked:
+                name, params = asked["rpc"], dict(asked["params"])
+            else:
+                name, _, query = asked["http"].partition("?")
+                params = dict(urllib.parse.parse_qsl(query))
+            who = None if caller == LAN else user(
+                access_level="admin", access_role="operator")
+            await by_name[name].request(
+                params, RequestType.POST, ip_addr=caller, user=who)
+
+        await bench.hold()
+        for method in klippy_connection.KLIPPY_READS:
+            bench.klippy._waiting[method] = klippy_connection.MAX_WAITING_QUERIES
+        for asked in WHILE_HELD["refused"]:
+            with pytest.raises(ServerError) as err:
+                await ask(asked)
+            assert err.value.status_code == 503, asked
+        assert bench.sent == []
+        for count, asked in enumerate(WHILE_HELD["stops"], 1):
+            await ask(asked)
+            assert len(bench.sent) == count, asked
+        assert set(bench.sent) == {"emergency_stop", "M112"}
 
     run(test)
 
