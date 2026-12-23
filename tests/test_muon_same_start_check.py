@@ -12,6 +12,7 @@ from moonraker.common import WebRequest
 from moonraker.components import (gcode_preprocessor, klippy_apis,
                                   klippy_connection)
 from moonraker.muon_access_files import printed_files
+from moonraker.muon_gcode_line import klipper_line
 from moonraker.utils.exceptions import ServerError
 
 REFUSED = "This file cannot be printed: out of bounds"
@@ -259,15 +260,25 @@ def test_stop_then_good_start(printer: _Printer) -> None:
     assert "start_by" in printer.klippy.sent[1]
 
 
-def test_stop_goes_before_the_file_is_read(printer: _Printer) -> None:
+@pytest.mark.parametrize("stop, at_check", [
+    ("CANCEL_PRINT", [["CANCEL_PRINT"]]),
+    # An emergency stop never waits for a file to be processed
+    ("M112", []),
+])
+def test_stop_goes_before_the_file_is_read(
+    printer: _Printer, stop: str, at_check: List[List[str]]
+) -> None:
     order: List[List[str]] = []
 
     async def check(filename: str) -> None:
         order.append(_sent(printer))
+        raise ServerError(REFUSED, 422)
 
     printer.guard.ensure_verified = check  # type: ignore
-    printer.script("M23 new.gcode\nCANCEL_PRINT")
-    assert order == [["CANCEL_PRINT"]]
+    with pytest.raises(ServerError):
+        printer.script(f"M23 new.gcode\n{stop}")
+    assert order == at_check
+    assert _sent(printer) == [stop]
 
 
 def test_stops_take_no_slot(printer: _Printer) -> None:
@@ -294,3 +305,350 @@ def test_stop_line() -> None:
     assert klippy_connection.is_stop_line("N3 cancel_print*9")
     assert not klippy_connection.is_stop_line("; CANCEL_PRINT")
     assert not klippy_connection.is_stop_line("M104 S200")
+
+
+@pytest.mark.parametrize("line", [
+    "M23\t 3DBenchy.gcode",
+    "N5 M23\t 3D.gcode",
+    "M23\x0b 9.gcode",
+    "M23\xa0 9.gcode",
+])
+def test_m23_before_any_whitespace(line: str) -> None:
+    assert printed_files(line) == [line.split()[-1]]
+
+
+@pytest.mark.parametrize("space", ["\t", "\x0b", "\xa0", "\t "])
+def test_sdcard_print_file_before_any_whitespace(space: str) -> None:
+    line = f"SDCARD_PRINT_FILE{space}FILENAME=a.gcode"
+    assert printed_files(line) == ["a.gcode"]
+
+
+def test_an_ending_klipper_skips_checks_the_file_it_opens(
+    printer: _Printer, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "X.GCODE").write_bytes(b"; marked\n")
+    # Stands for x.gcode: not every file system holds both names
+    monkeypatch.setattr(gcode_preprocessor, "_other_case",
+                        lambda root, name: [str(tmp_path / "bad.gcode")])
+    with pytest.raises(ServerError):
+        printer.script("SDCARD_PRINT_FILE FILENAME=X.GCODE")
+    assert printer.klippy.sent == []
+    assert printer.guard.processed == ["bad.gcode"]
+
+
+def test_other_case_keeps_only_endings_klipper_knows(
+    tmp_path: pathlib.Path
+) -> None:
+    (tmp_path / "X.GCODE").write_bytes(b"G28\n")
+    assert gcode_preprocessor._other_case(str(tmp_path), "x.gcode") == []
+
+
+def test_stop_recognition() -> None:
+    for line in ("M112", "M 112", "M1 12", "N3M112", "CANCEL_PRINT 1", "M84 E",
+                 "N2 M104 S0*12", "M104 S200 S0", "M140 S0", "M112.1",
+                 'SET_HEATER_TEMPERATURE HEATER=extruder TARGET="0"'):
+        assert klippy_connection.is_stop_line(line), ascii(line)
+    for line in ("M1120", "1 M112", "CANCEL_PRINT1", "M104 S0 S200",
+                 "M104 S200", "M 104 S0", "M23 a.gcode", "M23M112",
+                 "SDCARD_PRINT_FILE FILENAME=M112", "G28"):
+        assert not klippy_connection.is_stop_line(line), ascii(line)
+
+
+# What Klipper's own parser answers for each line: klippy/gcode.py of
+# Muon3D_Klipper at 43f502c7, run once over these lines.  (line, command,
+# params or None where it was not asked or was refused, rawparams)
+KLIPPER_ROWS = [
+    ('SDCARD_PRINT_FILE FILENAME=a.gcode',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode'),
+    ('sdcard_print_file filename=a.gcode',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'filename=a.gcode'),
+    ('Sdcard_Print_File FileName=A.gcode',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'A.gcode'},
+     'FileName=A.gcode'),
+    ('  SDCARD_PRINT_FILE FILENAME=a.gcode  ',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode'),
+    ('SDCARD_PRINT_FILE\tFILENAME=a.gcode',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode'),
+    ('SDCARD_PRINT_FILE\x0bFILENAME=a.gcode',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode'),
+    ('SDCARD_PRINT_FILE\xa0FILENAME=a.gcode',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode'),
+    ('SDCARD_PRINT_FILEFILENAME=a.gcode',
+     'SDCARD_PRINT_FILEFILENAME=', None,
+     'a.gcode'),
+    ('SDCARD_PRINT_FILE FILENAME = a.gcode',
+     'SDCARD_PRINT_FILE', None,
+     'FILENAME = a.gcode'),
+    ('SDCARD_PRINT_FILE FILENAME="two words.gcode"',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'two words.gcode'},
+     'FILENAME="two words.gcode"'),
+    ("SDCARD_PRINT_FILE FILENAME='a;b.gcode'",
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a;b.gcode'},
+     "FILENAME='a;b.gcode'"),
+    ('SDCARD_PRINT_FILE FILENAME="a#b.gcode"',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a#b.gcode'},
+     'FILENAME="a#b.gcode"'),
+    ('SDCARD_PRINT_FILE FILENAME=a.gcode ; comment',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode ; comment'),
+    ('SDCARD_PRINT_FILE FILENAME=a.gcode # comment',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode # comment'),
+    ('SDCARD_PRINT_FILE FILENAME=a.gcode FILENAME=b.gcode',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'b.gcode'},
+     'FILENAME=a.gcode FILENAME=b.gcode'),
+    ('SDCARD_PRINT_FILE X=1 FILENAME=a.gcode',
+     'SDCARD_PRINT_FILE', {'X': '1', 'FILENAME': 'a.gcode'},
+     'X=1 FILENAME=a.gcode'),
+    ('SDCARD_PRINT_FILE FILENAME=a.gcode*71',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode*71'},
+     'FILENAME=a.gcode*71'),
+    ('N5 SDCARD_PRINT_FILE FILENAME=a.gcode*71',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode'),
+    ('N5SDCARD_PRINT_FILE FILENAME=a.gcode',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode'),
+    ('n5 sdcard_print_file FILENAME=a.gcode',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode'),
+    ('SDCARD_PRINT_FILE FILENAME="a.gcode',
+     'SDCARD_PRINT_FILE', None,
+     'FILENAME="a.gcode'),
+    ('SDCARD_PRINT_FILE FILENAME=a.gcode\r',
+     'SDCARD_PRINT_FILE', {'FILENAME': 'a.gcode'},
+     'FILENAME=a.gcode'),
+    ('1 SDCARD_PRINT_FILE FILENAME=a.gcode',
+     '1 SDCARD_PRINT_FILE', None,
+     'FILENAME=a.gcode'),
+    ('; SDCARD_PRINT_FILE FILENAME=a.gcode',
+     '', None,
+     '; SDCARD_PRINT_FILE FILENAME=a.gcode'),
+    ('M117 SDCARD_PRINT_FILE FILENAME=a.gcode',
+     'M117',
+     {'M': '117', 'SDCARD_PRINT_FILE': '', 'FILENAME': '=', 'A': '.', 'GCODE': ''},
+     'SDCARD_PRINT_FILE FILENAME=a.gcode'),
+    ('M23 a.gcode',
+     'M23', {'M': '23', 'A': '.', 'GCODE': ''},
+     'a.gcode'),
+    ('m23 a.gcode',
+     'M23', {'M': '23', 'A': '.', 'GCODE': ''},
+     'a.gcode'),
+    ('M23 /sub/a.gcode',
+     'M23', {'M': '23 /', 'SUB': '/', 'A': '.', 'GCODE': ''},
+     '/sub/a.gcode'),
+    ('M23 two words.gcode',
+     'M23', {'M': '23', 'TWO': '', 'WORDS': '.', 'GCODE': ''},
+     'two words.gcode'),
+    ('M23a.gcode',
+     'M23', {'M': '23', 'A': '.', 'GCODE': ''},
+     'a.gcode'),
+    ('M23file.gcode',
+     'M23', {'M': '23', 'FILE': '.', 'GCODE': ''},
+     'file.gcode'),
+    ('M23\ta.gcode',
+     'M23', {'M': '23', 'A': '.', 'GCODE': ''},
+     'a.gcode'),
+    ('M23\t 3DBenchy.gcode',
+     'M23', {'M': '23\t 3', 'DBENCHY': '.', 'GCODE': ''},
+     ' 3DBenchy.gcode'),
+    ('M23\t9.gcode',
+     'M23\t9.', None,
+     'gcode'),
+    ('M23 9.gcode',
+     'M23', {'M': '23 9.', 'GCODE': ''},
+     '9.gcode'),
+    ('M23\x0b 9.gcode',
+     'M23', {'M': '23\x0b 9.', 'GCODE': ''},
+     ' 9.gcode'),
+    ('M23\xa0 9.gcode',
+     'M23', {'M': '23\xa0 9.', 'GCODE': ''},
+     ' 9.gcode'),
+    ('M23\x0ba.gcode',
+     'M23', {'M': '23', 'A': '.', 'GCODE': ''},
+     'a.gcode'),
+    ('M23  a.gcode',
+     'M23', {'M': '23', 'A': '.', 'GCODE': ''},
+     ' a.gcode'),
+    ('N5 M23 a.gcode',
+     'M23', {'N': '5', 'M': '23', 'A': '.', 'GCODE': ''},
+     'a.gcode'),
+    ('N5M23 a.gcode',
+     'M23', {'N': '5', 'M': '23', 'A': '.', 'GCODE': ''},
+     'a.gcode'),
+    ('N5 M23\t 3D.gcode',
+     'M23', {'N': '5', 'M': '23\t 3', 'D': '.', 'GCODE': ''},
+     ' 3D.gcode'),
+    ('N5 M23 a.gcode*71',
+     'M23', {'N': '5', 'M': '23', 'A': '.', 'GCODE': '', '*': '71'},
+     'a.gcode'),
+    ('M23 a.gcode*71',
+     'M23', {'M': '23', 'A': '.', 'GCODE': '', '*': '71'},
+     'a.gcode*71'),
+    ('M23 a.gcode ; comment',
+     'M23', {'M': '23', 'A': '.', 'GCODE': ''},
+     'a.gcode ; comment'),
+    ('M23 a.gcode\r',
+     'M23', {'M': '23', 'A': '.', 'GCODE': ''},
+     'a.gcode'),
+    ('M 23 a.gcode',
+     'M 23', None,
+     'a.gcode'),
+    ('1 M23 a.gcode',
+     '1 M23', None,
+     'a.gcode'),
+    ('M023 a.gcode',
+     'M023', None,
+     'a.gcode'),
+    ('M231 a.gcode',
+     'M231', None,
+     'a.gcode'),
+    ('M24',
+     'M24', {'M': '24'},
+     ''),
+    ('M112',
+     'M112', {'M': '112'},
+     ''),
+    ('m112',
+     'M112', {'M': '112'},
+     ''),
+    ('M112*33',
+     'M112', {'M': '112', '*': '33'},
+     '*33'),
+    ('N3 M112*33',
+     'M112', {'N': '3', 'M': '112', '*': '33'},
+     ''),
+    ('N3M112',
+     'M112', {'N': '3', 'M': '112'},
+     ''),
+    ('M112 X1',
+     'M112', {'M': '112', 'X': '1'},
+     'X1'),
+    ('M112X',
+     'M112', {'M': '112', 'X': ''},
+     'X'),
+    ('M 112',
+     'M 112', None,
+     ''),
+    ('M1 12',
+     'M1 12', None,
+     ''),
+    ('M1120',
+     'M1120', None,
+     ''),
+    ('M112.1',
+     'M112.1', None,
+     ''),
+    ('1 M112',
+     '1 M112', None,
+     ''),
+    ('CANCEL_PRINT',
+     'CANCEL_PRINT', {},
+     ''),
+    ('cancel_print',
+     'CANCEL_PRINT', {},
+     ''),
+    ('N7 CANCEL_PRINT*9',
+     'CANCEL_PRINT', {},
+     ''),
+    ('CANCEL_PRINT*9',
+     'CANCEL_PRINT', None,
+     '*9'),
+    ('CANCEL_PRINT\tX=1',
+     'CANCEL_PRINT', {'X': '1'},
+     'X=1'),
+    ('CANCEL_PRINT # why',
+     'CANCEL_PRINT #', None,
+     'why'),
+    ('CANCEL_PRINT 1',
+     'CANCEL_PRINT 1', None,
+     ''),
+    ('CANCEL_PRINT1',
+     'CANCEL_PRINT1', None,
+     ''),
+    ('M84',
+     'M84', {'M': '84'},
+     ''),
+    ('M84 E',
+     'M84', {'M': '84', 'E': ''},
+     'E'),
+    ('M104',
+     'M104', {'M': '104'},
+     ''),
+    ('M104 S0',
+     'M104', {'M': '104', 'S': '0'},
+     'S0'),
+    ('M104S0',
+     'M104', {'M': '104', 'S': '0'},
+     'S0'),
+    ('M104 S0.0 T0',
+     'M104', {'M': '104', 'S': '0.0', 'T': '0'},
+     'S0.0 T0'),
+    ('M104 S0*12',
+     'M104', {'M': '104', 'S': '0', '*': '12'},
+     'S0*12'),
+    ('N2 M104 S0*12',
+     'M104', {'N': '2', 'M': '104', 'S': '0', '*': '12'},
+     'S0'),
+    ('M104 S0 S200',
+     'M104', {'M': '104', 'S': '200'},
+     'S0 S200'),
+    ('M104 S200 S0',
+     'M104', {'M': '104', 'S': '0'},
+     'S200 S0'),
+    ('M104 S0 ; S200',
+     'M104', {'M': '104', 'S': '0'},
+     'S0 ; S200'),
+    ('M104 S0 #S200',
+     'M104', {'M': '104', 'S': '200'},
+     'S0 #S200'),
+    ('M104 S200',
+     'M104', {'M': '104', 'S': '200'},
+     'S200'),
+    ('M140 S0',
+     'M140', {'M': '140', 'S': '0'},
+     'S0'),
+    ('M140 s0',
+     'M140', {'M': '140', 'S': '0'},
+     's0'),
+    ('M 104 S0',
+     'M 104', None,
+     'S0'),
+    ('SET_HEATER_TEMPERATURE HEATER=extruder',
+     'SET_HEATER_TEMPERATURE', {'HEATER': 'extruder'},
+     'HEATER=extruder'),
+    ('SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0',
+     'SET_HEATER_TEMPERATURE', {'HEATER': 'extruder', 'TARGET': '0'},
+     'HEATER=extruder TARGET=0'),
+    ('set_heater_temperature heater=extruder target=0.0',
+     'SET_HEATER_TEMPERATURE', {'HEATER': 'extruder', 'TARGET': '0.0'},
+     'heater=extruder target=0.0'),
+    ('SET_HEATER_TEMPERATURE HEATER=extruder TARGET="0"',
+     'SET_HEATER_TEMPERATURE', {'HEATER': 'extruder', 'TARGET': '0'},
+     'HEATER=extruder TARGET="0"'),
+    ('SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0 TARGET=200',
+     'SET_HEATER_TEMPERATURE', {'HEATER': 'extruder', 'TARGET': '200'},
+     'HEATER=extruder TARGET=0 TARGET=200'),
+    ('TURN_OFF_HEATERS',
+     'TURN_OFF_HEATERS', {},
+     ''),
+    ('G28',
+     'G28', {'G': '28'},
+     ''),
+]
+
+
+@pytest.mark.parametrize("line, command, params, raw", KLIPPER_ROWS)
+def test_line_is_read_as_klipper_reads_it(
+    line: str, command: str, params: Optional[Dict[str, str]], raw: str
+) -> None:
+    answer = klipper_line(line)
+    assert (answer[0], answer[2]) == (command, raw)
+    if params is not None:
+        assert answer[1] == params

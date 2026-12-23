@@ -129,6 +129,15 @@ async def check_print_start(server: Any, filename: str) -> None:
     await guard.ensure_verified(filename)
 
 
+# virtual_sdcard.py: the endings SDCARD_PRINT_FILE opens, case and all
+_KLIPPER_EXTS = ("gcode", "g", "gco")
+
+
+def _klipper_lists(path: str) -> bool:
+    name = os.path.basename(path)
+    return name[name.rfind(".") + 1:] in _KLIPPER_EXTS
+
+
 def _other_case(root: str, filename: str) -> List[str]:
     """Files Klipper would open for a name that differs only in case."""
     wanted = filename.lower()
@@ -136,7 +145,8 @@ def _other_case(root: str, filename: str) -> List[str]:
     for folder, _, names in os.walk(root, followlinks=True):
         for name in names:
             path = os.path.join(folder, name)
-            if os.path.relpath(path, root).replace(os.sep, "/").lower() == wanted:
+            relative = os.path.relpath(path, root).replace(os.sep, "/")
+            if relative.lower() == wanted and _klipper_lists(name):
                 found.append(path)
     return found
 
@@ -393,13 +403,18 @@ class GCodePreprocessorComponent:
                 f"gcode_preprocessor: '{filename}' is outside the gcodes root", 400
             )
         eventloop = self.server.get_event_loop()
-        if not os.path.isfile(full_path):
-            # Klipper matches names without regard to case.  With no match at
-            # all it is not our error to raise: Klipper reports the missing file.
+        exists = os.path.isfile(full_path)
+        if not exists or not _klipper_lists(full_path):
+            # Klipper may open another file for this name: it matches without
+            # regard to case among the files with an ending it knows.
             for path in await eventloop.run_in_thread(
                     _other_case, gc_path, filename):
-                await self.ensure_verified(os.path.relpath(path, gc_path))
+                if path != full_path:
+                    await self.ensure_verified(os.path.relpath(path, gc_path))
+        if not exists:
+            # Not our error to raise -- Klipper reports the missing file.
             return
+        # M23 opens the exact name whatever its ending
         data = await eventloop.run_in_thread(self._read, full_path)
         if self.verify_bytes(data):
             return

@@ -20,6 +20,7 @@ from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
 from ..common import KlippyState, RequestType
 from ..muon_access_files import printed_files
+from ..muon_gcode_line import klipper_line
 from .gcode_preprocessor import CHECKED_SCRIPT, check_print_start
 
 # Annotation imports
@@ -709,7 +710,7 @@ class KlippyConnection:
             web_request = _with_script(web_request, script)
         sending = False
         try:
-            if any(_is_emergency_stop(_line_text(ln)) for ln in stops):
+            if any(_is_emergency_stop(klipper_line(ln)[0]) for ln in stops):
                 raise ServerError("the printer was stopped", 503)
             with self._script_slot(script_client(web_request)):
                 await self._check_start(web_request, script, filenames)
@@ -1016,24 +1017,50 @@ def script_client(web_request: WebRequest) -> Hashable:
 
 def is_stop_script(script: str) -> bool:
     """True for a script that is never refused (KAN-2304): one that holds an
-    emergency stop anywhere, or whose every command only stops. Anything that
-    cannot be read as such is not a stop, so it is counted like any other."""
-    lines = [text for text in map(_line_text, script.split("\n")) if text]
-    if any(_is_emergency_stop(line) for line in lines):
+    emergency stop anywhere, or whose every command only stops. Lines are read
+    the way Klipper reads them (muon_gcode_line); one that may be a stop is
+    taken as one."""
+    lines = script.split("\n")
+    if any(_is_emergency_stop(klipper_line(ln)[0]) for ln in lines):
         return True
-    if not lines:
-        return False
-    return all(_only_stops(line) for line in lines)
+    commands = [ln for ln in lines if klipper_line(ln)[0]]
+    return bool(commands) and all(map(is_stop_line, commands))
 
 
 def is_stop_line(line: str) -> bool:
-    """True for one line of a script that only stops."""
-    text = _line_text(line)
-    return bool(text) and (_is_emergency_stop(text) or _only_stops(text))
+    """True for one line of a script that only stops.  A line that names a file
+    to print is never one."""
+    command, params, _ = klipper_line(line)
+    if _is_emergency_stop(command):
+        return True
+    words = command.split()
+    if not words:
+        return False
+    return words[0] in STOP_COMMANDS or _heaters_off(words[0], params)
 
 
-def _line_text(line: str) -> str:
-    return _NUMBERED.sub("", line.split(";", 1)[0].strip().upper())
+def _is_emergency_stop(command: str) -> bool:
+    # Wider than Klipper on purpose ("M 112", which Klipper rejects): a line
+    # read as a stop is only ever sent, never refused.
+    joined = "".join(command.split())
+    return joined.startswith("M112") and not joined[4:5].isdigit()
+
+
+def _heaters_off(command: str, params: Optional[Dict[str, str]]) -> bool:
+    # What the command will do: every target it takes is 0, or none is given
+    # (Klipper's default is 0)
+    if params is None:
+        return False
+    if command in ("M104", "M140"):
+        target = params.get("S")
+    elif command == "SET_HEATER_TEMPERATURE":
+        target = params.get("TARGET")
+    else:
+        return False
+    try:
+        return target is None or float(target) == 0.
+    except ValueError:
+        return False
 
 
 def _with_script(web_request: WebRequest, script: str) -> WebRequest:
@@ -1041,29 +1068,6 @@ def _with_script(web_request: WebRequest, script: str) -> WebRequest:
     request = copy.copy(web_request)
     request.args = dict(web_request.get_args(), script=script)
     return request
-
-
-_NUMBERED = re.compile(r"^N\d+\s*")
-# Heaters set to 0, in the one plain form each: anything more (another
-# value, a quote, a checksum) is counted like any other script.
-_HEATER_OFF = re.compile(
-    r"^(M104|M140)(\s+(S0+(\.0*)?|T\d+))*$"
-    r"|^SET_HEATER_TEMPERATURE(\s+(HEATER=[A-Z0-9_]+|TARGET=0+(\.0*)?))*$"
-)
-
-
-def _is_emergency_stop(line: str) -> bool:
-    # Wider than Klipper on purpose ("M112*33", and "M 112", which Klipper
-    # rejects): a line read as a stop is only ever sent, never refused.
-    joined = "".join(line.split("*", 1)[0].split())
-    return joined.startswith("M112") and not joined[4:5].isdigit()
-
-
-def _only_stops(line: str) -> bool:
-    words = line.split("*", 1)[0].split()
-    if words and words[0] in STOP_COMMANDS:
-        return True
-    return _HEATER_OFF.match(line) is not None
 
 
 # Basic KlippyRequest class, easily converted to dict for json encoding
