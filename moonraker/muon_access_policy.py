@@ -658,9 +658,6 @@ WRITE_ACTIONS: Tuple[Tuple[str, str], ...] = (
     ("/server/muon/panel/publish", "panel_only"),
     ("/server/muon/panel/navigate_result", "panel_only"),
     ("/server/muon/panel/navigate", "ui_settings"),
-    # Confirming a held print start is a print action; the component lets
-    # only the printer's own screen do it (muon_panel_start.py).
-    ("/server/muon/panel/confirm_start", "print"),
     ("/server/aux/dev_mode", "dev_mode"),
     ("/server/aux/wifi/ap", "hotspot"),
     ("/server/aux/wifi", "wifi"),
@@ -726,6 +723,14 @@ GCODE_MOTION = frozenset((
     # The M1's own operator macros (core/M1/macros in Muon3D_Klipper)
     "CHOME", "LOAD_FILAMENT", "UNLOAD_FILAMENT", "NOZZLE_WIPE_SMART",
     "NOZZLE_WIPE_SMART_STOP",
+))
+
+#: WHO MAY ANSWER the question a waiting print start asks, "Is the plate
+#: empty?" (KAN-13018): whoever may start a print. The one place that says so.
+CONFIRM_START_ACTION = "print"
+#: The ways to answer: this server's endpoint and Klipper's own behind it.
+CONFIRM_START_ENDPOINTS = frozenset((
+    "/printer/print/confirm", "m1_machine/confirm_start",
 ))
 
 _TRADITIONAL = re.compile(r"[GMT]\d+(\.\d+)?", re.IGNORECASE)
@@ -850,6 +855,8 @@ def classify(
     line. Unrecognised writes are `system`: fail closed."""
     args = args or {}
     method = getattr(request_type, "name", None)
+    if endpoint in CONFIRM_START_ENDPOINTS:
+        return (ACTIONS[CONFIRM_START_ACTION],)
     if not endpoint.startswith("/"):
         return _klippy_actions(endpoint, args)
     if endpoint == "/server/aux/proxy":
