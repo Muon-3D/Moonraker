@@ -15,7 +15,7 @@ import asyncio
 import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
-from ..common import KlippyState, RequestType
+from ..common import KlippyState, RequestType, WebRequest
 
 # Annotation imports
 from typing import (
@@ -32,7 +32,7 @@ from typing import (
     Union
 )
 if TYPE_CHECKING:
-    from ..common import WebRequest, APITransport, BaseRemoteConnection
+    from ..common import APITransport, BaseRemoteConnection
     from ..confighelper import ConfigHelper
     from .klippy_apis import KlippyAPI
     from .file_manager.file_manager import FileManager
@@ -76,6 +76,10 @@ STOP_LINE_RE = re.compile(
     r"^[ \t]*(?:N[ \t]*\d+[ \t]*)?(?:M112|CANCEL_PRINT|CANCEL_AND_CLOSE)(?![0-9A-Z_])",
     re.IGNORECASE | re.MULTILINE
 )
+# A line of G-code that is M112 and nothing else, with or without a line number
+# and checksum
+M112_LINE_RE = re.compile(
+    r"(?:N[ \t]*\d+[ \t]*)?M112(?:[ \t]*\*[ \t]*\d+)?", re.IGNORECASE)
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
 PY_EXEC_KEY = "klippy_connection.executable"
@@ -650,6 +654,13 @@ class KlippyConnection:
                 if script:
                     self.server.send_event(
                         "klippy_connection:gcode_received", script)
+                if is_emergency_stop_script(script):
+                    # As a script it would wait for whatever Klipper is doing
+                    web_request = WebRequest(
+                        "emergency_stop", {},
+                        transport=web_request.transport,
+                        ip_addr=web_request.ip_addr,
+                        user=web_request.current_user)
             return await self._request_standard(web_request)
 
     async def _request_subscripton(self, web_request: WebRequest) -> Dict[str, Any]:
@@ -845,6 +856,15 @@ class KlippyConnection:
                 self.writer = None
                 await self._on_connection_closed()
         self.closing = False
+
+def is_emergency_stop_script(script: str) -> bool:
+    """True for a script that is the emergency stop: at least one line says
+    M112 and no line says anything else.  Blank lines and comments do not
+    count."""
+    lines = [line.split(";", 1)[0].strip() for line in script.split("\n")]
+    lines = [line for line in lines if line]
+    return bool(lines) and all(map(M112_LINE_RE.fullmatch, lines))
+
 
 # Basic KlippyRequest class, easily converted to dict for json encoding
 class KlippyRequest:

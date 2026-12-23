@@ -7,6 +7,7 @@
 from __future__ import annotations
 import logging
 from ..common import RequestType, TransportType, KlippyState
+from .klippy_connection import is_emergency_stop_script
 
 # Annotation imports
 from typing import (
@@ -315,6 +316,12 @@ class OctoPrintCompat:
         Request to run some gcode command
         """
         commands: List[str] = web_request.get('commands', [])
+        single = web_request.get('command', None)
+        script = "\n".join(commands or ([single] if single else []))
+        if is_emergency_stop_script(script):
+            # One stop, sent first; its failure is not to pass for success
+            await self.klippy_apis.run_gcode("M112")
+            return {}
         for command in commands:
             logging.info(f'Executing GCode: {command}')
             try:

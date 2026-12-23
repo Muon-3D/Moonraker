@@ -36,6 +36,7 @@ from moonraker.components.application import FileUploadHandler
 from moonraker.components.file_manager.file_manager import FileManager
 from moonraker.components.klippy_apis import KlippyAPI
 from moonraker.components.klippy_connection import KlippyConnection
+from moonraker.components.octoprint_compat import OctoPrintCompat
 from moonraker.utils.exceptions import ServerError
 
 MiB = 1 << 20
@@ -388,6 +389,67 @@ def test_stops_are_answered_around_a_large_file(
     assert set(printer.sent) == {"emergency_stop"}, printer.sent
     if work != "upload":
         assert error is not None and error.status_code == 409
+
+
+ONLY_M112 = [
+    "M112", "m112", "  M112  ", "M112\n", "M112 ; stop now",
+    "; stop\n\nM112\n   \n; done", "N5 M112*97", "n5m112", "M112\r\nM112",
+]
+NOT_ONLY_M112 = [
+    "", "; M112", "M104 S0\nM112", "M112\nG28", "G28", "M1120", "M112.0",
+    "M117 M112", "M112 G28",
+]
+
+
+@pytest.mark.parametrize("script", ONLY_M112)
+def test_a_script_of_only_m112_is_the_emergency_stop(
+    tmp_path: Any, script: str
+) -> None:
+    printer = _Printer(tmp_path)
+    assert asyncio.run(
+        printer.request("gcode/script", script=script)) == "ok"
+    assert printer.sent == ["emergency_stop"]
+
+
+@pytest.mark.parametrize("script", NOT_ONLY_M112)
+def test_any_other_script_goes_to_klipper_as_it_is(
+    tmp_path: Any, script: str
+) -> None:
+    printer = _Printer(tmp_path)
+    asyncio.run(printer.request("gcode/script", script=script))
+    assert printer.sent == [script]
+
+
+def _octoprint(printer: _Printer, **args: Any) -> None:
+    compat = OctoPrintCompat.__new__(OctoPrintCompat)
+    compat.server = printer.server  # type: ignore
+    compat.klippy_apis = printer.kapis
+    asyncio.run(compat._post_command(
+        WebRequest("/api/printer/command", args)))
+
+
+@pytest.mark.parametrize("args", [
+    {"commands": ["M112"]},
+    {"commands": ["; stop", "", "m112 ; now"]},
+    {"command": "M112"},
+])
+def test_octoprint_stop_is_the_emergency_stop(
+    tmp_path: Any, args: Dict[str, Any]
+) -> None:
+    printer = _Printer(tmp_path)
+    _octoprint(printer, **args)
+    assert printer.sent == ["emergency_stop"]
+
+
+@pytest.mark.parametrize("commands", [["M104 S0", "M112"], ["M112", "G28"]])
+def test_octoprint_other_commands_are_sent_one_by_one(
+    tmp_path: Any, commands: List[str]
+) -> None:
+    printer = _Printer(tmp_path)
+    _octoprint(printer, commands=commands)
+    # M112 as a command of its own is still the stop when its turn comes
+    assert printer.sent == [
+        "emergency_stop" if c == "M112" else c for c in commands]
 
 
 @pytest.mark.parametrize("content", [
