@@ -1142,8 +1142,8 @@ def test_the_phone_gets_the_code_itself_and_only_a_press_links(finished, kind):
 @pytest.mark.parametrize("finished, kind", [
     (False, "bluetooth"), (False, "hotspot"), (False, "lan"), (True, "lan")])
 def test_a_second_phone_never_gets_the_code(finished, kind):
-    """It reads, listens, claims, starts and guesses, as the public client id
-    of the first phone too, turned away or not."""
+    """Whatever it asks for, under its own client id or that of the first
+    phone."""
     async def go():
         h, token, _ = await linking(kind, finished)
         muon_link = MuonLink(FakeConfig(h.server))
@@ -1152,23 +1152,23 @@ def test_a_second_phone_never_gets_the_code(finished, kind):
         async def call(method: str, path: str) -> Dict[str, Any]:
             return dict(LINK_CODE)
         muon_link.call = call  # type: ignore[method-assign]
-        for thief in (ANDROID, dict(ANDROID, client_id="iphone-1"), OLD_APP,
+        for another in (ANDROID, dict(ANDROID, client_id="iphone-1"), OLD_APP,
                       dict(OLD_APP, client_id="iphone-1")):
             for by in ("lan", "hotspot") + (
                 () if finished else ("bluetooth",)
             ):
                 seen = [
                     await h.get(kind=by),
-                    await claim(h, thief, kind=by, device="thief"),
-                    await claim(h, thief, kind=by, device="thief",
+                    await claim(h, another, kind=by, device="another"),
+                    await claim(h, another, kind=by, device="another",
                                 token="0" * 32),
                     await h.post("/remote", {
                         "rev": h.doc["rev"], "mode": "cloud"}, kind=by,
-                        device="thief"),
+                        device="another"),
                     Listener(by).hears(h),
                     await h.server.endpoints["/server/muon/link"][1](
                         request(by, "/server/muon/link", method="GET",
-                                device="thief")),
+                                device="another")),
                 ]
                 assert "482913" not in json.dumps(seen)
         # The one that sets up reads it at the same place with its token.
@@ -1213,7 +1213,7 @@ def test_the_phone_can_cancel_a_link_that_was_waiting_already():
 
 
 # --------------------------------------------------------------------------
-# A second phone that misbehaves
+# A second phone
 # --------------------------------------------------------------------------
 
 def test_the_client_id_is_told_only_to_the_device_it_belongs_to():
@@ -1232,7 +1232,7 @@ def test_the_client_id_is_told_only_to_the_device_it_belongs_to():
 
 
 def test_the_client_id_of_another_device_opens_nothing():
-    """Guessed or overheard: from another connection it is another device."""
+    """From another connection it is another device."""
     async def go():
         for who in (IPHONE, OLD_APP):
             h = await printer()
@@ -1242,35 +1242,35 @@ def test_the_client_id_of_another_device_opens_nothing():
             fake = dict(ANDROID, client_id=who["client_id"])
             for kind in ("bluetooth", "lan"):
                 assert code(await claim(
-                    h, fake, kind=kind, device="thief")) == "held"
+                    h, fake, kind=kind, device="another")) == "held"
                 assert code(await skip_network(
-                    h, kind=kind, device="thief", app_setup=1,
+                    h, kind=kind, device="another", app_setup=1,
                     client_id=who["client_id"])) == "held"
                 assert code(await h.post(
                     "/driver/release", {"client_id": who["client_id"]},
-                    kind=kind, device="thief")) == "held"
+                    kind=kind, device="another")) == "held"
             # Nor when the first one is quiet: a step is done, so it is asked.
             h.clock.now += 31
             assert code(await claim(
-                h, fake, device="thief")) == "ask_at_printer"
+                h, fake, device="another")) == "ask_at_printer"
     run(go())
 
 
-def test_a_no_to_an_impostor_does_not_turn_the_real_phone_away():
+def test_a_no_to_one_phone_does_not_turn_the_other_away():
     async def go():
         h = await printer()
         token = (await claim(h, IPHONE))["driver_token"]
         await skip_network(h, token)
         h.clock.now += 31
         asked = await claim(
-            h, dict(ANDROID, client_id="iphone-1"), device="thief")
+            h, dict(ANDROID, client_id="iphone-1"), device="another")
         await h.post("/driver/answer", {
             "id": asked["error"]["detail"]["id"], "allow": False})
         assert (await claim(h, IPHONE, token=token))["ok"]
     run(go())
 
 
-def test_a_turned_away_phone_with_a_new_name_is_still_turned_away():
+def test_a_turned_away_phone_is_known_by_its_key():
     async def go():
         h = await printer()
         await claim(h, IPHONE)
@@ -1282,14 +1282,14 @@ def test_a_turned_away_phone_with_a_new_name_is_still_turned_away():
     run(go())
 
 
-def test_one_phone_cannot_fill_the_line():
+def test_one_phone_has_one_place_in_the_line():
     async def go():
         h = await printer()
         await asking(h)
         for n in range(20):
-            flood = await claim(h, dict(ANDROID, client_id=f"flood-{n}"),
-                                device="flood")
-            assert flood["error"]["detail"]["place"] == 1
+            again = await claim(h, dict(ANDROID, client_id=f"again-{n}"),
+                                device="again")
+            assert again["error"]["detail"]["place"] == 1
         second = await claim(h, THIRD, kind="lan")
         assert second["error"]["detail"]["place"] == 2
         for n in range(20):
@@ -1308,7 +1308,7 @@ def test_muon_link_is_told_which_phone_keeps_its_place():
         assert not holds(phone_name("iphone-1"))
         token = (await claim(h, IPHONE))["driver_token"]
         assert holds(phone_name("iphone-1"))
-        assert not holds(phone_name("thief"))
+        assert not holds(phone_name("another"))
         # Reading, claiming in vain and standing in line keep no place.
         await claim(h, ANDROID)
         assert not holds(phone_name("android-1"))
@@ -1352,10 +1352,10 @@ def test_the_screen_shows_the_holders_characters_whoever_speaks():
             return (await h.get())["nearby"]
         # Nobody sets up yet: the first one heard, not the last.
         assert await speaks("iphone-1", "AAAAAA") == {"code": "AAAAAA"}
-        assert await speaks("thief", "BBBBBB") == {"code": "AAAAAA"}
+        assert await speaks("another", "BBBBBB") == {"code": "AAAAAA"}
         await claim(h, ANDROID, ble_code="CCCCCC")
         assert (await h.get())["nearby"] == {"code": "CCCCCC"}
-        assert await speaks("thief", "BBBBBB") == {"code": "CCCCCC"}
+        assert await speaks("another", "BBBBBB") == {"code": "CCCCCC"}
         # The same phone on a new connection.
         assert await speaks("android-1", "DDDDDD") == {"code": "DDDDDD"}
     run(go())

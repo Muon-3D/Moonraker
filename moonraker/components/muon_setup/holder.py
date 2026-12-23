@@ -213,8 +213,7 @@ class Device:
 
     def is_one(self, record: Optional[Dict[str, Any]]) -> bool:
         """Whether `record` is this device: by its token when it was given
-        one, else by its client id on the same connection. A client id alone
-        is only what a client says."""
+        one, else by its client id on the same connection."""
         if not record:
             return False
         if record.get("token"):
@@ -336,8 +335,7 @@ class Holder:
 
         The printer's own screen sees all of it. What is being typed (`live`)
         is for it alone. The account link's code is for it and for requests
-        that carry the holder's token, so nobody else can use a code the
-        person at the printer is waiting for."""
+        that carry the holder's token."""
         if not isinstance(state, dict):
             return state
         if self.setup.doc is not None and state.get("driver") is not None:

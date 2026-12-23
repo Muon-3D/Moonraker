@@ -56,8 +56,7 @@ def is_sensitive_query_name(name: Any) -> bool:
 def redact(value: Any) -> Any:
     """A copy with every sensitive field's value replaced, at any depth."""
     if isinstance(value, dict):
-        # The account link's phase (muon_link, muon_setup): whoever has its
-        # code can use it.
+        # The account link's phase (muon_link, muon_setup).
         secret = ("code", "url") if "phase" in value else ()
         return {key: REDACTED if key in secret and item
                 else _redact_field(key, item) for key, item in value.items()}
