@@ -677,6 +677,13 @@ class Harness:
         return self.db.namespaces["muon_setup"]["state"]
 
 
+def cannot_seal(monkeypatch: Any) -> None:
+    """An image without what sealing needs: like a printer from before the
+    comparison, its screen shows the characters of a Bluetooth connection."""
+    from moonraker.components.muon_setup import psk_seal
+    monkeypatch.setattr(psk_seal, "_SODIUM", False)
+
+
 def run(coro: Any) -> Any:
     return asyncio.run(coro)
 
@@ -694,6 +701,7 @@ def state_with(**steps: Dict[str, Any]) -> Dict[str, Any]:
 
 
 __all__ = [
+    "cannot_seal",
     "FakeAux", "FakeDatabase", "FakeMuonLink", "FakeServer", "Harness",
     "IDENTITY", "JoinScript", "REGION_174", "REGION_OPTIONS_174",
     "fresh_aux", "muon_setup_pkg", "request", "run", "state_with",

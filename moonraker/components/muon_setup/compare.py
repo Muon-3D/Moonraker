@@ -15,8 +15,9 @@
 # same key, numbers and connection.
 #
 # Kept in memory only, for the device that sets the printer up. The screen
-# gets the characters in `nearby`, like those of a Bluetooth connection. A
-# client that does not compare is shown what it was shown before.
+# gets the characters in `nearby`, and on a printer that can compare it gets no
+# others (`capabilities.compare_required`). For a phone whose app does not know
+# the comparison, `nearby_reason` is `update_app`.
 
 from __future__ import annotations
 
@@ -121,11 +122,16 @@ class Comparing:
 
     def _start(self, ends: Optional[bytes]) -> Dict[str, Any]:
         seal = self.setup.psk_sealer.public()
-        if seal is None or ends is None:
-            logging.info("muon_setup: nothing to compare with (key %s, "
-                         "connection %s)", seal is not None, ends is not None)
+        if seal is None:
             return model.error(
-                "compare_unavailable", "this connection has nothing to compare")
+                "compare_unavailable", "this printer has nothing to compare")
+        if ends is None:
+            logging.warning("muon_setup: no comparison over Bluetooth, the "
+                            "gateway names no client or the printer no id")
+            return model.error(
+                "compare_not_over_bluetooth",
+                "this printer cannot compare over Bluetooth; use a network or "
+                "its own screen")
         now = self.setup.holder.clock()
         while self._starts and now - self._starts[0] >= 60.0:
             self._starts.popleft()

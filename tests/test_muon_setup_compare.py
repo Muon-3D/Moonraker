@@ -18,9 +18,11 @@ import pytest
 from moonraker.components.muon_setup import compare, psk_seal
 from moonraker.utils.exceptions import ServerError
 
-from muon_setup_fakes import IDENTITY, Harness, run, state_with
+from muon_setup_fakes import (
+    IDENTITY, Harness, cannot_seal, run, state_with)
 from test_muon_setup_holder import (
-    ANDROID, IPHONE, LANGUAGE, OLD_APP, Clock, claim, code, skip_network)
+    ANDROID, IPHONE, LANGUAGE, OLD_APP, Clock, Listener, claim, code,
+    skip_network)
 
 PRINTER_ID = hashlib.sha256(b"printer").hexdigest()
 PHONE_ID = hashlib.sha256(b"phone").hexdigest()
@@ -213,7 +215,7 @@ def test_a_comparison_that_is_over_tells_nothing(ending):
         answer = await p.answer()
         assert code(answer) == "compare_over"
         assert "number" not in answer
-        assert await screen(h) in (None, "AAAAAA")
+        assert await screen(h) is None
     run(go())
 
 
@@ -273,29 +275,28 @@ def test_a_malformed_number_is_refused_and_costs_nothing(number):
 
 @pytest.mark.parametrize("client", [
     None, "", PHONE_ID[:-1], PHONE_ID.upper(), PHONE_ID + "0", "x" * 64])
-def test_without_the_proven_client_the_old_characters_stay(client):
-    """An older muon-link sends none. The client goes on as with an older
-    printer."""
+def test_without_the_proven_client_it_says_so_and_shows_nothing(client):
+    """The gateway names no client. That is not an older printer, and it has
+    a code of its own."""
     async def go():
         h = await printer()
         p = await phone(h)
-        assert await screen(h) == "AAAAAA"
         answer = await h.post(
             "/driver/compare", {"driver_token": p.token}, kind="bluetooth",
             device="iphone-1", ble_client=client)
-        assert code(answer) == "compare_unavailable"
-        assert await screen(h) == "AAAAAA"
+        assert code(answer) == "compare_not_over_bluetooth"
+        assert await screen(h) is None
+        assert answer["state"]["capabilities"]["compare_required"] == 1
     run(go())
 
 
-def test_without_the_printers_own_id_there_is_nothing_to_compare():
+def test_without_the_printers_own_id_only_a_network_works():
     async def go():
         for own in (None, "", "ab12"):
             h = await printer()
             h.setup._live["endpoint_id"] = own
             p = await phone(h)
-            assert code(await p.start()) == "compare_unavailable"
-            # On a network a connection has no ends, so there it works.
+            assert code(await p.start()) == "compare_not_over_bluetooth"
             token = (await claim(
                 h, IPHONE, kind="lan", token=p.token))["driver_token"]
             assert (await Phone(h, token, "lan").start())["ok"]
@@ -315,22 +316,124 @@ def test_on_a_network_nobody_can_name_an_end():
     run(go())
 
 
-def test_a_client_that_does_not_compare_is_shown_as_before():
+def test_a_printer_that_cannot_seal_is_like_an_older_one(monkeypatch):
+    cannot_seal(monkeypatch)
+
     async def go():
         h = await printer()
-        await claim(h, OLD_APP, ble_code="BBBBBB")
-        assert await screen(h) == "BBBBBB"
-        assert (await skip_network(h, device="old-1"))["ok"]
-        assert await screen(h) == "BBBBBB"
+        p = await phone(h)
+        assert code(await p.start()) == "compare_unavailable"
+        state = await h.get()
+        assert "compare_required" not in state["capabilities"]
+        assert state["nearby"] == {"code": "AAAAAA"}
+        assert state["nearby_reason"] is None
     run(go())
 
 
-def test_a_printer_that_cannot_seal_has_nothing_to_compare(monkeypatch):
-    monkeypatch.setattr(psk_seal, "_SODIUM", False)
+# --------------------------------------------------------------------------
+# Only the characters of a comparison
+# --------------------------------------------------------------------------
 
+@pytest.mark.parametrize("app", [IPHONE, OLD_APP])
+def test_a_connections_own_characters_are_never_shown(app):
+    """Whoever is connected, and whatever it does except compare."""
     async def go():
         h = await printer()
-        assert code(await (await phone(h)).start()) == "compare_unavailable"
+        panel = Listener("panel")
+
+        async def nothing() -> None:
+            for kind in ("panel", "lan", "hotspot", "bluetooth"):
+                state = await h.get(kind=kind)
+                assert state["nearby"] is None
+                assert (state["ask"] or {"code": None})["code"] is None
+                assert "K3V9ZP" not in json.dumps(state)
+        phone_1 = dict(kind="bluetooth", device="one", ble_code="K3V9ZP",
+                       ble_client=OTHER_ID)
+        await h.call("bluetooth", "/server/muon/setup", method="GET", **{
+            k: v for k, v in phone_1.items() if k != "kind"})
+        await nothing()                                      # Connected.
+        token = (await claim(h, app, **phone_1)).get("driver_token")
+        await nothing()                                      # In charge.
+        if token:
+            await h.post("/driver/compare", {"driver_token": token}, **phone_1)
+            await nothing()                                  # Half way.
+        await skip_network(h, token, **phone_1)
+        await nothing()                                      # A step done.
+        h.clock.now += 31
+        await nothing()                                      # Gone quiet.
+        await h.post("/driver/turn_away", {})
+        await nothing()
+        asked = await claim(h, dict(app, client_id="new"), kind="bluetooth",
+                            device="two", ble_code="K3V9ZP")
+        assert code(asked) in ("ask_at_printer", "held")
+        await nothing()                                      # Asking.
+        assert "K3V9ZP" not in json.dumps(panel.hears(h))
+    run(go())
+
+
+@pytest.mark.parametrize("kind", ["lan", "hotspot", "bluetooth", "panel"])
+def test_everybody_reads_from_the_first_state_on_that_it_is_required(kind):
+    async def go():
+        h = Harness()
+        await h.start()
+        state = await h.get(kind=kind)
+        assert state["state"] == "new"
+        assert state["capabilities"]["compare_required"] == 1
+        assert state["capabilities"]["psk_seal"]["v"] == 1
+    run(go())
+
+
+def test_an_older_app_is_named_as_the_reason():
+    async def go():
+        h = await printer()
+        await claim(h, OLD_APP, ble_code="BBBBBB")
+        state = await h.get()
+        assert state["nearby"] is None
+        assert state["nearby_reason"] == "update_app"
+        # It is told, not stopped.
+        assert (await skip_network(h, device="old-1"))["ok"]
+        await claim(h, OLD_APP, kind="lan")
+        assert (await h.get())["nearby_reason"] is None
+    run(go())
+
+
+def test_an_older_app_that_waits_for_characters_is_noticed():
+    """It compares before it claims, so it only reads."""
+    async def go():
+        h = await printer()
+        h.setup.nearby_clock = h.clock
+
+        async def reads() -> Any:
+            await h.call("bluetooth", "/server/muon/setup", method="GET",
+                         device="old-1", ble_code="BBBBBB")
+            return (await h.get())["nearby_reason"]
+        assert await reads() is None
+        h.clock.now += 9
+        assert await reads() is None
+        panel = Listener("panel")
+        h.clock.now += 1.5
+        h.setup._on_nearby_timer()
+        assert [s["nearby_reason"] for s in panel.hears(h)][-1] == "update_app"
+        assert await reads() == "update_app"
+        h.clock.now += 21
+        h.setup._on_nearby_timer()
+        assert (await h.get())["nearby_reason"] is None
+    run(go())
+
+
+def test_an_app_that_can_compare_is_never_called_old():
+    async def go():
+        h = await printer()
+        h.setup.nearby_clock = h.clock
+        p = await phone(h)
+        for _ in range(3):
+            assert (await h.get())["nearby_reason"] is None
+            h.clock.now += 15
+            await claim(h, IPHONE, token=p.token, ble_code="AAAAAA")
+        await h.post("/finish", {
+            "driver_token": p.token, "rev": h.doc["rev"]}, kind="bluetooth")
+        await h.setup.drain()
+        assert (await h.get())["nearby_reason"] is None
     run(go())
 
 
@@ -360,7 +463,7 @@ def test_the_characters_go_when_they_no_longer_hold(ending):
             await h.post("/driver/release", mine, kind="bluetooth")
         elif ending == "quiet":
             h.clock.now += 31
-            assert await screen(h) in (None, "AAAAAA")
+            assert await screen(h) is None
             await claim(h, IPHONE, token=p.token)
         elif ending == "turned away":
             await h.post("/driver/turn_away", {})
@@ -375,7 +478,7 @@ def test_the_characters_go_when_they_no_longer_hold(ending):
         else:
             h.setup.rotate_seal()
         state = await h.get()
-        assert state["nearby"] is None or state["nearby"]["code"] == "AAAAAA"
+        assert state["nearby"] is None
         assert state["live"] is None
         if ending in ("quiet", "moved", "new key"):
             # Still in charge, but it has to compare again.
@@ -400,7 +503,7 @@ def test_a_second_try_with_the_password_needs_no_new_comparison():
     run(go())
 
 
-def test_during_a_question_the_screen_shows_the_asking_phone():
+def test_during_a_question_there_are_no_characters():
     async def go():
         h = await printer()
         p = await phone(h)
@@ -408,5 +511,31 @@ def test_during_a_question_the_screen_shows_the_asking_phone():
         await skip_network(h, p.token, device="iphone-1")
         h.clock.now += 31
         await claim(h, ANDROID, ble_code="CCCCCC")
-        assert await screen(h) == "CCCCCC"
+        state = await h.get()
+        assert state["ask"] is not None and state["ask"]["code"] is None
+        assert state["nearby"] is None
+    run(go())
+
+
+def test_a_question_is_not_shown_with_the_characters_of_a_quiet_phone():
+    async def go():
+        h = await printer()
+        p = await phone(h)
+        await skip_network(h, p.token, device="iphone-1")
+        shown = await p.compare()
+        assert await screen(h) == shown
+        h.clock.now += 31
+        assert code(await claim(h, ANDROID)) == "ask_at_printer"
+        assert await screen(h) is None
+    run(go())
+
+
+def test_after_the_step_the_length_stays_out_again():
+    async def go():
+        h = await printer()
+        p = await phone(h)
+        await p.compare()
+        assert h.setup.holder.compared
+        await skip_network(h, p.token, device="iphone-1")
+        assert not h.setup.holder.compared
     run(go())

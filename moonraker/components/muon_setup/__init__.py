@@ -99,6 +99,9 @@ DRIVER_KINDS = ("panel", "phone", "web", "app", "bluetooth")
 #: ADR 0032 D7 "State": `nearby` is cleared this long after the last
 #: Bluetooth request that carried a well-formed code.
 NEARBY_TTL = 20.0
+#: A phone connected over Bluetooth for this long without a claim has an app
+#: that waits for characters this printer does not show.
+NEARBY_UNCLAIMED = 10.0
 
 #: A migration signal that cannot say yet (01 §7), as distinct from "no".
 UNSURE = "unsure"
@@ -696,6 +699,7 @@ class MuonSetup:
         public.update(self.holder.public(doc))
         public["nearby"] = (
             None if public["state"] == "complete" else self._nearby_public())
+        public["nearby_reason"] = self._nearby_reason()
         live = self._live
         if live["printer"] is not None:
             public["printer"] = copy.deepcopy(live["printer"])
@@ -721,8 +725,10 @@ class MuonSetup:
         seal = self.psk_sealer.public()
         if seal is not None:
             public["capabilities"]["psk_seal"] = seal
+            public["capabilities"]["compare_required"] = 1
         # Key order as in 02 §6, for anyone reading a dump.
         order = ("version", "rev", "state", "cursor", "driver", "nearby",
+                 "nearby_reason",
                  "ask_first", "ask", "turned_away", "show", "can_turn_away",
                  "needs_press", "live", "op",
                  "printer", "hotspot", "clock", "region", "capabilities",
@@ -1356,20 +1362,45 @@ class MuonSetup:
         as long as it is heard: never whoever spoke last."""
         if self.doc is None:
             return None
-        decided, origin = self.holder.shown_origin(self.doc)
-        if decided and not self.holder.asking and (
-            self.comparing.shown is not None or self.holder.compared
-        ):
-            # Its own characters, not the connection's, from the moment it
-            # starts to compare.
+        if self.compare_required:
+            # The holder's, once it has compared (compare.py), or none.
+            decided, _ = self.holder.shown_origin(self.doc)
             shown = self.comparing.shown
-            return shown if shown is not None and shown["code"] else None
+            if not decided or self.holder.asking or shown is None:
+                return None
+            return shown if shown["code"] else None
+        return self._nearby_heard()
+
+    def _nearby_heard(self) -> Optional[Dict[str, Any]]:
+        """The Bluetooth connection the screen is about."""
+        assert self.doc is not None
+        decided, origin = self.holder.shown_origin(self.doc)
         if not decided:
             origin = self._first_nearby
         record = self._nearby.get(origin) if origin is not None else None
         if record is None or self._nearby_age(record) >= NEARBY_TTL:
             return None
         return record
+
+    @property
+    def compare_required(self) -> bool:
+        """This printer shows only the characters of a comparison, on every
+        way and from its first state on (`capabilities.compare_required`)."""
+        return self.psk_sealer.public() is not None
+
+    def _nearby_reason(self) -> Optional[str]:
+        """Why there are no characters for the phone the screen is about:
+        `update_app`, its app does not know the comparison."""
+        if self.doc is None or self.is_complete() or not self.compare_required:
+            return None
+        record = self._nearby_heard()
+        if record is None or record["current"]:
+            return None
+        decided, _ = self.holder.shown_origin(self.doc)
+        waited = self.nearby_clock() - record["since"]
+        if decided or waited >= NEARBY_UNCLAIMED:
+            return "update_app"
+        return None
 
     def _nearby_age(self, record: Dict[str, Any]) -> float:
         return self.nearby_clock() - record["seen"]
@@ -1384,27 +1415,39 @@ class MuonSetup:
         on, and is not announced (like a driver renewal)."""
         if self.is_complete() or device.code is None or device.origin is None:
             return
-        before = self._nearby_public()
+        before = self._nearby_public(), self._nearby_reason()
         self._nearby = {
             origin: record for origin, record in self._nearby.items()
             if self._nearby_age(record) < NEARBY_TTL}
         if self._first_nearby not in self._nearby:
             self._first_nearby = device.origin
+        now = self.nearby_clock()
+        known = self._nearby.get(device.origin) or {"since": now, "current": False}
         self._nearby[device.origin] = {
-            "code": device.code, "seen": self.nearby_clock()}
-        self._arm_nearby_timer(NEARBY_TTL)
-        if self._nearby_public() != before:
+            "code": device.code, "seen": now, "since": known["since"],
+            "current": known["current"] or device.current}
+        self._arm_nearby_timer()
+        if (self._nearby_public(), self._nearby_reason()) != before:
             self._notify()
 
-    def _arm_nearby_timer(self, delay: float) -> None:
+    def _arm_nearby_timer(self) -> None:
+        """For the next change that no request announces: a phone that has
+        gone, or one that has waited."""
         if self._nearby_timer is not None:
             self._nearby_timer.cancel()
+        now = self.nearby_clock()
+        delay = min(
+            min((left for left in (
+                NEARBY_TTL - self._nearby_age(record),
+                NEARBY_UNCLAIMED - (now - record["since"])) if left > 0),
+                default=NEARBY_TTL)
+            for record in self._nearby.values())
         loop = asyncio.get_event_loop()
         self._nearby_timer = loop.call_later(delay, self._on_nearby_timer)
 
     def _on_nearby_timer(self) -> None:
         """Forget the codes not heard for NEARBY_TTL, and say so: nothing else
-        would tell the panel that a phone has gone."""
+        would tell the panel that a phone has gone, or has waited."""
         self._nearby_timer = None
         if not self._nearby or self._closed:
             return
@@ -1414,9 +1457,8 @@ class MuonSetup:
         for origin in gone:
             del self._nearby[origin]
         if self._nearby:
-            self._arm_nearby_timer(NEARBY_TTL - max(
-                age for age in ages.values() if age < NEARBY_TTL))
-        if gone and not self.is_complete():
+            self._arm_nearby_timer()
+        if (gone or self._nearby_reason()) and not self.is_complete():
             self._notify()
 
     def _clear_nearby(self) -> None:

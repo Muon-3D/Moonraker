@@ -31,6 +31,7 @@ from moonraker.utils import redact
 from moonraker.utils.exceptions import BodyError, ServerError
 
 from muon_setup_fakes import (
+    cannot_seal,
     BLUETOOTH_IP, GATEWAY_IP, HOTSPOT_IP, LAN_IP, PANEL_IP, FakeConfig, FakeMuonLink,
     Harness, JoinScript, address_of, fresh_aux, phone_name, request, run,
     state_with, user
@@ -1342,7 +1343,9 @@ def test_once_a_step_is_done_everybody_else_is_asked_about():
 # The six characters on the screen
 # --------------------------------------------------------------------------
 
-def test_the_screen_shows_the_holders_characters_whoever_speaks():
+def test_the_screen_shows_the_holders_characters_whoever_speaks(monkeypatch):
+    cannot_seal(monkeypatch)
+
     async def go():
         h = await printer()
 
@@ -1361,7 +1364,9 @@ def test_the_screen_shows_the_holders_characters_whoever_speaks():
     run(go())
 
 
-def test_a_question_shows_the_asking_phones_characters():
+def test_a_question_shows_the_asking_phones_characters(monkeypatch):
+    cannot_seal(monkeypatch)
+
     async def go():
         h = await printer()
         await claim(h, IPHONE, ble_code="AAAAAA")

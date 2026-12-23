@@ -31,6 +31,7 @@ from moonraker.components.muon_setup import caller, clock, model
 from moonraker.utils.exceptions import ServerError
 
 from muon_setup_fakes import (
+    cannot_seal,
     GOOD_HEADERS, FakeWebsocket, Harness, request, run, state_with,
 )
 from test_muon_setup import ACCESS
@@ -337,6 +338,12 @@ class TestDriver:
 # ==========================================================================
 
 class TestNearby:
+    @pytest.fixture(autouse=True)
+    def _cannot_seal(self, monkeypatch: Any) -> None:
+        """One that can shows no characters of a connection
+        (test_muon_setup_compare.py)."""
+        cannot_seal(monkeypatch)
+
     def test_nobody_nearby_is_null_and_the_key_is_after_driver(self):
         async def go():
             return (await Harness(stored=in_setup()).start()).setup.public_state()

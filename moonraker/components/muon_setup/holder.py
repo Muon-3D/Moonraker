@@ -381,7 +381,8 @@ class Holder:
             "ask_first": not complete and self.asks_first(doc),
             "ask": None if ask is None else {
                 "id": ask["id"], "device": ask["device"],
-                "person": ask["person"], "code": ask["code"],
+                "person": ask["person"],
+                "code": None if self.setup.compare_required else ask["code"],
                 **self._expiry(ask["until"] - now)},
             "turned_away": [] if complete else [
                 {key: gone.get(key) for key in ("id", "device", "person")}
@@ -451,7 +452,8 @@ class Holder:
         doc = self._doc()
         self._live = None  # That page is done.
         if device.kind not in caller.PANEL_ONLY:
-            self.setup.comparing.drop()  # And its characters.
+            self.compared = False  # And its characters.
+            self.setup.comparing.drop()
         surface = caller.SURFACE_FOR_KIND.get(device.kind)
         if surface is None or doc["state"] == "complete":
             return
