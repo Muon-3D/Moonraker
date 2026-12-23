@@ -21,7 +21,7 @@ from ..utils import json_wrapper as jsonw
 from ..utils.real_ip import validate_real_ip_header
 from .. import muon_access_policy
 from .. import muon_floor
-from .klippy_connection import HELD_MESSAGE, while_held
+from .klippy_connection import HELD_MESSAGE
 from .muon_panel_nav import PANEL_NAME
 
 # Annotation imports
@@ -486,7 +486,7 @@ class BridgeSocket(redact.RedactedRequestLog, WebSocketHandler):
             request = None
         if not isinstance(request, dict):
             return None
-        params = while_held(request.get("method"), request.get("params"))
+        params = kconn.pass_held(request.get("method"), request.get("params"))
         if params is not None:
             return jsonw.dumps({**request, "params": params})
         with contextlib.suppress(Exception):

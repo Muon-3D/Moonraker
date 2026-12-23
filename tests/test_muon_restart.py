@@ -29,6 +29,8 @@ from moonraker.utils.exceptions import BodyError, ServerError
 
 LOOPBACK = ipaddress.ip_address("127.0.0.1")
 LAN = ipaddress.ip_address("192.168.1.50")
+#: Not on the printer's network: a forwarded port, a VPN
+OUTSIDE = ipaddress.ip_address("203.0.113.9")
 GATEWAY = ipaddress.ip_address("192.0.2.1")
 BLUETOOTH = ipaddress.ip_address("192.0.2.2")
 HEATSINK = "temperature_fan toolhead_heatsink"
@@ -86,6 +88,13 @@ class Aux:
     def __init__(self) -> None:
         self.asked: List[str] = []
         self.answer: Optional[Callable[[], Any]] = None
+        self.writing: Any = {"writing": False}
+
+    async def get(self, path: str) -> Any:
+        self.asked.append(path)
+        if isinstance(self.writing, Exception):
+            raise self.writing
+        return self.writing
 
     async def post(self, path: str, body: Any = None, timeout: float = 15.) -> Any:
         self.asked.append(path)
@@ -168,6 +177,10 @@ class Bench:
         self.machine = machine.Machine.__new__(machine.Machine)
         self.machine.server = server
         self.machine.inside_container = False
+        self.interfaces: Any = [{"ifname": "wlan0", "addr_info": [
+            {"family": "inet", "local": "192.168.1.40", "prefixlen": 24}]}]
+        self.machine.addr_cmd = type("C", (), {  # type: ignore
+            "run_with_response": self._addresses})()
         self.machine.system_info = {"service_state": self.services}
         self.rebooted: List[str] = []
         self.machine.sys_provider = type("P", (), {
@@ -177,6 +190,11 @@ class Bench:
         server.components["aux_api_proxy"] = self.aux
         self.restart = muon_restart.load_component(Config(server))
         server.components["muon_restart"] = self.restart
+
+    async def _addresses(self, **_kw: Any) -> str:
+        if self.interfaces is None:
+            raise ServerError("no answer")
+        return json.dumps(self.interfaces)
 
     def _raw(self, name: str) -> Callable[..., Any]:
         """The system provider's own way, which checks nothing."""
@@ -544,6 +562,61 @@ def test_the_stop_goes_through_on_every_way_in(name):
     run(test)
 
 
+async def _stop_at_the_endpoint(bench: Bench) -> None:
+    await bench.apis.emergency_stop()
+
+
+async def _stop_as_gcode(bench: Bench) -> None:
+    await bench.apis.run_gcode("G28\nM112")
+
+
+async def _stop_on_the_raw_socket(bench: Bench) -> None:
+    socket = websockets.BridgeSocket.__new__(websockets.BridgeSocket)
+    socket.server = bench.server
+    for request in ({"id": 1, "method": "emergency_stop"},
+                    {"id": 2, "method": "gcode/script",
+                     "params": {"script": "M112"}}):
+        assert await socket._while_held(json.dumps(request).encode())
+
+
+async def _klipper_stops_by_itself(_bench: Bench) -> None:
+    pass
+
+
+@pytest.mark.parametrize("stop", [
+    _stop_at_the_endpoint, _stop_as_gcode, _stop_on_the_raw_socket,
+    _klipper_stops_by_itself], ids=lambda stop: stop.__name__)
+@pytest.mark.parametrize("klipper", ["shutdown", "ready"])
+def test_a_stop_calls_the_restart_off(stop, klipper):
+    """In the two seconds between the yes and the restart. `ready`: Klipper has
+    not got round to it yet."""
+    if stop is _klipper_stops_by_itself and klipper == "ready":
+        return
+
+    async def test(bench: Bench) -> None:
+        await bench.hold()
+        await stop(bench)
+        bench.state = klipper
+        assert await bench.refused() == "stopped"
+        assert bench.klippy.restart_hold is False
+        # It is a new restart that is asked for afterwards.
+        bench.state = "shutdown"
+        assert (await bench.hold())["klipper_stopped"] is True
+        assert (await bench.hold())["held"] is True, "and its last look"
+
+    run(test)
+
+
+def test_pause_and_heaters_off_call_nothing_off():
+    async def test(bench: Bench) -> None:
+        await bench.hold()
+        await bench.apis.pause_print()
+        await bench.apis.run_gcode("TURN_OFF_HEATERS")
+        assert (await bench.hold())["held"] is True
+
+    run(test)
+
+
 def test_a_held_printer_refuses_and_stops_without_waiting_for_a_slot():
     """However many queries wait on Klipper, neither answer queues behind them."""
     async def test(bench: Bench) -> None:
@@ -798,6 +871,8 @@ def user(**fields: Any) -> GatewayUser:
 CALLERS = {
     "the printer's screen": (LOOPBACK, None, "screen"),
     "a browser at home": (LAN, None, "home"),
+    "a browser on another network": (OUTSIDE, None, "away"),
+    "a client without an address": (None, None, "away"),
     "the owner's device": (GATEWAY, dict(
         access_level="admin", access_role="operator",
         may_edit_calibration=True), "owner"),
@@ -812,11 +887,11 @@ CALLERS = {
 
 
 async def ask(bench: Bench, what: str, ip: Any = LAN,
-              fields: Optional[Dict[str, Any]] = None) -> Any:
+              fields: Optional[Dict[str, Any]] = None, **args: Any) -> Any:
     path = f"/machine/{what}"
     who = user(**fields) if fields is not None else None
     return await bench.machine._handle_machine_request(
-        WebRequest(path, {}, RequestType.POST, ip_addr=ip, user=who))
+        WebRequest(path, args, RequestType.POST, ip_addr=ip, user=who))
 
 
 @pytest.mark.parametrize("what,route", [
@@ -833,6 +908,90 @@ def test_the_aux_api_is_asked_and_told_who_asks(name, what, route):
             return
         assert bench.aux.asked == [f"{route}?caller={kind}"]
         assert bench.rebooted == [], "never past the check"
+
+    run(test)
+
+
+def test_nobody_is_at_home_when_the_networks_cannot_be_read():
+    async def test(bench: Bench) -> None:
+        for bench.interfaces in (None, [], "?"):
+            await ask(bench, "reboot")
+        assert bench.aux.asked == ["/system/restart?caller=away"] * 3
+
+    run(test)
+
+
+QUESTIONS = {
+    "a print runs": ({"print_stats": {"state": "printing"}}, "printing",
+                     "A print is running. Switch off anyway?"),
+    "a print is paused": ({"print_stats": {"state": "paused"}}, "paused",
+                          "A print is paused. Switch off anyway?"),
+    "is the plate empty?": (
+        {"m1_machine": {"gate": {"action": "print", "state": "confirm",
+                                 "confirm_id": "x"}}},
+        "print_waiting", "A print is waiting to start. Switch off anyway?"),
+}
+
+
+@pytest.mark.parametrize("name", QUESTIONS)
+def test_the_screen_can_have_a_question_before_a_print_is_cut_off(name):
+    status, reason, question = QUESTIONS[name]
+
+    async def test(bench: Bench) -> None:
+        bench.status.update(status)
+        with pytest.raises(BodyError) as err:
+            await ask(bench, "shutdown", LOOPBACK, ask_first=True)
+        assert err.value.status_code == 409
+        assert err.value.body == {
+            "reason": reason, "message": question, "ask": True}
+        assert bench.rebooted == [], "only asked"
+        assert await ask(bench, "shutdown", LOOPBACK) == "ok"
+        assert bench.rebooted == ["shutdown"], "and it always may"
+
+    run(test)
+
+
+@pytest.mark.parametrize("writing,reason", [
+    ({"writing": True}, "updating"), ({"writing": None}, "unknown"),
+    ({}, "unknown"), (None, "unknown"), (ServerError("Not Found", 404), "unknown")])
+def test_the_screen_is_asked_while_firmware_is_written_or_nobody_knows(
+        writing, reason):
+    async def test(bench: Bench) -> None:
+        bench.state = "shutdown"  # as while its boards are flashed
+        bench.aux.writing = writing
+        with pytest.raises(BodyError) as err:
+            await ask(bench, "shutdown", LOOPBACK, ask_first=True)
+        assert (err.value.body["reason"], err.value.body["ask"]) == (reason, True)
+        assert err.value.body["message"].endswith("Switch off anyway?")
+        assert bench.rebooted == []
+
+    run(test)
+
+
+@pytest.mark.parametrize("name", ["at rest", "hot", "stopped", "silent", "gone"])
+def test_the_screen_switches_it_off_without_a_question_otherwise(name, monkeypatch):
+    monkeypatch.setattr(muon_restart, "KLIPPER_TIMEOUT", .05)
+
+    async def test(bench: Bench) -> None:
+        if name == "hot":
+            bench.status["extruder"] = {"temperature": 210., "target": 210.}
+        elif name == "stopped":
+            bench.state = "shutdown"
+        elif name == "silent":
+            bench.state = None
+        elif name == "gone":
+            bench.klippy.writer = None
+            bench.services["klipper"]["active_state"] = "failed"
+        assert await ask(bench, "shutdown", LOOPBACK, ask_first=True) == "ok"
+        assert bench.rebooted == ["shutdown"]
+
+    run(test)
+
+
+def test_the_question_is_for_the_screen_alone():
+    async def test(bench: Bench) -> None:
+        await ask(bench, "shutdown", LAN, ask_first=True)
+        assert bench.aux.asked == ["/system/shutdown?caller=home"]
 
     run(test)
 
