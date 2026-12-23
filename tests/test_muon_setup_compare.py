@@ -1,6 +1,6 @@
 """POST /server/muon/setup/driver/compare (KAN-12608, KAN-13265).
 
-The phone and the printer's screen show the same six characters when, and only
+The phone and the printer's screen show the same eight characters when, and only
 when, both have the same key, the same two numbers and, over Bluetooth, the
 same two ends of the connection. `Phone` is the client's half, written from
 the description in compare.py and not with its functions.
@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 
 import pytest
 
-from moonraker.components.muon_setup import compare, psk_seal
+from moonraker.components.muon_setup import caller, compare, psk_seal
 from moonraker.utils.exceptions import ServerError
 
 from muon_setup_fakes import (
@@ -44,9 +44,21 @@ def b64(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-def six(raw: bytes) -> str:
+def eight(raw: bytes) -> str:
     bits = "".join(f"{byte:08b}" for byte in hashlib.sha256(raw).digest())
-    return "".join(ALPHABET[int(bits[i:i + 5], 2)] for i in range(0, 30, 5))
+    return "".join(ALPHABET[int(bits[i:i + 5], 2)] for i in range(0, 40, 5))
+
+
+def test_the_version_stands_for_the_form():
+    """Version 1 is these eight characters under this label. A change of
+    either is a new version, which an app can tell apart."""
+    assert (compare.VERSION, compare.CHARACTERS, compare.LABEL) == (
+        1, 8, b"muon-setup-compare-v1")
+    for n in range(50):
+        shown = compare.characters(bytes(32), bytes([n]) * 16, bytes(16))
+        assert len(shown) == 8 and set(shown) <= set(ALPHABET)
+        # Never of the form that a Bluetooth connection's own ones have.
+        assert not caller._BLE_CODE_RE.fullmatch(shown)
 
 
 class Mismatch(Exception):
@@ -85,7 +97,7 @@ class Phone:
         if hashlib.sha256(b"muon-setup-compare-v1" + b"\x00" + pub + theirs
                           ).digest() != unb64(self.started["commit"]):
             raise Mismatch
-        return six(b"muon-setup-compare-v1" + b"\x01" + pub + theirs
+        return eight(b"muon-setup-compare-v1" + b"\x01" + pub + theirs
                    + self.number + self.ends)
 
     async def compare(self) -> str:
@@ -120,11 +132,11 @@ def test_the_worked_examples():
     theirs, ours = bytes(range(16)), bytes(range(16, 32))
     assert compare.commit(pub, theirs).hex() == (
         "35461ec9f3788ccc58cdc284aa146ace6478c2b344599c0626587a93457438bf")
-    assert compare.characters(pub, theirs, ours) == "4ER11V"
+    assert compare.characters(pub, theirs, ours) == "4ER11VV0"
     ends = bytes(range(32, 64)) + bytes(range(64, 96))
-    assert compare.characters(pub, theirs, ours, ends) == six(
+    assert compare.characters(pub, theirs, ours, ends) == eight(
         b"muon-setup-compare-v1\x01" + pub + theirs + ours + ends)
-    assert compare.characters(pub, theirs, ours, ends) != "4ER11V"
+    assert compare.characters(pub, theirs, ours, ends) == "GV9SQ392"
 
 
 @pytest.mark.parametrize("kind", ["bluetooth", "hotspot", "lan"])

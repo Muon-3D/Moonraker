@@ -725,7 +725,7 @@ class MuonSetup:
         seal = self.psk_sealer.public()
         if seal is not None:
             public["capabilities"]["psk_seal"] = seal
-            public["capabilities"]["compare_required"] = 1
+            public["capabilities"]["compare_required"] = compare.VERSION
         # Key order as in 02 §6, for anyone reading a dump.
         order = ("version", "rev", "state", "cursor", "driver", "nearby",
                  "nearby_reason",

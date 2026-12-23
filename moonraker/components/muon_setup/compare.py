@@ -1,5 +1,5 @@
-# MUON, KAN-12608, KAN-13265 -- the six characters a person compares on the
-# phone and on the printer's screen before the Wi-Fi password is sent.
+# MUON, KAN-12608, KAN-13265 -- the eight characters a person compares on
+# the phone and on the printer's screen before the Wi-Fi password is sent.
 #
 #   1. POST .../driver/compare {driver_token}
 #        -> {ok, error, id, kid, pub, commit}
@@ -16,7 +16,8 @@
 #
 # Kept in memory only, for the device that sets the printer up. The screen
 # gets the characters in `nearby`, and on a printer that can compare it gets no
-# others (`capabilities.compare_required`). For a phone whose app does not know
+# others. `capabilities.compare_required` says so; its value is the version of
+# all this, the eight characters included. For a phone whose app does not know
 # the comparison, `nearby_reason` is `update_app`.
 
 from __future__ import annotations
@@ -37,6 +38,11 @@ if TYPE_CHECKING:
     from ...common import WebRequest
 
 LABEL = b"muon-setup-compare-v1"
+#: What `capabilities.compare_required` says. Another number of characters,
+#: another label or other parts of the hash are another version.
+VERSION = 1
+#: Not as many as a Bluetooth connection's own characters have (caller.py).
+CHARACTERS = 8
 NUMBER_LEN = 16
 #: The client answers `commit` with its number within this time.
 ANSWER_SECONDS = 60.0
@@ -51,14 +57,14 @@ def commit(pub: bytes, printer_number: bytes) -> bytes:
 
 def characters(pub: bytes, printer_number: bytes, client_number: bytes,
                ends: bytes = b"") -> str:
-    """The first 30 bits, five at a time. `ends`: over Bluetooth the 32 bytes
+    """The first 40 bits, five at a time. `ends`: over Bluetooth the 32 bytes
     of the printer's EndpointId and the 32 of the client's, else nothing."""
     digest = hashlib.sha256(
         LABEL + b"\x01" + pub + printer_number + client_number + ends).digest()
-    bits = int.from_bytes(digest[:4], "big") >> 2
+    bits = int.from_bytes(digest, "big")
     return "".join(
-        caller.BLE_CODE_ALPHABET[bits >> shift & 31]
-        for shift in (25, 20, 15, 10, 5, 0))
+        caller.BLE_CODE_ALPHABET[bits >> (len(digest) * 8 - 5 * n) & 31]
+        for n in range(1, CHARACTERS + 1))
 
 
 def endpoint_id(value: Any) -> Optional[bytes]:

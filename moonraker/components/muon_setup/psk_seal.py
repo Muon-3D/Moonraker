@@ -42,7 +42,7 @@
 # WHOSE KEY IT IS
 #
 # The seal says nothing about that. A client finds out with POST
-# .../driver/compare (compare.py), whose six characters the person sees on the
+# .../driver/compare (compare.py), whose characters the person sees on the
 # printer's screen and on the phone. The sender is anonymous (base mode); an
 # envelope is taken once, see below.
 #

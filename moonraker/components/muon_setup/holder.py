@@ -260,7 +260,9 @@ class Holder:
         self._live: Optional[Dict[str, Any]] = None
         self._live_sent = float("-inf")
         #: This holder has both numbers for the characters on the phone and
-        #: on the printer (compare.py), on the connection it is on.
+        #: on the printer (compare.py), on the connection it is on. Only for
+        #: whether the screen is told a password's length: the printer does
+        #: not know what the person said, so it decides nothing else by it.
         self.compared = False
         self._timers: Dict[str, asyncio.TimerHandle] = {}
 
