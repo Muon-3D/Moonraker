@@ -21,7 +21,13 @@ from ..utils import json_wrapper as jsonw
 from ..utils.real_ip import validate_real_ip_header
 from .. import muon_access_policy
 from .. import muon_floor
-from .klippy_connection import HELD_MESSAGE, while_held
+from .klippy_connection import (
+    ESTOP_ENDPOINT,
+    HELD_MESSAGE,
+    NOT_SENT,
+    has_estop,
+    while_held
+)
 from .muon_panel_nav import PANEL_NAME
 
 # Annotation imports
@@ -473,35 +479,48 @@ class BridgeSocket(redact.RedactedRequestLog, WebSocketHandler):
         self.klippy_queue_busy = True
         self.eventloop.register_callback(self._write_klippy_messages)
 
-    async def _while_held(self, msg: bytes) -> Optional[bytes]:
-        """MUON: while the printer is about to restart, what is refused on
-        every other way to Klipper is refused here too, with an answer. The
-        emergency stop passes, as everywhere."""
+    async def _checked(self, msg: bytes) -> Optional[bytes]:
+        """MUON: the rules of every other way to Klipper hold here too: M112
+        in a script is the emergency stop, and what is refused while the
+        printer is about to restart, or while it does not answer (KAN-2304),
+        is refused with an answer."""
         kconn: Klippy = self.server.lookup_component("klippy_connection")
-        if not kconn.restart_hold:
-            return msg
         try:
             request = jsonw.loads(msg)
         except Exception:
             request = None
         if not isinstance(request, dict):
+            return None if kconn.restart_hold else msg
+        method = request.get("method")
+        params = request.get("params")
+        params = params if isinstance(params, dict) else {}
+        if method == "gcode/script" and has_estop(params.get("script")):
+            return jsonw.dumps(
+                {**request, "method": ESTOP_ENDPOINT, "params": {}})
+        if kconn.restart_hold:
+            held = while_held(method, params)
+            if held is None:
+                await self._refuse(request, HELD_MESSAGE)
+                return None
+            return jsonw.dumps({**request, "params": held})
+        if kconn.refuse_while_silent(str(method), params):
+            await self._refuse(request, NOT_SENT)
             return None
-        params = while_held(request.get("method"), request.get("params"))
-        if params is not None:
-            return jsonw.dumps({**request, "params": params})
+        return msg
+
+    async def _refuse(self, request: Dict[str, Any], message: str) -> None:
         with contextlib.suppress(Exception):
             await self.write_message(jsonw.dumps({
                 "id": request.get("id"),
-                "error": {"error": "WebRequestError", "message": HELD_MESSAGE}
+                "error": {"error": "WebRequestError", "message": message}
             }))
-        return None
 
     async def _write_klippy_messages(self) -> None:
         while self.klippy_write_buf:
             if self.klippy_writer is None or self.is_closed:
                 break
             msg = self.klippy_write_buf.pop(0)
-            passed = await self._while_held(msg)
+            passed = await self._checked(msg)
             if passed is None:
                 continue
             msg = passed

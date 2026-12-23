@@ -507,11 +507,11 @@ def test_the_stop_goes_through_in_every_script_and_nothing_else_of_it(script):
     async def test(bench: Bench) -> None:
         await bench.hold()
         await bench.apis.run_gcode(script)
-        assert bench.sent == ["M112"]
+        assert bench.sent == ["emergency_stop"]
         assert bench.klippy.restart_hold is True
         await bench.hold(action="DELETE")
         await bench.apis.run_gcode(script)
-        assert bench.sent[1:] == [script], "without a hold it is as it was"
+        assert bench.sent[1:] == ["emergency_stop"], "and without a hold"
 
     run(test)
 
@@ -528,7 +528,7 @@ def test_the_stop_goes_through_on_every_way_in(name):
         elif name == "rpc":  # /printer/gcode/script and printer.gcode.script
             await bench.klippy.request(WebRequest(
                 "gcode/script", {"script": "G28\nM112"}, transport=bench.apis))
-            assert bench.sent == ["M112"]
+            assert bench.sent == ["emergency_stop"]
         elif name == "octoprint":  # /api/printer/command, one line at a time
             compat = octoprint_compat.OctoPrintCompat.__new__(
                 octoprint_compat.OctoPrintCompat)
@@ -536,7 +536,7 @@ def test_the_stop_goes_through_on_every_way_in(name):
             compat.klippy_apis = bench.apis
             await compat._post_command(WebRequest(
                 "/api/printer/command", {"commands": ["G28", "M112"]}))
-            assert bench.sent == ["M112"]
+            assert bench.sent == ["emergency_stop"]
         else:  # paneldue.py asks for the endpoint itself
             await bench.apis.emergency_stop()
             assert bench.sent == ["emergency_stop"]
@@ -555,7 +555,7 @@ def test_a_held_printer_refuses_and_stops_without_waiting_for_a_slot():
         assert str(err.value) == klippy_connection.HELD_MESSAGE
         await bench.apis.run_gcode("G28\nM112")
         await bench.apis.emergency_stop()
-        assert bench.sent == ["M112", "emergency_stop"]
+        assert bench.sent == ["emergency_stop", "emergency_stop"]
         # And a printer whose questions cannot be asked is not at rest.
         assert await bench.refused() == "unknown"
 
@@ -715,7 +715,7 @@ def test_the_raw_klipper_socket_follows_the_same_rule():
             line = {"id": 9, "method": "gcode/script", "params": {"script": script}}
             passed = await send(line)
             assert [json.loads(p) for p in passed] == [
-                {"id": 9, "method": "gcode/script", "params": {"script": "M112"}}]
+                {"id": 9, "method": "emergency_stop", "params": {}}]
         assert [a["id"] for a in answers] == [7], "no refusal beside the stop"
         assert "restart" in answers[0]["error"]["message"]
         await bench.hold(action="DELETE")

@@ -17,7 +17,8 @@ import itertools
 import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
-from ..common import KlippyState, RequestType
+from ..common import KlippyState, RequestType, WebRequest
+from ..muon_access_policy import gcode_commands
 
 # Annotation imports
 from typing import (
@@ -35,7 +36,7 @@ from typing import (
     Union
 )
 if TYPE_CHECKING:
-    from ..common import WebRequest, APITransport, BaseRemoteConnection
+    from ..common import APITransport, BaseRemoteConnection
     from ..confighelper import ConfigHelper
     from .klippy_apis import KlippyAPI
     from .file_manager.file_manager import FileManager
@@ -76,23 +77,72 @@ SAFER_GCODE = re.compile(
 HELD_MESSAGE = "The printer is about to restart or switch off."
 
 
+def _script_lines(script: str) -> List[str]:
+    lines = [line.split(";", 1)[0].strip() for line in script.splitlines()]
+    return [line for line in lines if line]
+
+
+def has_estop(script: Any) -> bool:
+    return isinstance(script, str) and any(
+        ESTOP_GCODE.match(line) for line in _script_lines(script))
+
+
 def while_held(rpc_method: Any, params: Any) -> Optional[Dict[str, Any]]:
     """MUON: what of this request still reaches Klipper while the printer is
-    held: its parameters, or None for nothing. The emergency stop always does.
-    In a longer script it goes alone, ahead of whatever stood before it."""
+    held: its parameters, or None for nothing. The emergency stop never comes
+    here as G-code: both callers have already sent it on its own."""
     params = params if isinstance(params, dict) else {}
     if rpc_method in KLIPPY_READS or rpc_method in SAFER_ENDPOINTS:
         return params
     script = params.get("script")
     if rpc_method != "gcode/script" or not isinstance(script, str):
         return None
-    lines = [line.split(";", 1)[0].strip() for line in script.splitlines()]
-    lines = [line for line in lines if line]
-    if any(ESTOP_GCODE.match(line) for line in lines):
-        return {**params, "script": "M112"}
+    lines = _script_lines(script)
     if lines and all(SAFER_GCODE.fullmatch(line) for line in lines):
         return params
     return None
+
+
+# MUON, KAN-2304: while Klipper does not answer.  A command already sent cannot
+# be taken back and has no time limit.  After WARN_AFTER seconds clients are
+# told; after REFUSE_AFTER a command that could move or heat is refused before
+# it is sent, and is not kept.
+CHECK_INTERVAL = 1.
+WARN_AFTER = 3.
+REFUSE_AFTER = 10.
+ESTOP_ENDPOINT = "emergency_stop"
+COMMAND_METHODS = frozenset((
+    "gcode/script", "pause_resume/pause", "pause_resume/resume",
+    "pause_resume/cancel", "m1_machine/confirm_start",
+))
+START_METHODS = ("pause_resume/resume", "m1_machine/confirm_start")
+#: Passes while silent, on top of SAFER_GCODE: motors off and restarts.
+OFF_GCODE = re.compile(
+    r"RESTART|FIRMWARE_RESTART|M(?:18|84)(?:\s+[XYZE])*"
+    r"|SET_STEPPER_ENABLE\s+STEPPER=\S+\s+ENABLE=0",
+    re.IGNORECASE)
+NOT_SENT = (
+    "Not sent: the printer is not responding. Nothing was sent to it, and it "
+    "will not be sent later."
+)
+
+
+def refused_while_silent(rpc_method: str, params: Dict[str, Any]) -> bool:
+    if rpc_method in START_METHODS:
+        return True
+    if rpc_method != "gcode/script":
+        return False
+    return not all(
+        SAFER_GCODE.fullmatch(line) or OFF_GCODE.fullmatch(line)
+        for line in _script_lines(str(params.get("script", ""))))
+
+
+def command_label(rpc_method: str, params: Dict[str, Any]) -> str:
+    """The command words only: parameters can name another person's files."""
+    if rpc_method != "gcode/script":
+        return rpc_method.rsplit("/", 1)[-1].upper()
+    words = gcode_commands(params.get("script"))
+    return ", ".join(words[:5]) + (", ..." if len(words) > 5 else "")
 
 
 # Items to exclude from the subscription cache.  They never change and can be
@@ -174,6 +224,13 @@ class KlippyConnection:
         self._abandoned: Dict[int, bool] = {}
         self._waiting: Dict[str, int] = {}
         self._last_limit_log: Dict[str, float] = {}
+        # MUON, KAN-2304: see check_answering()
+        self._watch_task: Optional[asyncio.Task] = None
+        self._probe: Optional[KlippyRequest] = None
+        self._probe_sent: float = 0.
+        self._last_heard: float = 0.
+        self._warned: bool = False
+        self._refusing: bool = False
         self.remote_methods: Dict[str, FlexCallback] = {}
         self.klippy_reg_methods: List[str] = []
         self.register_remote_method(
@@ -390,6 +447,8 @@ class KlippyConnection:
                     continue
                 logging.info("Klippy Connection Established")
                 self.writer = writer
+                self._watch_task = self.event_loop.create_task(
+                    self._watch(writer))
                 if self._get_peer_credentials(writer):
                     await self._get_service_info(self._peer_cred["process_id"])
                 self.event_loop.create_task(self._read_stream(reader))
@@ -613,6 +672,7 @@ class KlippyConnection:
                 logging.info(f"Unknown method received: {method}")
             return
         # This is a response to a request, process
+        self._last_heard = time.monotonic()
         req_id = cmd.get('id', None)
         request: Optional[KlippyRequest]
         request = self.pending_requests.pop(req_id, None)
@@ -685,6 +745,17 @@ class KlippyConnection:
         if not self.is_connected():
             raise ServerError("Klippy Host not connected", 503)
         rpc_method = web_request.get_endpoint()
+        # MUON: M112 in a script would wait behind the G-code already running,
+        # so it goes to the emergency stop itself.  Nothing else of the script
+        # is sent.
+        if rpc_method == "gcode/script" and has_estop(
+            web_request.get_args().get("script")
+        ):
+            return await self._send_request(
+                WebRequest(ESTOP_ENDPOINT, {}), None)
+        # MUON, KAN-2304: refused here, before anything is sent or queued
+        if self.refuse_while_silent(rpc_method, web_request.get_args()):
+            raise ServerError(NOT_SENT, 503)
         # MUON: before anything that waits, so that a refusal and the
         # emergency stop never do.
         if self.restart_hold:
@@ -709,6 +780,94 @@ class KlippyConnection:
             request.rpc_method not in KLIPPY_READS
             for request in self.pending_requests.values()
         )
+
+    # MUON, KAN-2304 --------------------------------------------------------
+
+    async def _watch(self, writer: asyncio.StreamWriter) -> None:
+        while self.writer is writer:
+            await asyncio.sleep(CHECK_INTERVAL)
+            try:
+                self.check_answering()
+            except Exception:
+                logging.exception("Error checking that Klippy answers")
+
+    def check_answering(self) -> None:
+        """Keep one `info` request on its way to Klipper, and tell clients
+        when it stops being answered and when it is answered again."""
+        if not (self.is_connected() and self._klippy_identified):
+            return
+        if self._probe is None or self._probe.done():
+            self._send_probe()
+        silent = self.silent_for()
+        warned = silent >= WARN_AFTER
+        refusing = silent >= REFUSE_AFTER
+        if (warned, refusing) == (self._warned, self._refusing):
+            return
+        if warned and not self._warned:
+            self._tell(
+                f"// The printer has not answered for {silent:.0f} s. Commands "
+                "sent now may run later. The emergency stop still works.")
+        elif self._warned and not warned:
+            labels = self._waiting_labels()
+            self._tell("// The printer is answering again." + (
+                f" Waiting commands may run now: {labels}" if labels else ""))
+        self._warned, self._refusing = warned, refusing
+        self._publish_waiting()
+
+    def _send_probe(self) -> None:
+        probe = KlippyRequest("info", {})
+        probe.ignore_outcome()
+        self.pending_requests[probe.id] = probe
+        self._probe, self._probe_sent = probe, time.monotonic()
+        self.event_loop.register_callback(self._write_request, probe)
+
+    def silent_for(self) -> float:
+        """Seconds that Klipper has owed an answer and said nothing."""
+        if self._probe is None or self._probe.done():
+            return 0.
+        return time.monotonic() - max(self._probe_sent, self._last_heard)
+
+    def refuse_while_silent(self, rpc_method: str,
+                            params: Dict[str, Any]) -> bool:
+        """True if this must not be sent now, and says so to every client."""
+        silent = self.silent_for()
+        if silent < REFUSE_AFTER or not refused_while_silent(rpc_method, params):
+            return False
+        self._tell(f"!! Not sent: {command_label(rpc_method, params)}. The "
+                   f"printer has not answered for {silent:.0f} s.")
+        return True
+
+    def waiting_status(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        silent = self.silent_for()
+        return {
+            "not_answering": silent >= WARN_AFTER,
+            "refusing": silent >= REFUSE_AFTER,
+            "silent_for": round(silent, 1),
+            "waiting": [
+                {"command": req.label, "sender": req.sender,
+                 "waiting_for": round(now - req.created, 1)}
+                for req in self.pending_requests.values()
+                if req.rpc_method in COMMAND_METHODS
+            ]
+        }
+
+    async def handle_waiting_request(self, web_request: WebRequest
+                                     ) -> Dict[str, Any]:
+        return self.waiting_status()
+
+    def _waiting_labels(self) -> str:
+        return "; ".join(
+            item["command"] for item in self.waiting_status()["waiting"])
+
+    def _publish_waiting(self) -> None:
+        self.server.send_event(
+            "klippy_connection:waiting_changed", self.waiting_status())
+
+    def _tell(self, message: str) -> None:
+        # Every client's console, which is kept across a reload.
+        logging.info(message)
+        self.server.send_event("server:gcode_response", message)
 
     async def _request_subscripton(self, web_request: WebRequest) -> Dict[str, Any]:
         async with self.subscription_lock:
@@ -836,8 +995,14 @@ class KlippyConnection:
             args = {"start_by": time.monotonic() + START_TIME, **args}
         # Create a base klippy request
         base_request = KlippyRequest(rpc_method, args)
+        listed = rpc_method in COMMAND_METHODS
+        if listed:
+            base_request.label = command_label(rpc_method, args)
+            base_request.sender = _sender_of(web_request)
         self.pending_requests[base_request.id] = base_request
         self.event_loop.register_callback(self._write_request, base_request)
+        if listed and self._warned:
+            self._publish_waiting()
         try:
             return await base_request.wait(timeout)
         except ServerError:
@@ -851,6 +1016,8 @@ class KlippyConnection:
                 self._abandoned[base_request.id] = True
                 if len(self._abandoned) > MAX_ABANDONED:
                     del self._abandoned[next(iter(self._abandoned))]
+            if listed and self._warned:
+                self._publish_waiting()
 
     def remove_subscription(self, conn: APITransport) -> None:
         self.subscriptions.pop(conn, None)
@@ -909,9 +1076,22 @@ class KlippyConnection:
         self._methods_registered = False
         self._state = KlippyState.DISCONNECTED
         self._state.set_message("Klippy Disconnected")
+        # MUON, KAN-2304: a command that was sent may have run
+        was_warned = self._warned
+        labels = self._waiting_labels()
+        if was_warned and labels:
+            self._tell("!! The printer disconnected. These may or may not "
+                       f"have run: {labels}")
         for request in self.pending_requests.values():
-            request.set_exception(ServerError("Klippy Disconnected", 503))
+            message = "Klippy Disconnected"
+            if request.rpc_method in COMMAND_METHODS:
+                message += ": the command may or may not have run"
+            request.set_exception(ServerError(message, 503))
         self.pending_requests = {}
+        self._probe = None
+        self._warned = self._refusing = False
+        if was_warned:
+            self._publish_waiting()
         self._abandoned.clear()
         self.subscriptions = {}
         self.subscription_cache.clear()
@@ -931,6 +1111,8 @@ class KlippyConnection:
                 self.connection_mutex.release()
             return
         self.closing = True
+        if self._watch_task is not None:
+            self._watch_task.cancel()
         if (
             self.connection_task is not None and
             not self.connection_task.done()
@@ -947,6 +1129,14 @@ class KlippyConnection:
                 await self._on_connection_closed()
         self.closing = False
 
+def _sender_of(web_request: WebRequest) -> str:
+    get_connection = getattr(web_request, "get_client_connection", None)
+    conn = get_connection() if get_connection is not None else None
+    if conn is not None:
+        return str(conn.client_data.get("name") or "websocket")
+    transport = getattr(web_request, "transport", None)
+    return "http" if transport is None else "moonraker"
+
 # Basic KlippyRequest class, easily converted to dict for json encoding
 class KlippyRequest:
     # Never reused, so a late answer cannot be taken for a newer request's.
@@ -958,6 +1148,9 @@ class KlippyRequest:
         self.rpc_method = rpc_method
         self.params = params
         self._fut = asyncio.get_running_loop().create_future()
+        self.created = time.monotonic()
+        self.label = ""
+        self.sender = ""
 
     # Requests with no timeout that are waiting on Klippy, per method, and
     # when each method last logged. A Klippy that is connected but not
@@ -1017,6 +1210,14 @@ class KlippyRequest:
                 else:
                     cls._pending_counts.pop(method, None)
                     cls._pending_last_log.pop(method, None)
+
+    def done(self) -> bool:
+        return self._fut.done()
+
+    def ignore_outcome(self) -> None:
+        """For a request that nothing awaits."""
+        self._fut.add_done_callback(
+            lambda fut: fut.cancelled() or fut.exception())
 
     def timed_out(self) -> bool:
         return self._fut.cancelled()
