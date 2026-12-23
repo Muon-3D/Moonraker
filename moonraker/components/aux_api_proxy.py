@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlencode
 from tornado.httpclient import HTTPClientError
 
 from .. import muon_access_policy as policy
+from .. import muon_floor
 from ..common import TransportType
 from ..utils import ServerError
 from ..utils import redact
@@ -238,6 +239,13 @@ FRIENDLY_NAME_KEY = "friendly_name"
 MAX_NAME_LENGTH = 32
 
 # ──────────────────────────────────────────────────────────────────────────
+
+# KAN-12440: what a caller on the network who is not signed in is told of GET
+# /server/muon/identity: which printer this is, and nothing about its state.
+SIGNED_OUT_IDENTITY_FIELDS = (
+    "name", "source", "derived_name", "suffix", "display", "endpoint_id",
+    "fingerprint",
+)
 
 
 class AuxAutoProxy:
@@ -594,7 +602,15 @@ class AuxAutoProxy:
 
     # ---------- the printer's name (ID-2/ID-3/ID-4) ---------------------
     async def _identity_handler(self, webreq):
-        return await self.get_identity()
+        identity = await self.get_identity()
+        # authorization lets such a caller this far with no user at all
+        ip = getattr(webreq, "ip_addr", None)
+        if (
+            ip is None or muon_floor.local_address(ip)
+            or webreq.get_current_user() is not None
+        ):
+            return identity
+        return {key: identity[key] for key in SIGNED_OUT_IDENTITY_FIELDS}
 
     async def get_identity(self) -> Dict[str, Any]:
         """ID-2/ID-3/ID-4: what this printer is called, and what it is.

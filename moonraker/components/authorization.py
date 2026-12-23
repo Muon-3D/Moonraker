@@ -93,6 +93,9 @@ PASSWORD_GUEST_CALLS = frozenset((
 # switched "Anyone nearby can emergency-stop" off. muon-link publishes the
 # switch in this file.
 NEARBY_STOP_REQUEST = ("/printer/emergency_stop", "POST")
+# And the one read such a caller may always make, to find out which printer it
+# is. aux_api_proxy answers nobody signed in with the name and identity only.
+NEARBY_IDENTITY_REQUEST = ("/server/muon/identity", "GET")
 NEARBY_ESTOP_PATH = "/run/muon-link/nearby_estop"
 # muon_gateway token levels above a signed-out guest. No level at all, or one
 # this module does not know, is a signed-out guest (KAN-877).
@@ -1169,11 +1172,16 @@ class Authorization:
         except OSError:
             return True
 
-    async def _nearby_stop_allowed(self, request: HTTPServerRequest) -> bool:
+    async def _nearby_request_allowed(self, request: HTTPServerRequest) -> bool:
+        what = (self._endpoint_of(request), request.method)
+        if what == NEARBY_STOP_REQUEST:
+            return (
+                await self._from_own_network(request)
+                and self._nearby_estop_on()
+            )
         return (
-            (self._endpoint_of(request), request.method) == NEARBY_STOP_REQUEST
+            what == NEARBY_IDENTITY_REQUEST
             and await self._from_own_network(request)
-            and self._nearby_estop_on()
         )
 
     async def authenticate_request(
@@ -1184,7 +1192,9 @@ class Authorization:
         except HTTPError as e:
             # Whatever the reason for refusing, a nearby stop goes through,
             # as nobody: a lapsed sign-in does not stand in its way either.
-            if e.status_code == 401 and await self._nearby_stop_allowed(request):
+            # So does a nearby read of the printer's identity.
+            if (e.status_code == 401
+                    and await self._nearby_request_allowed(request)):
                 return None
             raise
 

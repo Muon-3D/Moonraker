@@ -22,6 +22,7 @@ from tornado.web import HTTPError
 
 from moonraker.common import APIDefinition
 from moonraker.components import application
+from moonraker.components.aux_api_proxy import AuxAutoProxy
 from moonraker.utils.exceptions import ServerError
 
 from test_muon_panel_login import _authorization, _run
@@ -45,7 +46,7 @@ def _printer(switch: Any, password: bool = True) -> Any:
 
 def _send(
     auth: Any, path: str, verb: str, ip: str,
-    headers: Optional[Dict[str, str]] = None
+    headers: Optional[Dict[str, str]] = None, extra: Any = None
 ) -> Any:
     reached = []
 
@@ -65,6 +66,10 @@ def _send(
             APIDefinition.create(
                 "gcode/script", ["GET", "POST"], callback, is_remote=True),
         ]
+        if extra is not None:
+            endpoint, proxy = extra
+            definitions.append(APIDefinition.create(
+                endpoint, ["GET"], proxy._identity_handler))
         app = tornado.web.Application(
             [(d.http_path, application.DynamicRequestHandler,
               {"api_definition": d}) for d in definitions],
@@ -155,7 +160,7 @@ def test_only_a_proxy_on_the_printer_names_the_caller(
         query_arguments={}, arguments={},
         connection=SimpleNamespace(
             context=SimpleNamespace(_orig_remote_ip=peer)))
-    assert _run(auth._nearby_stop_allowed(request)) is allowed
+    assert _run(auth._nearby_request_allowed(request)) is allowed
     if not allowed and ipaddress.ip_address(claimed).is_global:
         with pytest.raises(HTTPError):
             _run(auth.authenticate_request(request))
@@ -192,3 +197,81 @@ def test_a_lapsed_sign_in_does_not_stand_in_the_way(tmp_path: Any) -> None:
     auth = _printer(_switch(tmp_path, None))
     headers = {"Authorization": "Bearer not.a.token"}
     assert _send(auth, STOP, "POST", LAN, headers)[0] == 200
+
+
+IDENTITY = "/server/muon/identity"
+IDENTITY_FIELDS = {
+    "name", "source", "derived_name", "suffix", "display", "endpoint_id",
+    "fingerprint",
+}
+
+
+def _read_identity(
+    auth: Any, ip: str, headers: Optional[Dict[str, str]] = None,
+    path: str = IDENTITY, verb: str = "GET"
+) -> Any:
+    """The real identity handler over a stand-in Aux API and database."""
+    async def get(_: str) -> Dict[str, Any]:
+        return {"name": "brave otter", "suffix": "1a2b", "ssid": "muon-1a2b",
+                "endpoint_id": "e" * 8, "fingerprint": "f" * 8}
+
+    async def get_item(*_: Any) -> None:
+        return None
+
+    proxy = AuxAutoProxy.__new__(AuxAutoProxy)
+    proxy.server = SimpleNamespace(  # type: ignore
+        lookup_component=lambda n, d=None: d, error=ServerError)
+    proxy.database = SimpleNamespace(get_item=get_item)  # type: ignore
+    proxy._get_or_unavailable = get  # type: ignore
+    return _send(auth, path, verb, ip, headers, (IDENTITY, proxy))
+
+
+def test_nearby_callers_read_which_printer_it_is(tmp_path: Any) -> None:
+    # the stop switch has no say here
+    auth = _printer(_switch(tmp_path, b"off\n"))
+    code, body, _ = _read_identity(auth, LAN)
+    assert code == 200
+    assert set(json.loads(body)["result"]) == IDENTITY_FIELDS
+
+
+def test_the_signed_in_and_the_printer_itself_read_it_all(tmp_path: Any) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    code, body, _ = _read_identity(auth, "127.0.0.1")
+    assert code == 200
+    assert set(json.loads(body)["result"]) > IDENTITY_FIELDS | {
+        "ssid", "setup"}
+    auth = _printer(_switch(tmp_path, None), password=False)
+    code, body, _ = _read_identity(auth, LAN)
+    assert "entry" in json.loads(body)["result"]
+
+
+@pytest.mark.parametrize("ip,headers", [
+    (OUTSIDE, None),
+    (GATEWAY, None),
+    (LAN, {"Origin": "http://example.com"}),
+])
+def test_identity_stays_closed_to_others(
+    tmp_path: Any, ip: str, headers: Any
+) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    assert _read_identity(auth, ip, headers)[0] == 401
+
+
+@pytest.mark.parametrize("path,verb", [
+    (IDENTITY, "POST"),
+    ("/server/muon/identity/name", "POST"),
+    ("/server/muon/link", "GET"),
+    ("/server/muon/setup", "GET"),
+])
+def test_other_muon_requests_are_unchanged(
+    tmp_path: Any, path: str, verb: str
+) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    request = SimpleNamespace(
+        method=verb, path=path, remote_ip=LAN, headers={},
+        query_arguments={}, arguments={},
+        connection=SimpleNamespace(
+            context=SimpleNamespace(_orig_remote_ip="127.0.0.1")))
+    with pytest.raises(HTTPError) as err:
+        _run(auth.authenticate_request(request))
+    assert err.value.status_code == 401
