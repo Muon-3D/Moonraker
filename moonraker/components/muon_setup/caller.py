@@ -229,9 +229,31 @@ def without_owner_account(state: Any) -> Any:
     return dict(state, steps=dict(steps, remote=step))  # type: ignore[arg-type]
 
 
+#: KAN-13115: `live` -- what the person setting up types and picks -- is for
+#: the printer's own screen.
+LIVE_READERS = PANEL_ONLY
+
+
+class LiveState(dict):  # type: ignore[type-arg]
+    """A state in which only `live` changed: nothing new for anybody but
+    LIVE_READERS."""
+
+
+def without_live(state: Any) -> Any:
+    """`state` with `live` empty. Never changes `state`."""
+    if not isinstance(state, dict) or state.get("live") is None:
+        return state
+    return dict(state, live=None)
+
+
 def answer_for(result: Any, webreq: WebRequest) -> Any:
     """A muon_setup answer, a state or an envelope around one, shaped for
     this caller."""
+    if caller_kind(webreq) not in LIVE_READERS and isinstance(result, dict):
+        if isinstance(result.get("state"), dict):
+            result = dict(result, state=without_live(result["state"]))
+        else:
+            result = without_live(result)
     if muon_access_policy.caller_sees_owner_contact(
         webreq.get_subscribable(), webreq.get_ip_address(),
         webreq.get_current_user(),
@@ -258,7 +280,12 @@ def filter_changed_notification(data: Any, connection: Any) -> Any:
         return data
     complete = state.get("state") not in ("new", "in_progress")
     trimmed = state
-    if withholds_link_secrets(connection_kind(connection), complete):
+    kind = connection_kind(connection)
+    if kind not in LIVE_READERS:
+        if isinstance(state, LiveState):
+            return None
+        trimmed = without_live(trimmed)
+    if withholds_link_secrets(kind, complete):
         trimmed = without_link_secrets(trimmed)
     if not muon_access_policy.caller_sees_owner_contact(
         connection, getattr(connection, "ip_addr", None),

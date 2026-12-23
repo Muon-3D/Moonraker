@@ -12,6 +12,7 @@
 #     (07 S2), which the field list above does not cover.
 #   * reentry_token -- the token that lets a phone back into setup.
 #   * driver_token -- says which device sets the printer up (KAN-13115).
+#   * live -- what somebody setting it up is typing (KAN-13115).
 #
 # Matched by field name, case-insensitively, at any depth.
 
@@ -22,7 +23,8 @@ from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 SENSITIVE_FIELDS = frozenset(
-    ("signer_name", "password", "key", "psk", "reentry_token", "driver_token"))
+    ("signer_name", "password", "key", "psk", "reentry_token", "driver_token",
+     "live"))
 REDACTED = "<redacted>"
 
 

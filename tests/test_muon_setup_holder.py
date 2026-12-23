@@ -822,6 +822,204 @@ def test_a_new_holder_lights_the_printer_once_and_a_renewal_does_not():
 
 
 # --------------------------------------------------------------------------
+# What the phone is doing, live on the printer's screen
+# --------------------------------------------------------------------------
+
+async def live(h: Harness, token: Optional[str], value: Any,
+               kind: str = "bluetooth") -> Dict[str, Any]:
+    args: Dict[str, Any] = {"live": value}
+    if token is not None:
+        args["driver_token"] = token
+    return await h.post("/driver/live", args, kind=kind)
+
+
+class Listener:
+    """A websocket connection, for the notification filter."""
+
+    def __init__(self, kind: str) -> None:
+        made = request(kind, "/websocket")
+        self.ip_addr = made.get_ip_address()
+        self.user_info = made.get_current_user()
+
+    def hears(self, h: Harness) -> List[Dict[str, Any]]:
+        heard = [policy.filter_notification("muon_setup_changed", [s], self)
+                 for s in h.server.changes()]
+        return [data[0] for data in heard if data is not None]
+
+
+def test_the_printer_shows_what_the_phone_types_at_once():
+    async def go():
+        h = await printer(network={"status": "skipped"})
+        token = (await claim(h, IPHONE))["driver_token"]
+        rev = h.doc["rev"]
+        h.server.events.clear()
+        for text in ("J", "Ja", "Jac"):
+            answer = await live(
+                h, token, {"step": "name", "field": "name", "text": text})
+            assert answer == {"ok": True, "error": None}
+            h.clock.now += 0.2
+        screen = Listener("panel")
+        assert [s["live"]["text"] for s in screen.hears(h)] == [
+            "J", "Ja", "Jac"]
+        assert (await h.get())["live"] == {
+            "step": "name", "field": "name", "text": "Jac", "length": None,
+            "choice": None}
+        # Nobody else is told anything, and everybody else reads nothing.
+        for kind in ("lan", "hotspot", "remote", "bluetooth"):
+            assert Listener(kind).hears(h) == []
+            assert (await h.get(kind=kind))["live"] is None
+        assert (await claim(h, IPHONE, token=token))["state"]["live"] is None
+        assert h.doc["rev"] == rev
+        assert "Jac\"" not in json.dumps(h.db.namespaces)
+    run(go())
+
+
+def test_fast_typing_is_bundled_and_the_last_letter_is_always_shown():
+    async def go():
+        h = await printer()
+        h.setup.holder.clock = time.monotonic
+        token = (await claim(h, IPHONE))["driver_token"]
+        h.server.events.clear()
+        for length in range(1, 21):
+            await live(h, token, {
+                "step": "network", "field": "password", "length": length})
+        await asyncio.sleep(0.2)
+        shown = [s["live"]["length"] for s in Listener("panel").hears(h)]
+        assert shown[0] == 1 and shown[-1] == 20 and len(shown) <= 4
+    run(go())
+
+
+def test_a_password_is_never_taken_only_its_length(caplog):
+    caplog.set_level(logging.DEBUG)
+
+    async def go():
+        h = await printer()
+        token = (await claim(h, IPHONE))["driver_token"]
+        with pytest.raises(ServerError) as refused:
+            await live(h, token, {
+                "step": "network", "field": "password", "text": PSK})
+        assert refused.value.status_code == 400
+        assert PSK not in str(refused.value)
+        assert (await h.get())["live"] is None
+        await live(h, token, {"step": "network", "field": "password",
+                              "length": 21, "choice": "Home"})
+        shown = (await h.get())["live"]
+        assert shown["length"] == 21 and shown["text"] is None
+        assert shown["choice"] == "Home"
+        assert PSK not in json.dumps(h.server.events, default=str)
+    run(go())
+    assert PSK not in caplog.text
+    assert "Jack" not in str(redact.redact(
+        {"live": {"field": "name", "text": "Jack"}}))
+
+
+@pytest.mark.parametrize("value", [
+    "typing", {"step": "printing"}, {"field": "name"},
+    {"step": "name", "field": "psk", "text": "x"},
+    {"step": "name", "field": "name", "text": "x" * 33},
+    {"step": "name", "field": "name", "text": 5},
+    {"step": "network", "field": "password"},
+    {"step": "network", "field": "password", "length": 65},
+    {"step": "network", "field": "password", "length": True},
+    {"step": "network", "choice": "x" * 65},
+])
+def test_live_takes_nothing_else(value):
+    with pytest.raises(ServerError) as refused:
+        holder_mod.clean_live(value)
+    assert refused.value.status_code == 400
+
+
+def test_live_text_cannot_turn_the_screen_around():
+    shown = holder_mod.clean_live({
+        "step": "network", "field": "network", "text": "a\u202eb\nc",
+        "choice": "Caf\u00e9\u0007"})
+    assert shown["text"] == "abc" and shown["choice"] == "Caf\u00e9"
+
+
+def test_only_the_holder_shows_anything():
+    async def go():
+        h = await printer()
+        page = {"step": "network"}
+        assert code(await live(h, None, page)) == "held"
+        token = (await claim(h, IPHONE))["driver_token"]
+        assert code(await live(h, None, page, kind="lan")) == "held"
+        assert code(await live(h, "0" * 32, page)) == "held"
+        assert (await h.get())["live"] is None
+        assert (await live(h, token, page, kind="lan"))["ok"]
+    run(go())
+
+
+@pytest.mark.parametrize("ending", [
+    "write", "press", "release", "quiet", "turned away", "continue here",
+    "finish", "closed"])
+def test_what_the_phone_shows_is_gone_when_the_step_ends(ending):
+    async def go():
+        h = await printer()
+        token = (await claim(h, IPHONE))["driver_token"]
+        await live(h, token, {"step": "network", "choice": "Home"})
+        assert (await h.get())["live"]["choice"] == "Home"
+        mine = {"driver_token": token}
+        if ending == "write":
+            await skip_network(h, token)
+        elif ending == "press":
+            await skip_network(h, kind="panel")
+        elif ending == "release":
+            await h.post("/driver/release", mine, kind="bluetooth")
+        elif ending == "quiet":
+            h.clock.now += 31
+        elif ending == "turned away":
+            await h.post("/driver/turn_away", {})
+        elif ending == "continue here":
+            await h.post("/driver", {"kind": "panel", "client_id": "s"})
+        elif ending == "finish":
+            await h.post("/finish", dict(mine, rev=h.doc["rev"]),
+                         kind="bluetooth")
+            await h.setup.drain()
+        else:
+            await live(h, token, None)
+        assert (await h.get())["live"] is None
+    run(go())
+
+
+# --------------------------------------------------------------------------
+# An account without a number to read or type
+# --------------------------------------------------------------------------
+
+LINK_CODE = {"phase": "code", "code": "482913", "expires_at": 4102444800,
+             "url": "https://control.muon3d.com/link?code=482913"}
+
+
+@pytest.mark.parametrize("finished, kind", [
+    (False, "bluetooth"), (False, "hotspot"), (False, "lan"), (True, "lan")])
+def test_the_phone_gets_the_code_itself_and_only_a_press_links(finished, kind):
+    async def go():
+        link = FakeMuonLink()
+        h = await printer(
+            link=link, network={"status": "done", "internet": True},
+            name={"status": "done"}, update={"status": "hidden"})
+        h.setup._live["clock"]["synced"] = True
+        token = (await claim(h, IPHONE, kind=kind))["driver_token"]
+        mine = {"driver_token": token}
+        if finished:
+            await h.post("/finish", dict(mine, rev=h.doc["rev"]), kind=kind)
+        link.last = {"phase": "offer"}
+        link.queue = [LINK_CODE]
+
+        async def start() -> Dict[str, Any]:
+            return dict(LINK_CODE)
+        link.start = start  # type: ignore[method-assign]
+        asked = await h.post(
+            "/remote", dict(mine, rev=h.doc["rev"], mode="cloud"), kind=kind)
+        assert asked["ok"], asked["error"]
+        state = await h.get(kind=kind)
+        assert state["steps"]["remote"]["link"]["code"] == "482913"
+        assert state["steps"]["remote"]["status"] == "pending"
+        # No route of setup confirms the link: that is a press at the printer.
+        assert not [path for path in h.server.endpoints if "confirm" in path]
+    run(go())
+
+
+# --------------------------------------------------------------------------
 # The emergency stop, and what must stay secret
 # --------------------------------------------------------------------------
 

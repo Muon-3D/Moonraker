@@ -28,6 +28,7 @@ from typing import (
 )
 
 from . import caller, model
+from ...utils.exceptions import ServerError
 
 if TYPE_CHECKING:
     from . import MuonSetup
@@ -46,6 +47,15 @@ ASK_PAUSE = 60.0
 SHOW_SECONDS = 10.0
 #: How many turned-away devices are remembered. The oldest go first.
 AWAY_MAX = 8
+
+#: `live`: what the holder's page shows right now. A name and a network name
+#: have 32 characters at most, a Wi-Fi password 64.
+LIVE_FIELDS = ("name", "network", "password")
+LIVE_TEXT_MAX = 32
+LIVE_CHOICE_MAX = 64
+LIVE_LENGTH_MAX = 64
+#: At most one announcement in this time; the last one always goes out.
+LIVE_GAP = 0.1
 
 _TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -81,6 +91,50 @@ def clean_person(value: Any) -> Optional[str]:
     if all(ch in " '-" or unicodedata.category(ch)[0] in "LM" for ch in name):
         return name
     return None
+
+
+def _shown_text(value: Any, limit: int, what: str) -> Optional[str]:
+    """Text for the screen, without control and direction characters."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > limit:
+        raise ServerError(
+            f"muon_setup: '{what}' must be text of at most {limit} characters",
+            400)
+    return "".join(
+        ch for ch in value if unicodedata.category(ch)[0] != "C")
+
+
+def clean_live(value: Any) -> Optional[Dict[str, Any]]:
+    """`live` as a client sends it, checked. No message repeats a value."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ServerError("muon_setup: 'live' must be an object or null", 400)
+    step, field = value.get("step"), value.get("field")
+    text, length = value.get("text"), value.get("length")
+    if step not in model.STEP_ORDER:
+        raise ServerError("muon_setup: 'step' is not a setup step", 400)
+    if field is not None and field not in LIVE_FIELDS:
+        raise ServerError(
+            "muon_setup: 'field' must be one of " + ", ".join(LIVE_FIELDS), 400)
+    if field == "password":
+        if text is not None:
+            raise ServerError(
+                "muon_setup: a password is not sent here, only its length", 400)
+        if isinstance(length, bool) or not isinstance(length, int) or not (
+            0 <= length <= LIVE_LENGTH_MAX
+        ):
+            raise ServerError(
+                f"muon_setup: 'length' must be 0 to {LIVE_LENGTH_MAX}", 400)
+    else:
+        length = None
+    return {
+        "step": step, "field": field,
+        "text": _shown_text(text, LIVE_TEXT_MAX, "text") if field else None,
+        "length": length,
+        "choice": _shown_text(value.get("choice"), LIVE_CHOICE_MAX, "choice"),
+    }
 
 
 def digest(token: Any) -> Optional[str]:
@@ -176,6 +230,9 @@ class Holder:
         self._pause_until = 0.0
         self._unanswered: Optional[Dict[str, Any]] = None
         self._show_until = 0.0
+        #: What the holder's page shows. Only ever here: not in the document.
+        self._live: Optional[Dict[str, Any]] = None
+        self._live_sent = float("-inf")
         self._timers: Dict[str, asyncio.TimerHandle] = {}
 
     # ------------------------------------------------------------------
@@ -248,6 +305,10 @@ class Holder:
                 for gone in record["away"]],
             "show": showing,
             "can_turn_away": self.can_turn_away(doc),
+            # For the printer's own screen; caller.py takes it out for
+            # everybody else.
+            "live": (dict(self._live) if self._live is not None
+                     and not complete and self.live(doc) else None),
         }
 
     @staticmethod
@@ -294,6 +355,7 @@ class Holder:
         """A write by this device went through (01 §3): keep or change the
         driver. A press at the printer for one step leaves the holder be."""
         doc = self._doc()
+        self._live = None  # That page is done.
         surface = caller.SURFACE_FOR_KIND.get(device.kind)
         if surface is None or doc["state"] == "complete":
             return
@@ -444,6 +506,34 @@ class Holder:
         return Claim(self._ask_error(self._ask), new_token, changed=True)
 
     # ------------------------------------------------------------------
+    # POST .../driver/live
+    # ------------------------------------------------------------------
+
+    def show_live(self, device: Device,
+                  value: Optional[Dict[str, Any]]) -> Optional[Error]:
+        """What the holder's page shows now. It also counts as a renewal."""
+        doc = self._doc()
+        error = self.refusal(device)
+        if error is not None:
+            return error
+        if not self._is_holder(device):
+            return self._held(doc)
+        self._renew(doc["driver"], time.time())
+        if value != self._live:
+            self._live = value
+            wait = self._live_sent + LIVE_GAP - self.clock()
+            if wait <= 0:
+                self._send_live()
+            elif "live" not in self._timers:
+                self._arm("live", wait, self._send_live)
+        return None
+
+    def _send_live(self) -> None:
+        self._timers.pop("live", None)
+        self._live_sent = self.clock()
+        self.setup.notify_live()
+
+    # ------------------------------------------------------------------
     # At the printer
     # ------------------------------------------------------------------
 
@@ -492,7 +582,7 @@ class Holder:
         self._end_question()
         doc["driver"] = None
         record.update(token=None, surface=None, last=None, ask_first=True)
-        self._renewed = None
+        self._renewed = self._live = None
 
     def _add_away(self, entry: Dict[str, Any]) -> None:
         record = access(self._doc())
@@ -517,7 +607,7 @@ class Holder:
         if all(step["status"] in (model.PENDING, model.HIDDEN)
                for name, step in doc["steps"].items() if name != "language"):
             record["last"] = None  # It changed nothing, so nothing to undo.
-        self._renewed = None
+        self._renewed = self._live = None
         return None
 
     def finished(self) -> None:
@@ -526,7 +616,7 @@ class Holder:
         doc = self._doc()
         self._end_question()
         self._pause_until = self._show_until = 0.0
-        self._unanswered = None
+        self._unanswered = self._live = None
         doc["driver"] = None
         access(doc).update(token=None, surface=None, ask_first=False,
                            away=[], allowed=[])
@@ -535,7 +625,7 @@ class Holder:
         """The document was replaced (a setup reset)."""
         self._end_question()
         self._pause_until = self._show_until = 0.0
-        self._unanswered = None
+        self._unanswered = self._live = None
         self._renewed = None
 
     # ------------------------------------------------------------------
@@ -581,6 +671,7 @@ class Holder:
             "device": None if surface == "panel" else device.device,
             "person": None if surface == "panel" else device.person,
         }
+        self._live = None
         self._renewed = self.clock()
         self._arm("lapse", self.setup.driver_lease + 0.5, self._on_lapse)
 

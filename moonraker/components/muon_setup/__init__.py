@@ -308,6 +308,7 @@ class MuonSetup:
         reg("/server/muon/setup/driver/turn_away", ["POST"],
             self._handle_turn_away)
         reg("/server/muon/setup/driver/answer", ["POST"], self._handle_answer)
+        reg("/server/muon/setup/driver/live", ["POST"], self._handle_live)
         reg("/server/muon/setup/show", ["POST"], self._handle_show)
         reg("/server/muon/setup/goto", ["POST"], self._handle_goto)
         reg("/server/muon/setup/skip", ["POST"], self._handle_skip)
@@ -674,13 +675,19 @@ class MuonSetup:
         public["capabilities"] = dict(live["capabilities"])
         # Key order as in 02 §6, for anyone reading a dump.
         order = ("version", "rev", "state", "cursor", "driver", "ask_first",
-                 "ask", "turned_away", "show", "can_turn_away", "nearby", "op",
+                 "ask", "turned_away", "show", "can_turn_away", "live",
+                 "nearby", "op",
                  "printer", "hotspot", "clock", "region", "capabilities",
                  "card_dismissed", "steps")
         return {k: public[k] for k in order if k in public}
 
     def _notify(self) -> None:
         self.server.send_event("muon_setup:muon_setup_changed", self.public_state())
+
+    def notify_live(self) -> None:
+        """Only `live` changed: for the printer's own screen."""
+        self.server.send_event(
+            "muon_setup:muon_setup_changed", caller.LiveState(self.public_state()))
 
     async def _persist(self) -> None:
         assert self.doc is not None
@@ -1102,6 +1109,23 @@ class MuonSetup:
                 raise ServerError("muon_setup: 'allow' must be true or false", 400)
             return self.holder.answer(args.get("id"), allow, time.time())
         return await self._setup_write(webreq, caller.PANEL_ONLY, change)
+
+    async def _handle_live(self, webreq: WebRequest) -> Dict[str, Any]:
+        """What the holder's page shows right now, for the printer's screen.
+        Comes several times a second, so it waits for nothing, changes no
+        `rev`, saves nothing, and answers without the state."""
+        kind = self.begin(webreq)
+        value = holder.clean_live(webreq.get_args().get("live"))
+        if self.doc is None or self.read_only_version is not None:
+            return self.envelope(model.error(
+                "aux_unavailable", "setup state is not ready yet"))
+        if self.doc["state"] == "complete":
+            return self.envelope(model.error(
+                "invalid_step", "setup is complete"))
+        error = self.holder.show_live(self.device(webreq, kind), value)
+        if error is not None:
+            return self.envelope(error)
+        return {"ok": True, "error": None}
 
     async def _handle_show(self, webreq: WebRequest) -> Dict[str, Any]:
         """Show me which one: the lights, and the name on the screen."""
