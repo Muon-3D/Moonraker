@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -27,9 +28,13 @@ REDACTED = "<redacted>"
 # Query-string parameters (HTTP access log, Aux API proxy URL, KAN-9410). A
 # URL is logged whole, so this list is wider than the body fields above: a
 # name is sensitive when it is one of these, or ends in "_" plus one of
-# these (api_key, access_token, keyboard_text), in any case.
-QUERY_FIELDS = SENSITIVE_FIELDS | frozenset(
-    ("password", "psk", "passphrase", "secret", "token", "key", "text"))
+# these (api_key, access_token, keyboard_text). Any case; camelCase and "-"
+# count as "_" (accessToken, X-Api-Key).
+QUERY_FIELDS = SENSITIVE_FIELDS | frozenset((
+    "password", "psk", "passphrase", "secret", "token", "key", "text",
+    "apikey", "accesstoken", "refreshtoken", "authtoken"))
+# Here `key` is only the name of a database entry, which support needs.
+PLAIN_KEY_PATH = "/server/database/item"
 
 
 def is_sensitive(name: Any) -> bool:
@@ -39,7 +44,8 @@ def is_sensitive(name: Any) -> bool:
 def is_sensitive_query_name(name: Any) -> bool:
     if not isinstance(name, str):
         return False
-    lowered = name.lower()
+    lowered = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+    lowered = lowered.replace("-", "_").lower()
     return lowered in QUERY_FIELDS or any(
         lowered.endswith("_" + field) for field in QUERY_FIELDS)
 
@@ -79,8 +85,10 @@ def redact_url(url: str) -> str:
     parts = urlsplit(url)
     if not parts.query:
         return url
+    plain = "key" if parts.path.rstrip("/").endswith(PLAIN_KEY_PATH) else None
     query = [
-        (name, REDACTED if is_sensitive_query_name(name) else value)
+        (name, REDACTED
+         if name != plain and is_sensitive_query_name(name) else value)
         for name, value in parse_qsl(parts.query, keep_blank_values=True)
     ]
     return urlunsplit(parts._replace(query=urlencode(query, safe="<>")))
