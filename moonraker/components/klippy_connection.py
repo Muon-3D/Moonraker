@@ -171,6 +171,8 @@ class KlippyConnection:
         self.pending_requests: Dict[int, KlippyRequest] = {}
         # MUON: set by muon_restart while the printer is about to restart
         self.restart_hold: bool = False
+        #: MUON: an emergency stop went through during this hold.
+        self.stopped_while_held: bool = False
         self._abandoned: Dict[int, bool] = {}
         self._waiting: Dict[str, int] = {}
         self._last_limit_log: Dict[str, float] = {}
@@ -688,7 +690,7 @@ class KlippyConnection:
         # MUON: before anything that waits, so that a refusal and the
         # emergency stop never do.
         if self.restart_hold:
-            params = while_held(rpc_method, web_request.get_args())
+            params = self.pass_held(rpc_method, web_request.get_args())
             if params is None:
                 raise ServerError(HELD_MESSAGE, 503)
             web_request.get_args().update(params)
@@ -702,6 +704,16 @@ class KlippyConnection:
                     self.server.send_event(
                         "klippy_connection:gcode_received", script)
             return await self._request_standard(web_request)
+
+    def pass_held(self, rpc_method: Any, params: Any) -> Optional[Dict[str, Any]]:
+        """MUON: `while_held`, and a note when it was the emergency stop, which
+        calls the restart off (muon_restart.py)."""
+        passed = while_held(rpc_method, params)
+        if rpc_method == "emergency_stop" or (
+            passed is not None and passed.get("script") == "M112"
+        ):
+            self.stopped_while_held = True
+        return passed
 
     def has_pending_command(self) -> bool:
         """MUON: is Klipper still working on something other than a read?"""

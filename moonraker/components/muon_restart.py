@@ -24,7 +24,14 @@
 # never comes leaves a printer that works.
 #
 # What makes the printer safer always passes, held or not: the emergency stop,
-# pause, cancel, and turning a heater off (passes_hold). Reads do too.
+# pause, cancel, and turning a heater off (while_held). Reads do too. An
+# emergency stop during the hold also calls the restart off, and so does
+# anything else that stops Klipper: somebody has just said that something is
+# wrong. A restart asked for after that is a new one.
+#
+# SWITCHING IT OFF AT THE PRINTER'S OWN SCREEN is always possible. With
+# `ask_first` the screen is told when a print or a firmware flash is under way,
+# as a question to show; without it, or asked again, it is switched off.
 #
 # What was refused during the hold is not kept: nothing runs late. After the
 # restart nothing starts by itself, because the hold is refused while a print
@@ -52,9 +59,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import json
 import logging
 import math
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from .. import muon_access_policy as policy
 from .. import muon_floor
@@ -72,6 +81,7 @@ HOLD_ENDPOINT = "/server/muon/restart_hold"
 #: The Aux API's routes. Not mirrored under /server/aux.
 AUX_RESTART_PATH = "/system/restart"
 AUX_SHUTDOWN_PATH = "/system/shutdown"
+AUX_WRITING_PATH = "/system/writing"
 #: The Aux API answers after its first look: update state, then the hold. It
 #: gives up on every part of that itself, after 47 s at most.
 AUX_TIMEOUT = 60.
@@ -85,10 +95,13 @@ KLIPPER_TIMEOUT = 5.
 #: heater_temp). The M1's configuration has no such section.
 NOZZLE_LIMIT_C = 50.
 
+PRINT_OBJECTS = ("print_stats", "virtual_sdcard", "pause_resume", "m1_machine")
 PRINT_STATES_AT_REST = ("standby", "complete", "cancelled", "error")
 KLIPPER_STOPPED = ("shutdown", "error")
 AT_REST = "nothing prints, moves or is hot"
 TOOLHEAD_SILENT = "at rest, but the toolhead does not answer"
+#: What `check` says while Klipper runs. Anything else: it has stopped.
+RUNNING = (AT_REST, TOOLHEAD_SILENT)
 SERVICE_STOPPED = ("inactive", "failed")
 
 MESSAGES: Dict[str, str] = {
@@ -99,15 +112,28 @@ MESSAGES: Dict[str, str] = {
     "heating": "A heater is on. Turn it off first.",
     "cooling": "Still cooling, try again in a few minutes.",
     "starting": "The printer is still starting. Try again in a minute.",
+    "stopped": "The printer has just been stopped, so it stays on. "
+               "Try again if you still want to.",
     "unknown": "The printer can't tell whether it is at rest. "
                "Do this at the printer.",
 }
 
 
+#: For the printer's own screen, before it is switched off there.
+QUESTIONS: Dict[str, str] = {
+    "printing": "A print is running. Switch off anyway?",
+    "paused": "A print is paused. Switch off anyway?",
+    "print_waiting": "A print is waiting to start. Switch off anyway?",
+    "updating": "The printer is writing firmware or an update. Switch off anyway?",
+    "unknown": "The printer can't tell whether firmware is being written. "
+               "Switch off anyway?",
+}
+
+
 def refusal(reason: str, status: int = 409,
-            message: Optional[str] = None) -> BodyError:
+            message: Optional[str] = None, **more: Any) -> BodyError:
     text = message or MESSAGES[reason]
-    return BodyError(text, status, {"reason": reason, "message": text})
+    return BodyError(text, status, {"reason": reason, "message": text, **more})
 
 
 class _No(Exception):
@@ -182,19 +208,43 @@ def cooling_limits(settings: Dict[str, Any],
     return limits
 
 
-def caller_kind(web_request: Optional[WebRequest]) -> str:
+def _field(status: Dict[str, Any], name: str, key: str) -> Any:
+    entry = status.get(name)
+    return entry.get(key) if isinstance(entry, dict) else None
+
+
+def check_print(status: Dict[str, Any]) -> None:
+    """A _No while a print runs, is paused or waits, by PRINT_OBJECTS."""
+    # KAN-13018: there is a gate while a start or a resume waits for a missing
+    # part, or for the yes to "Is the plate empty?". A print that waits to start
+    # says "printing" already.
+    gate = _field(status, "m1_machine", "gate")
+    if isinstance(gate, dict) and gate.get("action") != "resume":
+        raise _No("print_waiting", "a print start waits")
+    state = _field(status, "print_stats", "state")
+    active = _field(status, "virtual_sdcard", "is_active")
+    if state == "paused" or _field(status, "pause_resume", "is_paused"):
+        raise _No("paused", "a print is paused")
+    if state == "printing" or active is True:
+        raise _No("printing", "a print is running")
+    if state not in PRINT_STATES_AT_REST or active is not False:
+        raise _No("unknown", f"print state {state!r}, {active!r}")
+
+
+def caller_kind(web_request: Optional[WebRequest],
+                home: policy.HomeNetwork) -> str:
     """Who asks, for the Aux API's rule: `screen` (the printer's own),
-    `owner` (an owner's device, which muon-link vouches for), `away` (anybody
-    else through muon-link) or `home` (everybody else)."""
+    `owner` (an owner's device, which muon-link vouches for), `home` (somebody
+    on one of the printer's own networks) or `away` (everybody else)."""
     if web_request is None:
         return "home"  # Klipper's remote method: a macro, not a person
-    ip_addr = web_request.get_ip_address()
     principal = policy.resolve_principal(
-        web_request.transport, ip_addr, web_request.get_current_user(),
-        policy.ENTRY_OPEN)
+        web_request.transport, web_request.get_ip_address(),
+        web_request.get_current_user(), policy.ENTRY_OPEN, home)
     if principal is None:
-        # Through muon-link without its word on who it is: the least.
-        return "away" if muon_floor._is_gateway_address(ip_addr) else "home"
+        # Through muon-link without its word on who it is, from outside the
+        # printer's networks (a forwarded port, a VPN), or with no address.
+        return "away"
     if principal.kind == "panel":
         return "screen"
     if principal.kind in ("gateway", policy.BLUETOOTH):
@@ -211,6 +261,8 @@ class MuonRestart:
         #: Counts the call-offs, so that a look still going on when one
         #: arrives does not hold the printer afterwards.
         self._called_off = 0
+        #: Klipper was running when this hold began.
+        self._klipper_ran = False
         self.server.register_endpoint(
             HOLD_ENDPOINT, RequestType.POST | RequestType.DELETE,
             self._handle_hold
@@ -220,17 +272,69 @@ class MuonRestart:
 
     async def restart(self, web_request: Optional[WebRequest] = None) -> str:
         """What /machine/reboot does."""
-        return await self._ask_aux(AUX_RESTART_PATH, caller_kind(web_request))
+        return await self._ask_aux(
+            AUX_RESTART_PATH, await self._who(web_request))
 
     async def shutdown(
         self, web_request: Optional[WebRequest] = None
     ) -> Optional[str]:
         """What /machine/shutdown does. None: go ahead at once. Somebody at the
         printer's own screen always may."""
-        kind = caller_kind(web_request)
-        if kind == "screen":
+        kind = await self._who(web_request)
+        if kind != "screen":
+            return await self._ask_aux(AUX_SHUTDOWN_PATH, kind)
+        if web_request is not None and web_request.get_boolean("ask_first", False):
+            reason = await self._under_way()
+            if reason is not None:
+                raise refusal(reason, 409, QUESTIONS[reason], ask=True)
+        return None
+
+    async def _who(self, web_request: Optional[WebRequest]) -> str:
+        return caller_kind(web_request, await self._home_network())
+
+    async def _home_network(self) -> policy.HomeNetwork:
+        """The printer's networks as they are now; the hotspot alone if they
+        cannot be read, and then nobody else is at home."""
+        machine = self.server.lookup_component("machine")
+        try:
+            answer = await machine.addr_cmd.run_with_response(log_complete=False)
+            addresses = policy.interface_addresses(json.loads(answer))
+        except Exception as err:
+            logging.info(f"[muon_restart] cannot read the interfaces: {err}")
+            return policy.HomeNetwork()
+        return policy.HomeNetwork.from_interface_addresses(addresses)
+
+    async def _under_way(self) -> Optional[str]:
+        """What is worth a question before the screen switches the printer off:
+        a print, or something being written. A Klipper that does not answer is
+        not: then the switch is what is left."""
+        try:
+            await self._check_no_print()
+        except _No as no:
+            if no.reason in ("printing", "paused", "print_waiting"):
+                return no.reason
+        return await self._is_written()
+
+    async def _check_no_print(self) -> None:
+        if not self._klippy.is_connected():
+            return
+        info = await self._ask("get_klippy_info")
+        if info.get("state") != "ready":
+            return
+        self._check_queue()
+        check_print(await self._ask(
+            "query_objects", {name: None for name in PRINT_OBJECTS}))
+
+    async def _is_written(self) -> Optional[str]:
+        aux = self.server.lookup_component("aux_api_proxy")
+        try:
+            writing = (await aux.get(AUX_WRITING_PATH))["writing"]
+        except (ServerError, KeyError, TypeError) as err:
+            logging.info(f"[muon_restart] the Aux API did not answer: {err}")
+            writing = None
+        if writing is False:
             return None
-        return await self._ask_aux(AUX_SHUTDOWN_PATH, kind)
+        return "updating" if writing is True else "unknown"
 
     async def _ask_aux(self, path: str, kind: str) -> str:
         aux = self.server.lookup_component("aux_api_proxy")
@@ -264,9 +368,14 @@ class MuonRestart:
             try:
                 if not self._klippy.restart_hold:
                     # Look before touching anything: a no costs nothing.
-                    await self.check()
+                    self._klipper_ran = await self.check() in RUNNING
+                    self._klippy.stopped_while_held = False
                 self._hold()
                 why = await self.check()
+                if self._klippy.stopped_while_held or (
+                    self._klipper_ran and why not in RUNNING
+                ):
+                    raise _No("stopped", "it was stopped during the hold")
                 if turn != self._called_off:
                     raise _No("unknown", "called off during the look")
             except _No as no:
@@ -279,7 +388,7 @@ class MuonRestart:
         return {
             "held": True,
             "seconds": HOLD_SECONDS,
-            "klipper_stopped": why not in (AT_REST, TOOLHEAD_SILENT),
+            "klipper_stopped": why not in RUNNING,
             "toolhead_silent": why == TOOLHEAD_SILENT,
         }
 
@@ -314,12 +423,15 @@ class MuonRestart:
             raise _No("starting", "Klipper is starting")
         if state != "ready":
             raise _No("unknown", f"Klipper's state is {state!r}")
-        queue: JobQueue = self.server.lookup_component("job_queue")
-        if queue.queued_jobs or queue.queue_state not in ("ready", "paused"):
-            raise _No("print_waiting", "the job queue is not empty")
+        self._check_queue()
         if self._klippy.has_pending_command():
             raise _No("moving", "Klipper has not finished a command")
         return await self._check_ready()
+
+    def _check_queue(self) -> None:
+        queue: JobQueue = self.server.lookup_component("job_queue")
+        if queue.queued_jobs or queue.queue_state not in ("ready", "paused"):
+            raise _No("print_waiting", "the job queue is not empty")
 
     def _not_connected(self) -> str:
         machine = self.server.lookup_component("machine")
@@ -352,8 +464,7 @@ class MuonRestart:
         # One last question, and only its answer is judged.
         objects: Dict[str, Optional[List[str]]] = {
             name: None for name in (
-                "print_stats", "virtual_sdcard", "idle_timeout",
-                "pause_resume", "m1_machine", *heaters, *limits)
+                *PRINT_OBJECTS, "idle_timeout", *heaters, *limits)
         }
         return self._judge(
             await self._ask("query_objects", objects), heaters, limits)
@@ -361,24 +472,8 @@ class MuonRestart:
     @staticmethod
     def _judge(status: Dict[str, Any], heaters: List[str],
                limits: Dict[str, float]) -> str:
-        def field(name: str, key: str) -> Any:
-            entry = status.get(name)
-            return entry.get(key) if isinstance(entry, dict) else None
-
-        print_state: Tuple[Any, Any] = (
-            field("print_stats", "state"), field("virtual_sdcard", "is_active"))
-        # KAN-13018: there is a gate while a start or a resume waits for a
-        # missing part, or for the yes to "Is the plate empty?". A print that
-        # waits to start says "printing" already.
-        gate = field("m1_machine", "gate")
-        if isinstance(gate, dict) and gate.get("action") != "resume":
-            raise _No("print_waiting", "a print start waits")
-        if print_state[0] == "paused" or field("pause_resume", "is_paused"):
-            raise _No("paused", "a print is paused")
-        if print_state[0] == "printing" or print_state[1] is True:
-            raise _No("printing", "a print is running")
-        if print_state[0] not in PRINT_STATES_AT_REST or print_state[1] is not False:
-            raise _No("unknown", f"print state {print_state!r}")
+        check_print(status)
+        field = functools.partial(_field, status)
         idle = field("idle_timeout", "state")
         if idle == "Printing":
             raise _No("moving", "Klipper is moving or running a command")
