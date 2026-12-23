@@ -66,7 +66,7 @@ from __future__ import annotations
 import ipaddress
 from typing import Any, Callable, Optional
 
-from .utils.exceptions import ServerError
+from .utils.exceptions import BodyError, ServerError
 
 # Endpoint prefixes denied to network callers.  Matched against the registered
 # endpoint, not against a URL, so the RPC method names derived from these
@@ -727,6 +727,9 @@ FIRST_PRESS_OPEN = frozenset((
     ("/access/oneshot_token", "GET"),
     ("/server/connection/identify", "POST"),
 ))
+#: What clients know the refusal by: `reason` beside the `error` of an HTTP
+#: answer, `error.data.reason` in JSON-RPC.
+NOBODY_PRESSED_YET = "nobody_pressed_yet"
 #: muon-link's own reads (its alerts, the entry), which are no device's.
 MUON_LINK_ITSELF = "muon-link:0"
 #: A print is started, or its start is answered.
@@ -790,10 +793,10 @@ def check_first_press(
         and getattr(user, "username", None) == MUON_LINK_ITSELF
     ):
         return
-    raise ServerError(
+    raise BodyError(
         f"'{endpoint}' is not available yet: this printer is new, and nobody "
         "has pressed its knob. Press it once at the printer.",
-        403,
+        403, {"reason": NOBODY_PRESSED_YET},
     )
 
 

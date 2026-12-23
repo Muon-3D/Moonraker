@@ -27,7 +27,7 @@ from moonraker.components.muon_link import MuonLink
 from moonraker.components.muon_setup import holder as holder_mod
 from moonraker.components.muon_setup import lights
 from moonraker.utils import redact
-from moonraker.utils.exceptions import ServerError
+from moonraker.utils.exceptions import BodyError, ServerError
 
 from muon_setup_fakes import (
     BLUETOOTH_IP, GATEWAY_IP, HOTSPOT_IP, LAN_IP, PANEL_IP, FakeConfig, FakeMuonLink,
@@ -1455,6 +1455,31 @@ def test_a_reset_printer_waits_for_a_press_again():
         await h.post("/reset", {})
         await all_ways(h)
     run(go())
+
+
+def test_clients_know_the_refusal_by_a_code_and_not_by_its_words():
+    async def go():
+        await new_printer()
+
+        async def handler(webreq: Any) -> str:
+            return "ok"
+        APIDefinition._cache.pop("gcode/script", None)
+        api = APIDefinition.create("gcode/script", ["POST"], handler,
+                                   is_remote=True)
+        try:
+            with pytest.raises(BodyError) as refused:
+                await api.request(
+                    {}, RequestType.POST, None, LAN_IP, TRUSTED)
+        finally:
+            APIDefinition._cache.pop("gcode/script", None)
+        return refused.value
+    error = run(go())
+    assert error.status_code == 403
+    assert error.body == {"reason": "nobody_pressed_yet"}
+    rpc = JsonRPC(SimpleNamespace(
+        is_debug_enabled=lambda: False, is_verbose_enabled=lambda: False))
+    answer = rpc.build_error(403, str(error), 1, error)
+    assert answer["error"]["data"] == {"reason": "nobody_pressed_yet"}
 
 
 def test_before_the_press_only_setup_is_announced():
