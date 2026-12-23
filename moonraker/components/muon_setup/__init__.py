@@ -406,7 +406,9 @@ class MuonSetup:
             return
         doc = copy.deepcopy(stored)
         changed = model.reconcile_ready_items(doc, manifest.item_ids(self.manifest))
-        changed = holder.note_stored(doc) or changed
+        # Not a change to save by itself: it comes out the same at every start
+        # until the next change saves it.
+        holder.note_stored(doc)
         op = doc.get("op")
         if op is not None:
             handler = self.boot_op_handlers.get(op.get("kind"))
@@ -697,10 +699,9 @@ class MuonSetup:
         public["region"] = copy.deepcopy(live["region"])
         public["capabilities"] = dict(live["capabilities"])
         # Key order as in 02 §6, for anyone reading a dump.
-        order = ("version", "rev", "state", "cursor", "driver", "ask_first",
-                 "ask", "turned_away", "show", "can_turn_away",
-                 "needs_press", "live",
-                 "nearby", "op",
+        order = ("version", "rev", "state", "cursor", "driver", "nearby",
+                 "ask_first", "ask", "turned_away", "show", "can_turn_away",
+                 "needs_press", "live", "op",
                  "printer", "hotspot", "clock", "region", "capabilities",
                  "card_dismissed", "steps")
         return {k: public[k] for k in order if k in public}

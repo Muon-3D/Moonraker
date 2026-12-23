@@ -926,16 +926,15 @@ def pressed(doc: Dict[str, Any]) -> bool:
     return access(doc)["pressed"] is True
 
 
-def note_stored(doc: Dict[str, Any]) -> bool:
-    """A document from a build that did not note presses: a printer that is
-    set up, or whose language was chosen at the printer, counts as pressed.
-    True when that was added."""
+def note_stored(doc: Dict[str, Any]) -> None:
+    """A document that does not say yet whether somebody has pressed: one from
+    an earlier build, or a new one. A printer that is set up, or whose
+    language was chosen at the printer, counts as pressed."""
     record = doc.get("access")
     if isinstance(record, dict) and "pressed" in record:
-        return False
+        return
     access(doc)["pressed"] = doc["state"] == "complete" or (
         doc["steps"]["language"].get("source") in ("panel", "migrated"))
-    return True
 
 
 def restart_steps(doc: Dict[str, Any], ready_item_ids: List[str]) -> None:
