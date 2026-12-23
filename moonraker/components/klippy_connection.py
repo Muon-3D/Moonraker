@@ -76,6 +76,7 @@ UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 START_TIME = 15.
 TOO_SLOW = ("Getting the file ready took too long, so the print was not "
             "started. Start it again.")
+RESTART_COMMANDS = frozenset({"RESTART", "FIRMWARE_RESTART"})
 START_COMMANDS = frozenset({
     "SDCARD_PRINT_FILE", "M24", "PRINT_START", "RESUME"})
 
@@ -716,8 +717,12 @@ class KlippyConnection:
             web_request = _with_script(web_request, script)
         sending = False
         try:
-            if any(_is_emergency_stop(klipper_line(ln)[0]) for ln in stops):
+            commands = [klipper_line(ln)[0] for ln in stops]
+            if any(map(_is_emergency_stop, commands)):
                 raise ServerError("the printer was stopped", 503)
+            # A start checked while Klipper restarts could run after it
+            if any(c.split()[0] in RESTART_COMMANDS for c in commands):
+                raise ServerError("the printer was restarted", 503)
             with self._script_slot(script_client(web_request)):
                 await self._check_start(web_request, script, starts)
                 sending = True

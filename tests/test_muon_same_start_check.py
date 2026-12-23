@@ -238,7 +238,9 @@ def test_stop_is_sent_and_refused_start_is_not(
 ) -> None:
     with pytest.raises(ServerError) as exc:
         printer.script(f"SDCARD_PRINT_FILE FILENAME=bad.gcode\n{stop} ; now")
-    reason = "the printer was stopped" if stop == "M112" else REFUSED
+    reason = {"M112": "the printer was stopped",
+              "RESTART": "the printer was restarted",
+              "FIRMWARE_RESTART": "the printer was restarted"}.get(stop, REFUSED)
     assert str(exc.value) == f"Sent: {stop}. Not sent: the print start: {reason}"
     assert _sent(printer) == [stop]
 
@@ -701,3 +703,19 @@ def test_m23_checks_the_file_m23_opens(
 ])
 def test_starts_print(script: str, starts: bool) -> None:
     assert klippy_connection.starts_print(script) is starts
+
+
+@pytest.mark.parametrize("stop", ["RESTART", "FIRMWARE_RESTART", "restart"])
+@pytest.mark.parametrize("script", [
+    "{}\nSDCARD_PRINT_FILE FILENAME=good.gcode",
+    "M23 good.gcode\nM24\n{}",
+])
+def test_no_start_is_sent_with_a_restart(
+    printer: _Printer, script: str, stop: str
+) -> None:
+    with pytest.raises(ServerError) as exc:
+        printer.script(script.format(stop))
+    assert str(exc.value) == (
+        f"Sent: {stop}. Not sent: the print start: the printer was restarted")
+    assert _sent(printer) == [stop]
+    assert printer.guard.processed == []
