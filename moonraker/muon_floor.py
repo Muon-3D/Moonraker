@@ -147,6 +147,15 @@ FLOOR_PREFIXES = (
     # environment variable staying unset is not one to leave alone on the route
     # that powers the pack down.
     "/server/aux/bms/ship",
+    # KAN-12822. Every write the new battery pack takes: settings, charging,
+    # starting the printer, taking the battery out, clearing a fault, the power
+    # policy, a firmware install, the USB-C direction and the screen's language.
+    # One prefix, so that a route added under it later is floored without an
+    # edit here. The Aux routes ship switched off until an image holds this
+    # entry. Nothing under it may take a path
+    # parameter: Moonraker reaches a parameterised Aux route through
+    # /server/aux/proxy, which this prefix does not cover.
+    "/server/aux/bms/control",
     # KAN-203, 07 S11. Throws away the owner's setup answers and puts the
     # printer back on its first-run screen. It is for development and support
     # at the machine, and no network caller has a use for it. Not justified by
@@ -202,6 +211,18 @@ BMS_TELEMETRY_LEFT_OPEN = (
     "/server/aux/bms/status",
     "/server/aux/bms/snapshot",
     "/server/aux/bms/capabilities",
+    # The reads of the new battery (KAN-12822). Its writes are all under
+    # /server/aux/bms/control, which is floored above.
+    "/server/aux/bms/overview",
+    "/server/aux/bms/cells",
+    "/server/aux/bms/health",
+    "/server/aux/bms/history",
+    "/server/aux/bms/info",
+    "/server/aux/bms/usb",
+    "/server/aux/bms/dock",
+    "/server/aux/bms/settings",
+    "/server/aux/bms/firmware",
+    "/server/aux/bms/language",
 )
 
 #: Moonraker's own account administration: creating, deleting and re-keying a

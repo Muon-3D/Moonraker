@@ -253,6 +253,7 @@ class TestInstall:
 
     @pytest.mark.parametrize("error,code", [
         (refused("printer_busy"), "printer_busy"),     # paused or busy, KAN-75
+        (refused("battery_low"), "battery_low"),       # KAN-12822
         (refused("busy"), "update_failed"),
         (refused("invalid_state"), "update_failed"),  # commit pending
         (ServerError("Update Refused: Klippy is printing", 503), "printer_busy"),
@@ -265,6 +266,31 @@ class TestInstall:
             h = await harness(at_update(), AuxOta(), upgrade).start()
             await h.post("/update", {"rev": 5, "action": "install"})
             await h.setup.drain()
+            return h
+        step = run(go()).doc["steps"]["update"]
+        assert step["status"] == "pending"
+        assert step["error"]["code"] == code
+
+    @pytest.mark.parametrize("state,kind,code", [
+        ("failed", "battery_low", "battery_low"),
+        ("failed", "download", "update_failed"),
+        ("idle", "battery_low", "update_failed"),   # not what ended this one
+    ])
+    def test_a_battery_that_got_low_on_the_way_is_named(
+        self, state: str, kind: str, code: str
+    ):
+        """Aux looks again before the reboot: the download took a while."""
+        ota = AuxOta()
+
+        async def upgrade(args: Dict[str, Any]) -> str:
+            ota.status.update(state=state, progress=None, last_error={
+                "kind": kind, "message": "m", "retryable": True})
+            return "ok"
+
+        async def go():
+            h = await harness(at_update(), ota, upgrade).start()
+            await h.post("/update", {"rev": 5, "action": "install"})
+            await asyncio.wait_for(h.setup.drain(), 2)
             return h
         step = run(go()).doc["steps"]["update"]
         assert step["status"] == "pending"

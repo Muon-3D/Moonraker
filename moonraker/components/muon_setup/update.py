@@ -185,11 +185,13 @@ async def handle_update(setup: MuonSetup, webreq: WebRequest) -> Dict[str, Any]:
 
 def refusal_code(exc: BaseException) -> str:
     """02 §5.8: Aux refuses with 409 and `detail.code`. `printer_busy`
-    (printing, paused or busy; KAN-75) is printer_busy; `busy` and
+    (printing, paused or busy; KAN-75) is printer_busy; `battery_low` (on
+    battery without enough charge; KAN-12822) is battery_low; `busy` and
     `invalid_state` are update_failed. update_manager's own refusal while
     printing is a 503."""
-    if getattr(exc, "aux_code", None) == "printer_busy":
-        return "printer_busy"
+    code = getattr(exc, "aux_code", None)
+    if code in ("printer_busy", "battery_low"):
+        return code
     if getattr(exc, "status_code", None) == 503:
         return "printer_busy"
     return "update_failed"
@@ -276,6 +278,10 @@ async def _judge(setup: MuonSetup, handle: OpHandle,
     status = status or {}
     current = _version(status.get("current_version"))
     state = str(status.get("state") or "").lower()
+    # Aux looks at the battery again before the reboot, and that may be the
+    # moment at which the charge is too low.
+    last_error = status.get("last_error") or {}
+    battery_low = state == "failed" and last_error.get("kind") == "battery_low"
 
     def verdict(doc: Dict[str, Any]) -> None:
         step = doc["steps"]["update"]
@@ -289,7 +295,7 @@ async def _judge(setup: MuonSetup, handle: OpHandle,
         else:
             step["status"] = model.PENDING
             step["error"] = {
-                "code": "update_failed",
+                "code": "battery_low" if battery_low else "update_failed",
                 "message": f"running {current!r}, expected {target!r}"
                            + (f" ({state})" if state else ""),
             }
