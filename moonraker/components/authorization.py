@@ -1100,7 +1100,7 @@ class Authorization:
             try:
                 return self.decode_jwt(auth_token, check_exp=required)
             except Exception:
-                logging.exception(f"JWT Decode Error {auth_token}")
+                logging.exception("JWT Decode Error")
                 raise HTTPError(401, "JWT Decode Error")
         return None
 

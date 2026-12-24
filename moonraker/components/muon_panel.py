@@ -16,7 +16,6 @@ import tornado.web
 from ..common import RequestType
 from .application import AuthorizedRequestHandler, _check_file_access
 from .muon_panel_nav import PanelNav
-from .muon_panel_start import PanelStart
 
 if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
@@ -114,7 +113,6 @@ class MuonPanel:
             ENDPOINT.replace(".", r"\."), PanelHandler, {"panel": self})
         # KAN-4812: the live state, and navigating the panel
         self.nav = PanelNav(self.server)
-        self.start = PanelStart(self.server)
 
     async def get_page(self) -> Page:
         async with self._lock:

@@ -109,6 +109,9 @@ class _Printer:
         klippy.event_loop = server.get_event_loop()  # type: ignore
         klippy.pending_requests = {}
         klippy.stop_count = 0
+        klippy._abandoned = {}
+        klippy._waiting = {}
+        klippy._last_limit_log = {}
         klippy.writer = object()  # type: ignore
         klippy.closing = False
         klippy._state = KlippyState.READY

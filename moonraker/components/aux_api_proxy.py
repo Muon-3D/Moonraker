@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import contextlib
+import tempfile
 import time
 import unicodedata
 from pathlib import Path
@@ -238,6 +239,11 @@ FRIENDLY_NAME_KEY = "friendly_name"
 # an unbounded string here ends up in the database, the panel and every list.
 MAX_NAME_LENGTH = 32
 
+# KAN-7871: a plain copy of the rename for the Bluetooth helper (muon-link),
+# which cannot read Moonraker's database. First line, UTF-8; no file means no
+# rename. MuonOS provides the directory and keeps it as long as the database.
+FRIENDLY_NAME_FILE = Path("/var/lib/muon3d/identity/friendly-name")
+
 # ──────────────────────────────────────────────────────────────────────────
 
 # KAN-12440: what a caller on the network who is not signed in is told of GET
@@ -272,6 +278,9 @@ class AuxAutoProxy:
 
     # Moonraker calls this coroutine right after all components load
     async def component_init(self):
+        # Before the spec, so that a late Aux API does not delay it. Covers a
+        # rename stored before the file was written.
+        await self._publish_stored_name()
         spec = await self._fetch_spec()
         self._register_from_spec(spec)
 
@@ -766,7 +775,46 @@ class AuxAutoProxy:
                 await self.database.delete_item(
                     MUON_NAMESPACE, FRIENDLY_NAME_KEY
                 )
+        self._write_name_file(name)
         return name
+
+    async def _publish_stored_name(self) -> None:
+        """Make the name file say what the database says."""
+        name = await self.database.get_item(
+            MUON_NAMESPACE, FRIENDLY_NAME_KEY, None)
+        self._write_name_file(name if isinstance(name, str) else "")
+
+    def _write_name_file(self, name: str) -> None:
+        """Replace the name file in one step, or remove it for an empty name.
+
+        A failure is logged and not raised: the rename itself is already
+        stored, and the file is written again at the next start."""
+        path = FRIENDLY_NAME_FILE
+        # A system without the directory has nothing that reads the file.
+        if not path.parent.is_dir():
+            return
+        temp: Optional[str] = None
+        try:
+            if not name:
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()
+                return
+            fd, temp = tempfile.mkstemp(
+                prefix=f".{path.name}.", dir=path.parent)
+            with open(fd, "w", encoding="utf-8") as handle:
+                handle.write(f"{name}\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            # The reader runs as another user; mkstemp creates 0600.
+            os.chmod(temp, 0o644)
+            os.replace(temp, path)
+            temp = None
+        except (OSError, ValueError) as exc:
+            self.log.warning(f"Could not update {path}: {exc}")
+        finally:
+            if temp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp)
 
     async def _dev_mode_status_handler(self, webreq):
         state = await self._get_or_unavailable("/dev_mode")

@@ -7,10 +7,13 @@
 
 from __future__ import annotations
 import os
+import re
 import time
 import logging
 import getpass
+import contextlib
 import asyncio
+import itertools
 import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
@@ -26,6 +29,7 @@ from typing import (
     Callable,
     Coroutine,
     Dict,
+    Iterator,
     List,
     Set,
     Tuple,
@@ -50,13 +54,6 @@ RESERVED_ENDPOINTS = [
     "register_remote_method",
 ]
 
-# MUON: Klipper endpoints Moonraker reaches only through the Muon endpoint
-# named beside each.
-PRIVATE_KLIPPY_ENDPOINTS = (
-    # muon_panel_start: /server/muon/panel/confirm_start
-    "machine/start_confirm",
-)
-
 # Items to exclude from the subscription cache.  They never change and can be
 # quite large.
 CACHE_EXCLUSIONS = {
@@ -67,11 +64,19 @@ INIT_TIME = .25
 LOG_ATTEMPT_INTERVAL = int(2. / INIT_TIME + .5)
 MAX_LOG_ATTEMPTS = 10 * LOG_ATTEMPT_INTERVAL
 UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
+# MUON, KAN-13018: a print start and a resume are for now.  This many seconds
+# after it was asked for it has begun or it is refused, so that a caller that
+# has stopped waiting does not find heat and motion starting later.  Klipper
+# gets that time with the request (`start_by`, on this host's time.monotonic())
+# and also refuses one that it only read when it was over.
+START_TIME = 15.
+START_SCRIPT = re.compile(
+    r"\b(SDCARD_PRINT_FILE|M24|PRINT_START|RESUME)\b", re.IGNORECASE)
+
 # How often a request with no timeout re-checks itself, and the least time
 # between two "pending" log lines for the same Klippy method (KAN-2243).
 PENDING_CHECK_INTERVAL = 60.
 PENDING_LOG_INTERVAL = 60.
-# A script line that stops the printer or cancels the print
 # Commands (klipper_command) that stop or cancel
 STOP_COMMANDS = frozenset(("M112", "CANCEL_PRINT", "CANCEL_AND_CLOSE"))
 # KAN-13311: commands that start a file
@@ -82,6 +87,20 @@ PAUSE_QUERY_TIMEOUT = 5.
 PAUSED_REFUSAL = "A print is paused. Resume or cancel it first."
 PRINTING_REFUSAL = "A print is running."
 UNREAD_REFUSAL = "The printer's state could not be read. Try again."
+
+# KAN-2304: read-only queries that clients poll. A Klippy that is connected but
+# not answering would otherwise hold every one of them for as long as it stays
+# that way. Each gives up after QUERY_TIMEOUT, and no more than
+# MAX_WAITING_QUERIES per method wait at once. Nothing that can move or heat
+# the printer, or stop it, belongs here: those wait as long as they take.
+BOUNDED_QUERIES = frozenset({"info", "objects/list", "objects/query", "gcode/help"})
+# Has its own timeout, but queues on a lock first, so it is counted too.
+SUBSCRIBE_METHOD = "objects/subscribe"
+QUERY_TIMEOUT = 60.
+SUBSCRIBE_TIMEOUT = 20.
+MAX_WAITING_QUERIES = 32
+# Requests given up on whose late answer is expected and dropped quietly.
+MAX_ABANDONED = 1000
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
 PY_EXEC_KEY = "klippy_connection.executable"
@@ -123,6 +142,9 @@ class KlippyConnection:
         # Goes up with every stop, cancel, shutdown and lost connection.  A
         # print start that had to wait compares it before it sends.
         self.stop_count = 0
+        self._abandoned: Dict[int, bool] = {}
+        self._waiting: Dict[str, int] = {}
+        self._last_limit_log: Dict[str, float] = {}
         self.remote_methods: Dict[str, FlexCallback] = {}
         self.klippy_reg_methods: List[str] = []
         self.register_remote_method(
@@ -416,8 +438,7 @@ class KlippyConnection:
             return
         endpoints = result.get('endpoints', [])
         for ep in endpoints:
-            if ep not in RESERVED_ENDPOINTS and \
-                    ep not in PRIVATE_KLIPPY_ENDPOINTS:
+            if ep not in RESERVED_ENDPOINTS:
                 self.server.register_endpoint(
                     ep, RequestType.GET | RequestType.POST, self.request,
                     is_remote=True
@@ -567,6 +588,8 @@ class KlippyConnection:
         request: Optional[KlippyRequest]
         request = self.pending_requests.pop(req_id, None)
         if request is None:
+            if self._abandoned.pop(req_id, False):
+                return
             logging.info(
                 f"No request matching request ID: {req_id}, "
                 f"response: {cmd}")
@@ -688,8 +711,9 @@ class KlippyConnection:
         if not self.is_connected():
             raise ServerError("Klippy Host not connected", 503)
         rpc_method = web_request.get_endpoint()
-        if rpc_method == "objects/subscribe":
-            return await self._request_subscripton(web_request)
+        if rpc_method == SUBSCRIBE_METHOD:
+            with self._waiting_slot(rpc_method):
+                return await self._request_subscripton(web_request)
         else:
             if rpc_method == "gcode/script":
                 script = web_request.get_str('script', "")
@@ -733,7 +757,7 @@ class KlippyConnection:
             args['objects'] = all_subs
             args['response_template'] = {'method': "process_status_update"}
 
-            result = await self._request_standard(web_request, 20.0)
+            result = await self._request_standard(web_request, SUBSCRIBE_TIMEOUT)
 
             # prune the status response
             pruned_status: Dict[str, Dict[str, Any]] = {}
@@ -791,19 +815,62 @@ class KlippyConnection:
                 self.subscriptions[conn] = requested_sub
             return result
 
+    @contextlib.contextmanager
+    def _waiting_slot(self, method: str) -> Iterator[None]:
+        count = self._waiting.get(method, 0)
+        if count >= MAX_WAITING_QUERIES:
+            self._log_limit(method, f"{count} requests already waiting")
+            raise ServerError("Klippy is not answering, try again later", 503)
+        self._waiting[method] = count + 1
+        try:
+            yield
+        finally:
+            self._waiting[method] -= 1
+
+    def _log_limit(self, method: str, reason: str) -> None:
+        # One line per method per interval, however many requests hit it.
+        now = time.monotonic()
+        last = self._last_limit_log.get(method)
+        if last is None or now - last >= PENDING_LOG_INTERVAL:
+            self._last_limit_log[method] = now
+            logging.info(f"Request '{method}' not served: {reason}")
+
     async def _request_standard(
         self, web_request: WebRequest, timeout: Optional[float] = None
     ) -> Any:
         rpc_method = web_request.get_endpoint()
+        if timeout is None and rpc_method in BOUNDED_QUERIES:
+            with self._waiting_slot(rpc_method):
+                return await self._send_request(web_request, QUERY_TIMEOUT)
+        return await self._send_request(web_request, timeout)
+
+    async def _send_request(
+        self, web_request: WebRequest, timeout: Optional[float]
+    ) -> Any:
+        rpc_method = web_request.get_endpoint()
         args = web_request.get_args()
+        if rpc_method == "pause_resume/resume" or (
+            rpc_method == "gcode/script"
+            and START_SCRIPT.search(str(args.get("script", "")))
+        ):
+            args = {"start_by": time.monotonic() + START_TIME, **args}
         # Create a base klippy request
         base_request = KlippyRequest(rpc_method, args)
         self.pending_requests[base_request.id] = base_request
         self.event_loop.register_callback(self._write_request, base_request)
         try:
             return await base_request.wait(timeout)
+        except ServerError:
+            # wait() cancels the future only when it times out.
+            if timeout is not None and base_request.timed_out():
+                self._log_limit(rpc_method, f"no answer in {timeout:.0f} s")
+            raise
         finally:
-            self.pending_requests.pop(base_request.id, None)
+            # Still listed means Klippy never answered it.
+            if self.pending_requests.pop(base_request.id, None) is not None:
+                self._abandoned[base_request.id] = True
+                if len(self._abandoned) > MAX_ABANDONED:
+                    del self._abandoned[next(iter(self._abandoned))]
 
     def remove_subscription(self, conn: APITransport) -> None:
         self.subscriptions.pop(conn, None)
@@ -866,6 +933,7 @@ class KlippyConnection:
         for request in self.pending_requests.values():
             request.set_exception(ServerError("Klippy Disconnected", 503))
         self.pending_requests = {}
+        self._abandoned.clear()
         self.subscriptions = {}
         self.subscription_cache.clear()
         self._peer_cred = {}
@@ -902,8 +970,12 @@ class KlippyConnection:
 
 # Basic KlippyRequest class, easily converted to dict for json encoding
 class KlippyRequest:
+    # Never reused, so a late answer cannot be taken for a newer request's.
+    # id(self) is reused as soon as a finished request is freed.
+    _ids = itertools.count(1)
+
     def __init__(self, rpc_method: str, params: Dict[str, Any]) -> None:
-        self.id = id(self)
+        self.id = next(KlippyRequest._ids)
         self.rpc_method = rpc_method
         self.params = params
         self._fut = asyncio.get_running_loop().create_future()
@@ -966,6 +1038,9 @@ class KlippyRequest:
                 else:
                     cls._pending_counts.pop(method, None)
                     cls._pending_last_log.pop(method, None)
+
+    def timed_out(self) -> bool:
+        return self._fut.cancelled()
 
     def set_exception(self, exc: Exception) -> None:
         if not self._fut.done():
