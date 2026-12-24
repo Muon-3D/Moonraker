@@ -672,6 +672,10 @@ class KlippyConnection:
         start = FILE_LINE_RE.search(script)
         if start is None:
             return
+        # A script with the emergency stop anywhere in it is never held up:
+        # it goes on whole
+        if any(map(is_emergency_stop_script, script.split("\n"))):
+            return
         # A script that stops or cancels first is not held up: by the time it
         # starts anything, the paused print is gone
         if STOP_LINE_RE.search(script, 0, start.start()):

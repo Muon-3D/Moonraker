@@ -740,3 +740,30 @@ def test_a_cancel_while_an_upload_arrives_calls_off_its_print(
     result = asyncio.run(run())
     assert result["print_started"] is False
     assert printer.sent == ["pause_resume/cancel"]
+
+
+@pytest.mark.parametrize("stats", ["paused", "printing", None])
+@pytest.mark.parametrize("script", [
+    "M112\nM24",
+    "SDCARD_PRINT_FILE FILENAME=x\nM112",
+    "M112\nSDCARD_PRINT_FILE FILENAME=x",
+    "M23 x\n  n5 m112*33 ; now",
+])
+def test_a_script_with_the_emergency_stop_is_never_held_up(
+    tmp_path: Any, script: str, stats: Any
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = stats
+    asyncio.run(printer.request("gcode/script", script=script))
+    assert printer.queries == 0
+    assert printer.sent == [script]
+
+
+@pytest.mark.parametrize("stats", ["paused", "printing"])
+def test_m23_alone_is_a_start(tmp_path: Any, stats: str) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = stats
+    with pytest.raises(ServerError) as err:
+        asyncio.run(printer.request("gcode/script", script="M23 x"))
+    assert err.value.status_code == 409
+    assert printer.sent == []
