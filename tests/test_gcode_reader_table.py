@@ -79,6 +79,11 @@ def test_only_a_known_read_is_a_read(script: str, action: str):
     ("m23 1.gcode", ["1.gcode"]),
     ("G28\n\x1fM23 x\nM24", ["x"]),
     ("; M23 x\nM23", []),
+    ('SDCARD_PRINT_FILE FILENAME="x.gcode"', ["x.gcode"]),
+    ("SDCARD_PRINT_FILE FILENAME='x.gcode'", ["x.gcode"]),
+    ('SDCARD_PRINT_FILE filename="/a;b.gcode" ; c', ["a;b.gcode"]),
+    ("N1 SDCARD_PRINT_FILE FILENAME='a b.gcode'*57", ["a b.gcode"]),
+    ('SDCARD_PRINT_FILE FILENAME="x.gcode', []),
 ])
 def test_the_files_a_script_names(script: str, found: list):
     assert files.printed_files(script) == found
@@ -92,3 +97,21 @@ def test_the_files_a_script_names(script: str, found: list):
 def test_the_command_endpoint_is_not_a_read(args: dict):
     actions = policy.classify("/api/printer/command", RequestType.POST, args)
     assert "read" not in [a.name for a in actions]
+
+
+@pytest.mark.parametrize("line", [
+    "SDCARD_PRINT_FILE FILENAME=A.GCODE",
+    "SDCARD_PRINT_FILE FILENAME='A.gcode'",
+    "M23 A.GCode",
+])
+def test_a_name_in_another_case_is_the_same_file(line: str):
+    scope = files.FileScope(index={"a.gcode": files.Tag("acct:ana", True)})
+    assert scope.openable(files.printed_files(line)) == ["a.gcode"]
+
+
+def test_every_file_a_name_could_open_is_judged():
+    tag = files.Tag("acct:ana", True)
+    scope = files.FileScope(index={"a.gcode": tag, "A.gcode": tag})
+    assert scope.openable(["a.gcode"]) == ["a.gcode"]
+    assert sorted(scope.openable(["A.GCODE"])) == ["A.gcode", "a.gcode"]
+    assert scope.openable(["A/bob/x"]) == ["A/bob/x", "a/bob/x"]

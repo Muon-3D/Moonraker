@@ -41,6 +41,7 @@ import dataclasses
 import hashlib
 import posixpath
 import re
+import shlex
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from . import muon_access_policy as policy
@@ -165,6 +166,26 @@ class FileScope:
             p.startswith(prefix)
             and self.hidden_private(p, principal) for p in self.index)
 
+    def openable(self, names: Any) -> list:
+        """The files Klipper could open for these names to print. It takes
+        a name as written, or else one that differs only in letter case."""
+        found: list = []
+        for path in map(relative, names):
+            if path is None:
+                continue
+            if path in self.index:
+                found.append(path)
+                continue
+            lower = path.lower()
+            matches = [p for p in self.index if p.lower() == lower]
+            if not matches:
+                matches = [path]
+                head, sep, rest = path.partition("/")
+                if head != DRIVES and head.lower() == DRIVES:
+                    matches.append(DRIVES + sep + rest)
+            found.extend(matches)
+        return found
+
     def readable(self, path: str, principal: policy.Principal) -> bool:
         return (not self.hidden_private(path, principal)
                 and self.in_scope(path, principal))
@@ -226,24 +247,36 @@ READ_BY_FILENAME = (
     "/server/analysis/process", "/printer/print/start",
 )
 
-_PRINT_FILE = re.compile(r"SDCARD_PRINT_FILE", re.IGNORECASE)
-_FILENAME_ARG = re.compile(
-    r"FILENAME\s*=\s*(\"[^\"]*\"|\S+)", re.IGNORECASE)
 
-
-def _m23_file(line: str) -> str:
-    """M23's file name, taken from the line as Klipper takes it
-    (get_raw_command_parameters, then cmd_M23)."""
+def _raw_parameters(line: str, command: str) -> str:
+    """What follows the command on a line, taken as Klipper takes it
+    (get_raw_command_parameters)."""
     line = line.strip()
-    start, end = len("M23"), len(line)
-    if line[:start].upper() != "M23":
+    start, end = len(command), len(line)
+    if line[:start].upper() != command:
         # after a line number, and before any checksum
-        start += line.upper().find("M23")
+        start += line.upper().find(command)
         star = line.rfind("*")
         if star >= 0 and line[star + 1:].isdigit():
             end = star
-    name = line[start:end].strip()
-    return name[1:] if name.startswith("/") else name
+    if line[start:start + 1].isspace():
+        start += 1
+    return line[start:end]
+
+
+def _filename_param(line: str) -> str:
+    """SDCARD_PRINT_FILE's FILENAME as Klipper's parameter parser gives it
+    (_get_extended_params), "" where Klipper would refuse the line."""
+    words = shlex.shlex(
+        _raw_parameters(line, "SDCARD_PRINT_FILE"), posix=True)
+    words.whitespace_split = True
+    words.commenters = "#;"
+    try:
+        pairs = [word.split("=", 1) for word in words]
+        params = {key.upper(): value for key, value in pairs}
+    except ValueError:
+        return ""
+    return params.get("FILENAME", "")
 
 
 def printed_files(script: Any) -> list:
@@ -252,15 +285,15 @@ def printed_files(script: Any) -> list:
     for line in str(script or "").split("\n"):
         command = klipper_command(line)
         if command == "SDCARD_PRINT_FILE":
-            body = line.strip().split(";", 1)[0]
-            match = _PRINT_FILE.search(body)
-            arg = _FILENAME_ARG.search(body[match.end():] if match else body)
-            if arg is not None:
-                found.append(arg.group(1).strip('"'))
+            name = _filename_param(line)
         elif command == "M23":
-            name = _m23_file(line)
-            if name:
-                found.append(name)
+            name = _raw_parameters(line, "M23").strip()
+        else:
+            continue
+        if name.startswith("/"):
+            name = name[1:]
+        if name:
+            found.append(name)
     return found
 
 
@@ -300,15 +333,15 @@ class FileGuard:
         """("print" | "delete" | "", the gcodes paths a request names)."""
         method = getattr(request_type, "name", None)
         if endpoint == "/printer/print/start":
-            return "print", [relative(args.get("filename"))]
+            return "print", self.scope().openable([args.get("filename")])
         if endpoint == "/server/job_queue/job" and method == "POST":
             names = args.get("filenames")
             if isinstance(names, str):
                 names = [n.strip() for n in names.split(",")]
-            return "print", [relative(n) for n in names or []]
+            return "print", self.scope().openable(names or [])
         if endpoint == "gcode/script":
-            return "print", [relative(n)
-                             for n in printed_files(args.get("script"))]
+            return "print", self.scope().openable(
+                printed_files(args.get("script")))
         if endpoint == "/server/files/delete_file":
             return "delete", [gcodes_path(args.get("path"))]
         return "", []
@@ -352,7 +385,10 @@ class FileGuard:
         if any(isinstance(p, str) and p.strip('/').split('/')[0].lower() == 'usb'
                for p in destinations):
             raise self.error("The USB root is read-only.", 403)
-        if endpoint in READ_BY_FILENAME:
+        if endpoint == "/printer/print/start":
+            for name in scope.openable([args.get("filename")]):
+                self._read(scope, name, principal)
+        elif endpoint in READ_BY_FILENAME:
             self._read(scope, relative(args.get("filename")), principal)
         elif endpoint == "/server/files/download":
             self._read(scope, gcodes_path(args.get("path")), principal)
@@ -360,11 +396,11 @@ class FileGuard:
             names = args.get("filenames")
             if isinstance(names, str):
                 names = [n.strip() for n in names.split(",")]
-            for name in names or []:
-                self._read(scope, relative(name), principal)
+            for name in scope.openable(names or []):
+                self._read(scope, name, principal)
         elif endpoint == "gcode/script":
-            for name in printed_files(args.get("script")):
-                self._read(scope, relative(name), principal)
+            for name in scope.openable(printed_files(args.get("script"))):
+                self._read(scope, name, principal)
         elif endpoint in ("/server/files/move", "/server/files/copy"):
             self._read(scope, gcodes_path(args.get("source")), principal)
             self._write(scope, gcodes_path(args.get("dest")), principal)
