@@ -849,3 +849,30 @@ def test_a_file_name_starting_with_a_digit_is_still_a_start(
         asyncio.run(printer.request("gcode/script", script=script))
     assert err.value.status_code == 409
     assert printer.sent == []
+
+
+@pytest.mark.parametrize("script", [
+    "M23 /3dbenchy.gcode", 'M23 "3d benchy.gcode"', "m23 3dbenchy.gcode",
+    "SDCARD_PRINT_FILE FILENAME=3DBenchy.gcode",
+    'SDCARD_PRINT_FILE FILENAME="3D Benchy.gcode"',
+    "N5 SDCARD_PRINT_FILE FILENAME=3d.gcode",
+])
+def test_no_file_name_hides_a_start(tmp_path: Any, script: str) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = "paused"
+    with pytest.raises(ServerError) as err:
+        asyncio.run(printer.request("gcode/script", script=script))
+    assert err.value.status_code == 409
+    assert printer.sent == []
+
+
+def test_m23_and_a_tab_before_a_number_is_no_command_to_klipper(
+    tmp_path: Any
+) -> None:
+    # cmd_default looks for a space: with a tab the command is unknown
+    script = "M23\t3dbenchy.gcode"
+    assert klippy_connection.klipper_command(script) == "M23\t3"
+    printer = _Printer(tmp_path)
+    printer.stats = "paused"
+    asyncio.run(printer.request("gcode/script", script=script))
+    assert (printer.queries, printer.sent) == (0, [script])
