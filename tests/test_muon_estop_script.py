@@ -26,6 +26,7 @@ CASES = [
     ("M112 # x", False),
     ("M112/x", False),
     ("M112.5", False),
+    ("M112 1", False),
     ("; a note\nM112", True),
     ("# a note\nM112\n; done", False),
     ("N5 M112", True),

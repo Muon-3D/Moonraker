@@ -30,8 +30,13 @@ def klipper_command(line: str) -> str:
         line = line[:cpos]
     parts = _ARGS.split(line.upper())
     if "".join(parts[:2]) == "N":
-        return "".join(parts[3:5]).strip()
-    return "".join(parts[:3]).strip()
+        command = "".join(parts[3:5]).strip()
+    else:
+        command = "".join(parts[:3]).strip()
+    # cmd_default: these three run with a number or symbol after them
+    if " " in command and command.split()[0] in ("M117", "M118", "M23"):
+        return command.split()[0]
+    return command
 
 
 def is_emergency_stop_script(script: str) -> bool:

@@ -834,3 +834,18 @@ def test_m112_is_read_as_the_pinned_klipper_reads_it(
         asyncio.run(printer.request("gcode/script", script=script))
     assert err.value.status_code == 409
     assert printer.sent == []
+
+
+@pytest.mark.parametrize("script", [
+    "M23 3dbenchy.gcode", "N5 M23 3d.gcode", "M23 abc.gcode",
+    "M23 3dbenchy.gcode\nM24",
+])
+def test_a_file_name_starting_with_a_digit_is_still_a_start(
+    tmp_path: Any, script: str
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = "paused"
+    with pytest.raises(ServerError) as err:
+        asyncio.run(printer.request("gcode/script", script=script))
+    assert err.value.status_code == 409
+    assert printer.sent == []
