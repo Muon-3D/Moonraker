@@ -18,6 +18,7 @@ from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
 from ..common import KlippyState, RequestType, WebRequest
 from ..muon_estop_script import is_emergency_stop_script, klipper_command
+from ..muon_klipper_endpoints import note_endpoint
 
 # Annotation imports
 from typing import (
@@ -445,6 +446,9 @@ class KlippyConnection:
         endpoints = result.get('endpoints', [])
         for ep in endpoints:
             if ep not in RESERVED_ENDPOINTS:
+                # Over HTTP, muon_klipper_endpoints says which of these a GET
+                # may ask
+                note_endpoint(ep)
                 self.server.register_endpoint(
                     ep, RequestType.GET | RequestType.POST, self.request,
                     is_remote=True

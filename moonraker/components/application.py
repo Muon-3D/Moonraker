@@ -29,6 +29,7 @@ from ..utils.exceptions import BodyError
 from ..utils.real_ip import validate_real_ip_header
 from .. import muon_access_policy
 from .. import muon_floor
+from ..muon_klipper_endpoints import SEND_AS_POST, get_allowed
 from ..common import (
     JsonRPC,
     WebRequest,
@@ -754,6 +755,18 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
     async def get(self, *args, **kwargs) -> None:
         await self._process_http_request(RequestType.GET)
 
+    async def head(self, *args, **kwargs) -> None:
+        # Klipper's endpoints answer HEAD as they answer GET
+        if self.api_defintion.endpoint.startswith("/"):
+            raise tornado.web.HTTPError(405)
+        await self._process_http_request(RequestType.GET)
+
+    def flush(self, include_footers: bool = False) -> asyncio.Future:
+        if self.request.method == "HEAD":
+            # The headers only: tornado refuses a body on a HEAD
+            self._write_buffer = []
+        return super().flush(include_footers)
+
     async def post(self, *args, **kwargs) -> None:
         await self._process_http_request(RequestType.POST)
 
@@ -764,6 +777,14 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         if req_type not in self.api_defintion.request_types:
             raise tornado.web.HTTPError(405)
         args = self.parse_args()
+        endpoint = self.api_defintion.endpoint
+        # Klipper's own endpoints are the ones without a leading slash
+        if (
+            req_type == RequestType.GET
+            and not endpoint.startswith("/")
+            and not get_allowed(endpoint, args)
+        ):
+            raise tornado.web.HTTPError(405, reason=SEND_AS_POST)
         transport = self.get_associated_websocket()
         req = f"{self.request.method} {self.request.path}"
         self._log_debug(f"HTTP Request::{req}", args)
