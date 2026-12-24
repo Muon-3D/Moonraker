@@ -731,6 +731,12 @@ def test_a_cancel_while_an_upload_arrives_calls_off_its_print(
     (printer.root / "a.gcode").rename(staged)
     printer.server.components["klippy_connection"] = printer.klippy
 
+    async def no_postprocessor(path: str) -> None:
+        pass
+
+    # the stand-in binary is not a program
+    printer.guard._invoke_preprocessor = no_postprocessor  # type: ignore
+
     async def run() -> Dict[str, Any]:
         stops_before = printer.klippy.stop_count  # taken as the upload began
         if cancelled:
