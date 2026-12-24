@@ -149,9 +149,10 @@ FLOOR_PREFIXES = (
     "/server/aux/bms/ship",
     # KAN-12822. Every write the new battery pack takes: settings, charging,
     # starting the printer, taking the battery out, clearing a fault, the power
-    # policy, a firmware install, the USB-C direction and the screen's language. One prefix, so that a route added under it
-    # later is floored without an edit here. The Aux routes ship switched off
-    # until an image holds this entry. Nothing under it may take a path
+    # policy, a firmware install, the USB-C direction and the screen's language.
+    # One prefix, so that a route added under it later is floored without an
+    # edit here. The Aux routes ship switched off until an image holds this
+    # entry. Nothing under it may take a path
     # parameter: Moonraker reaches a parameterised Aux route through
     # /server/aux/proxy, which this prefix does not cover.
     "/server/aux/bms/control",
