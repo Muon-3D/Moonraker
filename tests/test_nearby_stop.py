@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import os
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -436,3 +437,29 @@ def test_unknown_user_names_are_counted_as_one(tmp_path: Any) -> None:
     codes = asyncio.run(run())
     assert codes[-5:] == [429] * 5 and 429 not in codes[:-5]
     assert list(auth._login_failures) == [(ipaddress.ip_address(LAN), "")]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
+def test_a_fifo_at_the_switch_is_on_and_is_not_waited_for(tmp_path: Any) -> None:
+    path = tmp_path / "nearby_estop"
+    os.mkfifo(path)  # no writer: a plain open would never return
+    auth = _printer(path)
+    started = time.monotonic()
+    assert auth._nearby_estop_on()
+    assert time.monotonic() - started < 1.
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="links are followed")
+def test_a_link_at_the_switch_is_on(tmp_path: Any) -> None:
+    target = tmp_path / "target"
+    target.write_bytes(b"off")
+    path = tmp_path / "nearby_estop"
+    path.symlink_to(target)
+    assert _printer(path)._nearby_estop_on()
+
+
+def test_only_a_file_that_says_off_is_off(tmp_path: Any) -> None:
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    assert _printer(folder)._nearby_estop_on()
+    assert not _printer(_switch(tmp_path, b"off\n"))._nearby_estop_on()

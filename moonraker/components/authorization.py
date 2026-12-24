@@ -16,6 +16,7 @@ import datetime
 import ipaddress
 import re
 import socket
+import stat
 import logging
 from urllib.parse import urlsplit
 from tornado.web import HTTPError
@@ -1256,9 +1257,18 @@ class Authorization:
     def _nearby_estop_on(self) -> bool:
         # Off only when the file says exactly that. It is written in place, so
         # it may be empty or partly written; that is on, like a missing file.
+        # This runs on the loop: only a regular file is read, and opening
+        # anything else never waits
+        flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0))
         try:
-            with open(self.nearby_estop_path, "rb") as f:
-                return f.read(64).strip() != b"off"
+            fd = os.open(self.nearby_estop_path, flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return True
+                return os.read(fd, 64).strip() != b"off"
+            finally:
+                os.close(fd)
         except OSError:
             return True
 
