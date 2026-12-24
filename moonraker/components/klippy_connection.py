@@ -77,6 +77,12 @@ PENDING_CHECK_INTERVAL = 60.
 PENDING_LOG_INTERVAL = 60.
 # Commands (klipper_command) that stop or cancel
 STOP_COMMANDS = frozenset(("M112", "CANCEL_PRINT", "CANCEL_AND_CLOSE"))
+# A script with the emergency stop among other commands runs only after a stop
+# that was confirmed at once
+STOP_UNCONFIRMED = (
+    "The emergency stop was not confirmed. The script was not sent. "
+    "Stop it on the printer's screen, or unplug it.")
+STOP_SENT_NOT_RUN = "The emergency stop was sent. The script was not run."
 # KAN-13311: commands that replace or start a file, refused over a print that
 # is paused or running
 FILE_COMMANDS = frozenset(("SDCARD_PRINT_FILE", "SDCARD_RESET_FILE", "M23"))
@@ -734,11 +740,9 @@ class KlippyConnection:
                     # KAN-13490: as part of a script it would wait for whatever
                     # Klipper is doing, so the stop goes first and the script
                     # follows whole
-                    try:
-                        await self._request_standard(
-                            self._stop_request(web_request))
-                    except ServerError:
-                        logging.exception("Emergency stop ahead of a script")
+                    stop = self._stop_request(web_request)
+                    await self.stop_first(
+                        lambda: self._request_standard(stop))
                 await self._check_file_script(script)
                 if script:
                     self.server.send_event(
@@ -747,6 +751,24 @@ class KlippyConnection:
                     # As a script it would wait for whatever Klipper is doing
                     web_request = self._stop_request(web_request)
             return await self._request_standard(web_request)
+
+    async def stop_first(self, send_stop: Callable[[], Awaitable[Any]]) -> None:
+        """The stop ahead of commands that hold one.  Returns when they may
+        follow.  A stop that fails while Klippy is connected is tried once
+        more, and either way the commands are not sent."""
+        try:
+            await send_stop()
+            return
+        except ServerError:
+            logging.exception("Emergency stop ahead of a script")
+            if not self.is_connected():
+                return
+        try:
+            await send_stop()
+        except ServerError:
+            logging.exception("Emergency stop, second try")
+            raise ServerError(STOP_UNCONFIRMED, 503) from None
+        raise ServerError(STOP_SENT_NOT_RUN, 409)
 
     def _stop_request(self, web_request: WebRequest) -> WebRequest:
         return WebRequest(

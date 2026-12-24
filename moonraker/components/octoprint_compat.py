@@ -324,10 +324,8 @@ class OctoPrintCompat:
             return {}
         if "M112" in map(klipper_command, script.split("\n")):
             # KAN-13490: the stop does not wait for the commands before it
-            try:
-                await self.klippy_apis.run_gcode("M112")
-            except self.server.error:
-                logging.exception("Emergency stop ahead of the commands")
+            await self.klippy_apis.klippy.stop_first(
+                lambda: self.klippy_apis.run_gcode("M112"))
         for command in commands:
             logging.info(f'Executing GCode: {command}')
             try:

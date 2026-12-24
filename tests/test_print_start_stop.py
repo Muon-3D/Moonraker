@@ -455,19 +455,63 @@ def test_the_stop_in_a_longer_script_goes_first(
     assert (printer.queries, printer.sent) == (0, ["emergency_stop", script])
 
 
-def test_the_script_follows_a_stop_that_failed(tmp_path: Any) -> None:
-    printer = _Printer(tmp_path)
+def _failing_stops(
+    printer: _Printer, times: int, disconnects: bool = False
+) -> List[str]:
+    """The first ``times`` stops get an error; returns every stop tried."""
     write = printer.klippy._write_request
+    tried: List[str] = []
 
     async def failing(request: Any) -> None:
         if request.rpc_method == "emergency_stop":
-            request.set_exception(ServerError("no answer", 500))
-        else:
-            await write(request)
+            tried.append(request.rpc_method)
+            if len(tried) <= times:
+                if disconnects:
+                    printer.klippy.writer = None
+                request.set_exception(ServerError("no answer", 500))
+                return
+        await write(request)
 
     printer.klippy._write_request = failing  # type: ignore
+    return tried
+
+
+@pytest.mark.parametrize("failures,message,code", [
+    (1, klippy_connection.STOP_SENT_NOT_RUN, 409),
+    (2, klippy_connection.STOP_UNCONFIRMED, 503),
+])
+def test_a_script_is_not_sent_after_a_stop_that_failed(
+    tmp_path: Any, failures: int, message: str, code: int
+) -> None:
+    printer = _Printer(tmp_path)
+    tried = _failing_stops(printer, failures)
+    with pytest.raises(ServerError) as info:
+        asyncio.run(printer.request("gcode/script", script="G28\nM112"))
+    assert (str(info.value), info.value.status_code) == (message, code)
+    assert len(tried) == 2
+    assert printer.sent == (["emergency_stop"] if failures == 1 else [])
+
+
+def test_the_script_follows_when_klippy_is_gone(tmp_path: Any) -> None:
+    printer = _Printer(tmp_path)
+    tried = _failing_stops(printer, 1, disconnects=True)
     asyncio.run(printer.request("gcode/script", script="G28\nM112"))
-    assert printer.sent == ["G28\nM112"]
+    assert (len(tried), printer.sent) == (1, ["G28\nM112"])
+
+
+@pytest.mark.parametrize("failures,message", [
+    (1, klippy_connection.STOP_SENT_NOT_RUN),
+    (2, klippy_connection.STOP_UNCONFIRMED),
+])
+def test_octoprint_commands_are_not_sent_after_a_stop_that_failed(
+    tmp_path: Any, failures: int, message: str
+) -> None:
+    printer = _Printer(tmp_path)
+    tried = _failing_stops(printer, failures)
+    with pytest.raises(ServerError, match=message):
+        _octoprint(printer, commands=["G28", "M112"])
+    assert len(tried) == 2
+    assert printer.sent == (["emergency_stop"] if failures == 1 else [])
 
 
 def _octoprint(printer: _Printer, **args: Any) -> None:
