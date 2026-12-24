@@ -10,28 +10,31 @@
 # Klipper runs a script line by line and gives up at the first error, so an
 # M112 after another command may never be reached.
 #
-# A line is read as Klipper reads it (gcode.py, _process_commands): split at
-# newlines only, upper-cased, cut at runs of letters, a leading N line number
-# skipped, parameters and a checksum left aside.  Text after ";" or "#" is a
-# comment.  A line with no command counts for nothing.
+# A line is read exactly as the pinned Klipper reads it (47cb4cb4,
+# klippy/gcode.py, _process_commands): lines split at newlines only, stripped,
+# cut at ";" (and nothing else), upper-cased and split with its args_r; a
+# leading "N" word and what follows it are the line number.
 
 from __future__ import annotations
 
 import re
 
-_WORDS = re.compile(r"([A-Z_]+|[A-Z*/])")
-_COMMENT = re.compile(r"[;#]")
+_ARGS = re.compile("([A-Z_]+|[A-Z*])")
 
 
-def _command(line: str) -> str:
-    parts = _WORDS.split(_COMMENT.split(line, 1)[0].strip().upper())
-    first = 3 if parts[1:2] == ["N"] else 1
-    if len(parts) < first + 2:
-        return ""
-    return parts[first] + parts[first + 1].strip()
+def klipper_command(line: str) -> str:
+    """The command Klipper would run for one line, "" for none."""
+    line = line.strip()
+    cpos = line.find(";")
+    if cpos >= 0:
+        line = line[:cpos]
+    parts = _ARGS.split(line.upper())
+    if "".join(parts[:2]) == "N":
+        return "".join(parts[3:5]).strip()
+    return "".join(parts[:3]).strip()
 
 
 def is_emergency_stop_script(script: str) -> bool:
     """True for a script that is the emergency stop and nothing else."""
-    commands = [c for c in map(_command, script.split("\n")) if c]
+    commands = [c for c in map(klipper_command, script.split("\n")) if c]
     return bool(commands) and all(c == "M112" for c in commands)

@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 import os
-import re
 import time
 import logging
 import getpass
@@ -16,7 +15,7 @@ import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
 from ..common import KlippyState, RequestType, WebRequest
-from ..muon_estop_script import is_emergency_stop_script
+from ..muon_estop_script import is_emergency_stop_script, klipper_command
 
 # Annotation imports
 from typing import (
@@ -73,29 +72,11 @@ UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 PENDING_CHECK_INTERVAL = 60.
 PENDING_LOG_INTERVAL = 60.
 # A script line that stops the printer or cancels the print
-STOP_LINE_RE = re.compile(
-    r"^[ \t]*(?:N[ \t]*\d+[ \t]*)?(?:M112|CANCEL_PRINT|CANCEL_AND_CLOSE)(?![0-9A-Z_])",
-    re.IGNORECASE | re.MULTILINE
-)
-# KAN-13311: a script line that starts a file, or takes the loaded one away.
-# Refused while a print is paused, as /printer/print/start is.
-FILE_LINE_RE = re.compile(
-    # Klipper strips any leading white space, not only spaces and tabs
-    r"^\s*(?:N\s*\d+\s*)?(?:SDCARD_PRINT_FILE(?![0-9A-Z_])"
-    r"|SDCARD_RESET_FILE(?![0-9A-Z_])|M23(?![0-9]))",
-    re.IGNORECASE | re.MULTILINE
-)
-# M112 in any spelling that could be read as it, for the check above only
-M112_ANY_RE = re.compile(r"M112(?!\d)")
+# Commands (klipper_command) that stop or cancel
+STOP_COMMANDS = frozenset(("M112", "CANCEL_PRINT", "CANCEL_AND_CLOSE"))
+# KAN-13311: commands that start a file
+START_COMMANDS = frozenset(("SDCARD_PRINT_FILE", "SDCARD_RESET_FILE", "M23"))
 PAUSE_QUERY_TIMEOUT = 5.
-
-
-def _plain_line(line: str) -> str:
-    """A G-code line as Klipper finds its command: no comment, no line number,
-    upper case, a letter joined to its number.  Only ever read, never sent."""
-    line = re.split("[;#]", line, maxsplit=1)[0].strip().upper()
-    line = re.sub(r"^N\s*\d+\s*", "", line)
-    return re.sub(r"^([A-Z])\s+(?=\d)", r"\1", line)
 
 
 PAUSED_REFUSAL = "A print is paused. Resume or cancel it first."
@@ -660,9 +641,8 @@ class KlippyConnection:
             script = str(web_request.get_args().get("script", ""))
         if (
             rpc_method in ("emergency_stop", "pause_resume/cancel")
-            or any(STOP_LINE_RE.match(_plain_line(line))
+            or any(klipper_command(line) in STOP_COMMANDS
                    for line in script.split("\n"))
-            or is_emergency_stop_script(script)
         ):
             self.stop_count += 1
 
@@ -682,17 +662,17 @@ class KlippyConnection:
             raise ServerError(PRINTING_REFUSAL, 409)
 
     async def _check_file_script(self, script: str) -> None:
-        lines = [_plain_line(line) for line in script.split("\n")]
+        commands = [klipper_command(line) for line in script.split("\n")]
         # A script with the emergency stop anywhere in it is never held up:
         # it goes on whole
-        if any(map(M112_ANY_RE.match, lines)):
+        if "M112" in commands:
             return
-        for line in lines:
+        for command in commands:
             # A script that stops or cancels first is not held up: by the time
             # it starts anything, the paused print is gone
-            if STOP_LINE_RE.match(line):
+            if command in STOP_COMMANDS:
                 return
-            if FILE_LINE_RE.match(line):
+            if command in START_COMMANDS:
                 break
         else:
             return

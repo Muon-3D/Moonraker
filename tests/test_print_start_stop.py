@@ -646,7 +646,8 @@ def test_start_while_printing_is_refused_unread(tmp_path: Any) -> None:
 def test_a_start_line_is_read_past_any_white_space(
     space: str, command: str
 ) -> None:
-    assert klippy_connection.FILE_LINE_RE.search("G28\n" + space + command)
+    assert klippy_connection.klipper_command(
+        space + command) in klippy_connection.START_COMMANDS
 
 
 def test_a_cancel_calls_off_a_usb_print_waiting_its_turn(tmp_path: Any) -> None:
@@ -771,7 +772,10 @@ def test_m23_alone_is_a_start(tmp_path: Any, stats: str) -> None:
     assert printer.sent == []
 
 
-M112_SPELLINGS = ["M112", "M 112", "m112", "N10 M112", "N10M112", "M112*33"]
+M112_SPELLINGS = [
+    "M112", "m112", "N10 M112", "N10M112", "M112*33", "N M112", "N1.5 M112",
+    "N%M112", "N10#M112",
+]
 
 
 @pytest.mark.parametrize("stats", ["paused", "printing", None])
@@ -790,7 +794,7 @@ def test_any_spelling_of_the_stop_lets_the_whole_script_go(
 
 
 @pytest.mark.parametrize("stats", ["paused", "printing"])
-@pytest.mark.parametrize("script", ["M 23 x", "N10 M23 x", "n10m23 x"])
+@pytest.mark.parametrize("script", ["N10 M23 x", "n10m23 x", "N M23 x"])
 def test_any_spelling_of_a_start_is_checked(
     tmp_path: Any, script: str, stats: str
 ) -> None:
@@ -808,3 +812,25 @@ def test_resume_is_not_a_start(tmp_path: Any, script: str) -> None:
     printer.stats = "paused"
     asyncio.run(printer.request("gcode/script", script=script))
     assert (printer.queries, printer.sent) == (0, [script])
+
+
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("line,is_m112", [
+    ("N M112", True), ("N1.5 M112", True), ("N%M112", True),
+    ("N10#M112", True), ("M 112", False), ("M112 # x", False),
+    ("M112/x", False), ("M112.5", False),
+])
+def test_m112_is_read_as_the_pinned_klipper_reads_it(
+    tmp_path: Any, line: str, is_m112: bool, first: bool
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = "paused"
+    script = "\n".join([line, "M23 x"] if first else ["M23 x", line])
+    if is_m112:
+        asyncio.run(printer.request("gcode/script", script=script))
+        assert (printer.queries, printer.sent) == (0, [script])
+        return
+    with pytest.raises(ServerError) as err:
+        asyncio.run(printer.request("gcode/script", script=script))
+    assert err.value.status_code == 409
+    assert printer.sent == []
