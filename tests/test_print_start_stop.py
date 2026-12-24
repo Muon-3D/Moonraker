@@ -767,3 +767,42 @@ def test_m23_alone_is_a_start(tmp_path: Any, stats: str) -> None:
         asyncio.run(printer.request("gcode/script", script="M23 x"))
     assert err.value.status_code == 409
     assert printer.sent == []
+
+
+M112_SPELLINGS = ["M112", "M 112", "m112", "N10 M112", "N10M112", "M112*33"]
+
+
+@pytest.mark.parametrize("stats", ["paused", "printing", None])
+@pytest.mark.parametrize("spelling", M112_SPELLINGS)
+def test_any_spelling_of_the_stop_lets_the_whole_script_go(
+    tmp_path: Any, spelling: str, stats: Any
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = stats
+    script = "SDCARD_PRINT_FILE FILENAME=x\n" + spelling
+    asyncio.run(printer.request("gcode/script", script=script))
+    assert (printer.queries, printer.sent) == (0, [script])
+    # and alone it is the emergency stop
+    asyncio.run(printer.request("gcode/script", script=spelling))
+    assert printer.sent[-1] == "emergency_stop"
+
+
+@pytest.mark.parametrize("stats", ["paused", "printing"])
+@pytest.mark.parametrize("script", ["M 23 x", "N10 M23 x", "n10m23 x"])
+def test_any_spelling_of_a_start_is_checked(
+    tmp_path: Any, script: str, stats: str
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = stats
+    with pytest.raises(ServerError) as err:
+        asyncio.run(printer.request("gcode/script", script=script))
+    assert err.value.status_code == 409
+    assert printer.sent == []
+
+
+@pytest.mark.parametrize("script", ["M 24", "N10 M24"])
+def test_resume_is_not_a_start(tmp_path: Any, script: str) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = "paused"
+    asyncio.run(printer.request("gcode/script", script=script))
+    assert (printer.queries, printer.sent) == (0, [script])

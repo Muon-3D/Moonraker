@@ -85,7 +85,19 @@ FILE_LINE_RE = re.compile(
     r"|SDCARD_RESET_FILE(?![0-9A-Z_])|M23(?![0-9]))",
     re.IGNORECASE | re.MULTILINE
 )
+# M112 in any spelling that could be read as it, for the check above only
+M112_ANY_RE = re.compile(r"M112(?!\d)")
 PAUSE_QUERY_TIMEOUT = 5.
+
+
+def _plain_line(line: str) -> str:
+    """A G-code line as Klipper finds its command: no comment, no line number,
+    upper case, a letter joined to its number.  Only ever read, never sent."""
+    line = re.split("[;#]", line, maxsplit=1)[0].strip().upper()
+    line = re.sub(r"^N\s*\d+\s*", "", line)
+    return re.sub(r"^([A-Z])\s+(?=\d)", r"\1", line)
+
+
 PAUSED_REFUSAL = "A print is paused. Resume or cancel it first."
 PRINTING_REFUSAL = "A print is running."
 UNREAD_REFUSAL = "The printer's state could not be read. Try again."
@@ -648,7 +660,8 @@ class KlippyConnection:
             script = str(web_request.get_args().get("script", ""))
         if (
             rpc_method in ("emergency_stop", "pause_resume/cancel")
-            or STOP_LINE_RE.search(script)
+            or any(STOP_LINE_RE.match(_plain_line(line))
+                   for line in script.split("\n"))
             or is_emergency_stop_script(script)
         ):
             self.stop_count += 1
@@ -669,16 +682,19 @@ class KlippyConnection:
             raise ServerError(PRINTING_REFUSAL, 409)
 
     async def _check_file_script(self, script: str) -> None:
-        start = FILE_LINE_RE.search(script)
-        if start is None:
-            return
+        lines = [_plain_line(line) for line in script.split("\n")]
         # A script with the emergency stop anywhere in it is never held up:
         # it goes on whole
-        if any(map(is_emergency_stop_script, script.split("\n"))):
+        if any(map(M112_ANY_RE.match, lines)):
             return
-        # A script that stops or cancels first is not held up: by the time it
-        # starts anything, the paused print is gone
-        if STOP_LINE_RE.search(script, 0, start.start()):
+        for line in lines:
+            # A script that stops or cancels first is not held up: by the time
+            # it starts anything, the paused print is gone
+            if STOP_LINE_RE.match(line):
+                return
+            if FILE_LINE_RE.match(line):
+                break
+        else:
             return
         stops_before = self.stop_count
         await self.check_not_paused()
