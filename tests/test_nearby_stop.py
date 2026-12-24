@@ -13,7 +13,7 @@ import ipaddress
 import json
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import pytest
 import tornado.web
@@ -412,3 +412,27 @@ def test_a_foreign_host_is_refused(
     for headers in ({"Host": host}, {"Host": host, "Origin": f"http://{host}"}):
         assert _send(auth, STOP, "POST", LAN, headers)[0] == 401
         assert _read_identity(auth, LAN, headers)[0] == 401
+
+
+def test_unknown_user_names_are_counted_as_one(tmp_path: Any) -> None:
+    auth = _printer(_switch(tmp_path, None))
+    auth.login_timeout = 90
+
+    async def run() -> List[int]:
+        auth._credential_lock = asyncio.Lock()
+        auth._hash_lock = asyncio.Semaphore(1)
+        codes = []
+        for i in range(auth_mod.LOGIN_FAILURE_LIMIT + 5):
+            request = WebRequest(
+                "/access/login",
+                {"username": "nobody%d" % i + "x" * 1000, "password": "x"},
+                RequestType.POST, ip_addr=ipaddress.ip_address(LAN))
+            try:
+                await auth._handle_login(request)
+            except ServerError as e:
+                codes.append(e.status_code)
+        return codes
+
+    codes = asyncio.run(run())
+    assert codes[-5:] == [429] * 5 and 429 not in codes[:-5]
+    assert list(auth._login_failures) == [(ipaddress.ip_address(LAN), "")]

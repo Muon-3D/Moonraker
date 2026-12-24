@@ -72,7 +72,8 @@ HASH_ITER = 100000
 # an address of its own is refused.  Where many callers share one address (a
 # proxy that does not say who is behind it) refusing would let any one of them
 # shut out the rest, so there each attempt only waits LOGIN_SLOW_DELAY first,
-# and the right password still gets in.
+# and the right password still gets in.  User names that do not exist are all
+# counted as one, so made-up names take no memory.
 LOGIN_FAILURE_LIMIT = 10
 LOGIN_FAILURE_TIME = 60.
 LOGIN_SLOW_DELAY = 3.
@@ -417,7 +418,8 @@ class Authorization:
             )
         key: Optional[Tuple[IPAddr, str]] = None
         if ip is not None:
-            key = (ip, web_request.get_str('username', ""))
+            name = web_request.get_str('username', "")
+            key = (ip, name if name in self.users else "")
             await self._limit_sign_in(key)
         try:
             ret = await self._login_jwt_user(web_request)
