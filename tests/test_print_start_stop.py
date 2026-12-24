@@ -433,7 +433,41 @@ def test_any_other_script_goes_to_klipper_as_it_is(
 ) -> None:
     printer = _Printer(tmp_path)
     asyncio.run(printer.request("gcode/script", script=script))
-    assert printer.sent == [script]
+    first = ["emergency_stop"] if _has_m112(script) else []
+    assert printer.sent == first + [script]
+
+
+def _has_m112(script: str) -> bool:
+    return "M112" in map(
+        klippy_connection.klipper_command, script.split("\n"))
+
+
+@pytest.mark.parametrize("stats", ["standby", "printing", "paused", None])
+@pytest.mark.parametrize("script", [
+    "G28\nM112", "M112\nG28", "M109 S200\n n5 m112 ; now\nG1 X1",
+])
+def test_the_stop_in_a_longer_script_goes_first(
+    tmp_path: Any, script: str, stats: Any
+) -> None:
+    printer = _Printer(tmp_path)
+    printer.stats = stats
+    asyncio.run(printer.request("gcode/script", script=script))
+    assert (printer.queries, printer.sent) == (0, ["emergency_stop", script])
+
+
+def test_the_script_follows_a_stop_that_failed(tmp_path: Any) -> None:
+    printer = _Printer(tmp_path)
+    write = printer.klippy._write_request
+
+    async def failing(request: Any) -> None:
+        if request.rpc_method == "emergency_stop":
+            request.set_exception(ServerError("no answer", 500))
+        else:
+            await write(request)
+
+    printer.klippy._write_request = failing  # type: ignore
+    asyncio.run(printer.request("gcode/script", script="G28\nM112"))
+    assert printer.sent == ["G28\nM112"]
 
 
 def _octoprint(printer: _Printer, **args: Any) -> None:
@@ -457,7 +491,7 @@ def test_octoprint_stop_is_the_emergency_stop(
     assert printer.sent == ["emergency_stop"]
 
 
-@pytest.mark.parametrize("commands", [["M104 S0", "M112"], ["M112", "G28"]])
+@pytest.mark.parametrize("commands", [["M104 S0", "G28"], ["M117 M112"]])
 def test_octoprint_other_commands_are_sent_one_by_one(
     tmp_path: Any, commands: List[str]
 ) -> None:
@@ -466,6 +500,16 @@ def test_octoprint_other_commands_are_sent_one_by_one(
     # M112 as a command of its own is still the stop when its turn comes
     assert printer.sent == [
         "emergency_stop" if c == "M112" else c for c in commands]
+
+
+@pytest.mark.parametrize("commands", [["G28", "M112"], ["M112", "G28"]])
+def test_octoprint_stop_among_other_commands_goes_first(
+    tmp_path: Any, commands: List[str]
+) -> None:
+    printer = _Printer(tmp_path)
+    _octoprint(printer, commands=commands)
+    each = ["emergency_stop" if c == "M112" else c for c in commands]
+    assert printer.sent == ["emergency_stop"] + each
 
 
 def test_a_stop_during_an_upload_calls_off_its_print(tmp_path: Any) -> None:
@@ -561,7 +605,9 @@ def test_stops_and_resume_pass_unasked(
     printer.stats = stats
     asyncio.run(printer.request("gcode/script", script=script))
     assert printer.queries == 0
-    assert printer.sent == (["emergency_stop"] if script == "M112" else [script])
+    first = ["emergency_stop"] if _has_m112(script) else []
+    assert printer.sent == (
+        ["emergency_stop"] if script == "M112" else first + [script])
 
 
 @pytest.mark.parametrize(
@@ -768,7 +814,7 @@ def test_a_script_with_the_emergency_stop_is_never_held_up(
     printer.stats = stats
     asyncio.run(printer.request("gcode/script", script=script))
     assert printer.queries == 0
-    assert printer.sent == [script]
+    assert printer.sent == ["emergency_stop", script]
 
 
 @pytest.mark.parametrize("stats", ["paused", "printing"])
@@ -796,7 +842,8 @@ def test_any_spelling_of_the_stop_lets_the_whole_script_go(
     printer.stats = stats
     script = "SDCARD_PRINT_FILE FILENAME=x\n" + spelling
     asyncio.run(printer.request("gcode/script", script=script))
-    assert (printer.queries, printer.sent) == (0, [script])
+    assert (printer.queries, printer.sent) == (
+        0, ["emergency_stop", script])
     # and alone it is the emergency stop
     asyncio.run(printer.request("gcode/script", script=spelling))
     assert printer.sent[-1] == "emergency_stop"
@@ -837,7 +884,8 @@ def test_m112_is_read_as_the_pinned_klipper_reads_it(
     script = "\n".join([line, "M23 x"] if first else ["M23 x", line])
     if is_m112:
         asyncio.run(printer.request("gcode/script", script=script))
-        assert (printer.queries, printer.sent) == (0, [script])
+        assert (printer.queries, printer.sent) == (
+            0, ["emergency_stop", script])
         return
     with pytest.raises(ServerError) as err:
         asyncio.run(printer.request("gcode/script", script=script))
