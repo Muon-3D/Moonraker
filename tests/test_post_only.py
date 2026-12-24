@@ -34,9 +34,15 @@ from moonraker.common import (
     TransportType,
 )
 from moonraker.components import application
+from moonraker.components import authorization as auth_mod
 
 from test_muon_panel_login import _authorization
-from test_print_start_stop import NOT_ONLY_M112, ONLY_M112, _Printer
+from test_print_start_stop import (
+    NOT_ONLY_M112,
+    ONLY_M112,
+    _failing_stops,
+    _Printer,
+)
 
 # What Klipper registers: register_endpoint, register_mux_endpoint and
 # add_mux_endpoint in Muon3D_Klipper at 43f502c78, plus two from branches not
@@ -80,7 +86,8 @@ def _serve(
         defs = [APIDefinition.create(*args, **kw) for args, kw in definitions]
         app = tornado.web.Application(
             [(d.http_path, application.DynamicRequestHandler,
-              {"api_definition": d}) for d in defs],
+              {"api_definition": d}) for d in defs]
+            + [("/server/jsonrpc", application.RPCHandler)],
             server=server)
         sock, port = bind_unused_port()
         http = HTTPServer(app)
@@ -315,17 +322,18 @@ IP_HOST = "192.168.1.50"
 
 def _from_page(
     origin: Optional[str], host: str, path: str, verb: str = "POST",
-    body: Optional[bytes] = None, trusted: str = "127.0.0.0/8"
+    body: Optional[bytes] = None, trusted: str = "127.0.0.0/8",
+    extra: Any = None, signed: bool = True
 ) -> Any:
     """One request with that Origin and Host; returns (response, reached).
-    The real check_cors judges; sign-in is left out."""
+    The real check_cors judges; who is signed in is given."""
     auth = _authorization()
     auth.cors_domains = [
         d.replace(".", "\\.").replace("*", ".*") for d in M1_CORS]
     auth.trusted_ranges = [ipaddress.ip_network(trusted)]
 
-    async def signed_in(*_: Any) -> None:
-        return None
+    async def signed_in(*_: Any) -> Any:
+        return auth.users[auth_mod.API_USER] if signed else None
 
     auth.authenticate_request = signed_in  # type: ignore
     reached: List[str] = []
@@ -334,9 +342,9 @@ def _from_page(
         reached.append(web_request.get_endpoint())
         return "ok"
 
+    components = {"authorization": auth, **(extra or {})}
     server = SimpleNamespace(
-        lookup_component=lambda n, d=None: (
-            auth if n == "authorization" else d),
+        lookup_component=lambda n, d=None: components.get(n, d),
         is_verbose_enabled=lambda: False)
     definitions: List[Any] = [
         ((name, ["GET", "POST"], callback), {"is_remote": True})
@@ -381,7 +389,6 @@ def test_our_own_pages_may_change_things(
 
 @pytest.mark.parametrize("path,verb", [
     (_script_path("G28"), "POST"),
-    (_script_path("M112\nG28"), "POST"),
     ("/printer/pause_resume/cancel", "POST"),
     (f"{OCTOPRINT}?command=G28", "POST"),
     ("/server/thing", "POST"),
@@ -440,3 +447,49 @@ def test_which_json_rpc_requests_are_the_stop(call: Any, stop: bool) -> None:
 def test_reading_is_open_to_any_page_as_before() -> None:
     response, reached = _from_page(EVIL, IP_HOST, "/printer/objects/query")
     assert (response.code, reached) == (200, ["objects/query"])
+
+
+def _rpc_body(call: Any) -> bytes:
+    return json.dumps(call).encode()
+
+
+@pytest.mark.parametrize("path,body", [
+    (_script_path("G28\nM112"), None),
+    ("/printer/gcode/script", b'{"script": "M112\\nG28"}'),
+    (f"{OCTOPRINT}", b'{"commands": ["G28", "M112"]}'),
+    ("/server/jsonrpc",
+     _rpc_body(_rpc("printer.gcode.script", script="G28\nM112"))),
+    ("/server/jsonrpc", _rpc_body(
+        [_rpc("printer.restart"), _rpc("printer.emergency_stop")])),
+])
+@pytest.mark.parametrize("failures,message,tried", [
+    (0, application.FOREIGN_PAGE_STOPPED, 1),
+    (1, application.FOREIGN_PAGE_STOPPED, 2),
+    (2, application.FOREIGN_PAGE_UNSTOPPED, 2),
+])
+def test_a_refused_pages_script_still_sends_its_stop(
+    tmp_path: Any, path: str, body: Optional[bytes], failures: int,
+    message: str, tried: int
+) -> None:
+    printer = _printer(tmp_path)
+    stops = _failing_stops(printer, failures)
+    response, reached = _from_page(
+        EVIL, IP_HOST, path, body=body,
+        extra={"klippy_connection": printer.klippy})
+    assert (response.code, reached) == (403, [])
+    assert json.loads(response.body)["error"]["message"] == message
+    assert len(stops) == tried
+    assert set(printer.sent) <= {"emergency_stop"}
+
+
+def test_a_caller_who_may_not_stop_does_not_stop_over_json_rpc(
+    tmp_path: Any
+) -> None:
+    printer = _printer(tmp_path)
+    body = _rpc_body(_rpc("printer.gcode.script", script="G28\nM112"))
+    response, _ = _from_page(
+        EVIL, IP_HOST, "/server/jsonrpc", body=body, signed=False,
+        extra={"klippy_connection": printer.klippy})
+    assert json.loads(response.body)["error"]["message"] == (
+        application.FOREIGN_PAGE)
+    assert printer.sent == []

@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import logging
 
-from .muon_estop_script import is_emergency_stop_script
+from .muon_estop_script import is_emergency_stop_script, klipper_command
 from .utils import json_wrapper as jsonw
 
 # Annotation imports
-from typing import Any, Dict, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 READ = "read"
 CHANGE = "change"
@@ -86,36 +86,64 @@ def is_stop(endpoint: str, args: Dict[str, Any]) -> bool:
     """Is this request the emergency stop and nothing else?"""
     if endpoint == "emergency_stop":
         return True
+    script = _script_of(endpoint, args)
+    return script is not None and is_emergency_stop_script(script)
+
+
+def holds_stop(endpoint: str, args: Dict[str, Any]) -> bool:
+    """Is the emergency stop anywhere in this request?"""
+    if endpoint == "emergency_stop":
+        return True
+    script = _script_of(endpoint, args)
+    return script is not None and "M112" in map(
+        klipper_command, script.split("\n"))
+
+
+def _script_of(endpoint: str, args: Dict[str, Any]) -> Optional[str]:
+    """The G-code this request would run, None if it runs none."""
     if endpoint == "gcode/script":
         script = args.get("script")
     elif endpoint == "/api/printer/command":
         commands = args.get("commands") or [args.get("command") or ""]
         if not isinstance(commands, list):
-            return False
+            return None
         if not all(isinstance(c, str) for c in commands):
-            return False
+            return None
         script = "\n".join(commands)
     else:
-        return False
-    return isinstance(script, str) and is_emergency_stop_script(script)
+        return None
+    return script if isinstance(script, str) else None
 
 
 def is_stop_rpc(body: bytes) -> bool:
     """Is every call in this JSON-RPC request the emergency stop?"""
+    calls = _rpc_calls(body)
+    return bool(calls) and all(
+        call is not None and is_stop(*call) for call in calls)
+
+
+def holds_stop_rpc(body: bytes) -> bool:
+    """Is the emergency stop in any call of this JSON-RPC request?"""
+    return any(
+        call is not None and holds_stop(*call) for call in _rpc_calls(body))
+
+
+def _rpc_calls(body: bytes) -> List[Optional[Tuple[str, Dict[str, Any]]]]:
+    """(endpoint, params) of each call, None if not for the printer."""
     try:
         data = jsonw.loads(body)
     except Exception:
-        return False
-    calls = data if isinstance(data, list) else [data]
-    for call in calls:
-        if not isinstance(call, dict):
-            return False
-        method = call.get("method")
-        params = call.get("params", {})
-        if not isinstance(method, str) or not isinstance(params, dict):
-            return False
-        if not method.startswith("printer."):
-            return False
-        if not is_stop(method[len("printer."):].replace(".", "/"), params):
-            return False
-    return bool(calls)
+        return []
+    calls: List[Optional[Tuple[str, Dict[str, Any]]]] = []
+    for call in data if isinstance(data, list) else [data]:
+        method = call.get("method") if isinstance(call, dict) else None
+        params = call.get("params", {}) if isinstance(call, dict) else None
+        if (
+            isinstance(method, str) and method.startswith("printer.")
+            and isinstance(params, dict)
+        ):
+            endpoint = method[len("printer."):].replace(".", "/")
+            calls.append((endpoint, params))
+        else:
+            calls.append(None)
+    return calls

@@ -20,6 +20,7 @@ import tornado.web
 import tornado.websocket
 from asyncio import Lock
 from inspect import isclass
+from types import SimpleNamespace
 from tornado.escape import url_unescape, url_escape
 from tornado.routing import Rule, PathMatches, RuleRouter
 from tornado.http1connection import HTTP1Connection
@@ -35,6 +36,8 @@ from ..muon_klipper_endpoints import (
     READ,
     SEND_AS_POST,
     get_allowed,
+    holds_stop,
+    holds_stop_rpc,
     is_stop,
     is_stop_rpc,
 )
@@ -560,12 +563,20 @@ def _set_cors_headers(req_hdlr: tornado.web.RequestHandler) -> None:
 
 CHANGING_METHODS = ("POST", "PUT", "DELETE")
 FOREIGN_PAGE = "This page may not control this printer."
+FOREIGN_PAGE_STOPPED = f"{FOREIGN_PAGE} The emergency stop was sent."
+FOREIGN_PAGE_UNSTOPPED = (
+    f"{FOREIGN_PAGE} The emergency stop was not confirmed. "
+    "Stop it on the printer's screen, or unplug it.")
 
-def _refuse_foreign_page(req_hdlr: Any) -> None:
+async def _refuse_foreign_page(req_hdlr: Any) -> None:
     """A web page of another origin may not change anything.  The test is the
     websocket's: no Origin, the Origin's host and port are the Host header, or
     cors_domains and the trusted addresses (cors_enabled) accept it.  The
-    emergency stop, and reading, are open_to_any_page."""
+    emergency stop, and reading, are open_to_any_page.
+
+    A stop among other commands is not dropped with them: it is sent, and the
+    rest is not.  Call this after sign-in, so that only a caller who may stop
+    the printer does."""
     request = req_hdlr.request
     origin: Optional[str] = request.headers.get("Origin")
     if origin is None or request.method not in CHANGING_METHODS:
@@ -574,8 +585,24 @@ def _refuse_foreign_page(req_hdlr: Any) -> None:
         req_hdlr, origin
     ):
         return
-    if not req_hdlr.open_to_any_page():
+    if req_hdlr.open_to_any_page():
+        return
+    if not req_hdlr.holds_a_stop():
         raise tornado.web.HTTPError(403, reason=FOREIGN_PAGE)
+    klippy: Klippy = req_hdlr.server.lookup_component("klippy_connection")
+    sent: List[bool] = []
+
+    async def send() -> None:
+        await klippy.request(WebRequest("emergency_stop", {}))
+        sent.append(True)
+
+    try:
+        await klippy.stop_first(send)
+    except ServerError:
+        # What stop_first says of a second try; `sent` has the outcome
+        pass
+    raise tornado.web.HTTPError(
+        403, reason=FOREIGN_PAGE_STOPPED if sent else FOREIGN_PAGE_UNSTOPPED)
 
 
 class AuthorizedRequestHandler(
@@ -598,13 +625,15 @@ class AuthorizedRequestHandler(
             self.cors_enabled = await auth.check_cors(origin)
             if self.cors_enabled:
                 _set_cors_headers(self)
-        _refuse_foreign_page(self)
-        if auth is not None:
             self.current_user = await auth.authenticate_request(
                 self.request, self.auth_required
             )
+        await _refuse_foreign_page(self)
 
     def open_to_any_page(self) -> bool:
+        return False
+
+    def holds_a_stop(self) -> bool:
         return False
 
     def options(self, *args, **kwargs) -> None:
@@ -658,13 +687,15 @@ class AuthorizedFileHandler(
             self.cors_enabled = await auth.check_cors(origin)
             if self.cors_enabled:
                 _set_cors_headers(self)
-        _refuse_foreign_page(self)
-        if auth is not None:
             self.current_user = await auth.authenticate_request(
                 self.request, self._check_need_auth()
             )
+        await _refuse_foreign_page(self)
 
     def open_to_any_page(self) -> bool:
+        return False
+
+    def holds_a_stop(self) -> bool:
         return False
 
     def options(self, *args, **kwargs) -> None:
@@ -799,6 +830,12 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         except ServerError:
             return False
 
+    def holds_a_stop(self) -> bool:
+        try:
+            return holds_stop(self.api_defintion.endpoint, self.parse_args())
+        except ServerError:
+            return False
+
     async def get(self, *args, **kwargs) -> None:
         await self._process_http_request(RequestType.GET)
 
@@ -868,6 +905,17 @@ class RPCHandler(AuthorizedRequestHandler, APITransport):
 
     def open_to_any_page(self) -> bool:
         return is_stop_rpc(self.request.body)
+
+    def holds_a_stop(self) -> bool:
+        if not holds_stop_rpc(self.request.body):
+            return False
+        # This route is signed in call by call: may this caller stop?
+        stop: Any = SimpleNamespace(endpoint="emergency_stop", auth_required=True)
+        try:
+            self.screen_rpc_request(stop, RequestType.POST, {})
+        except ServerError:
+            return False
+        return True
 
     @property
     def transport_type(self) -> TransportType:
