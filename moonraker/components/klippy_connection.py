@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 import os
-import re
 import time
 import logging
 import getpass
@@ -70,8 +69,6 @@ UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 # gets that time with the request (`start_by`, on this host's time.monotonic())
 # and also refuses one that it only read when it was over.
 START_TIME = 15.
-START_SCRIPT = re.compile(
-    r"\b(SDCARD_PRINT_FILE|M24|PRINT_START|RESUME)\b", re.IGNORECASE)
 
 # How often a request with no timeout re-checks itself, and the least time
 # between two "pending" log lines for the same Klippy method (KAN-2243).
@@ -79,8 +76,11 @@ PENDING_CHECK_INTERVAL = 60.
 PENDING_LOG_INTERVAL = 60.
 # Commands (klipper_command) that stop or cancel
 STOP_COMMANDS = frozenset(("M112", "CANCEL_PRINT", "CANCEL_AND_CLOSE"))
-# KAN-13311: commands that start a file
-START_COMMANDS = frozenset(("SDCARD_PRINT_FILE", "SDCARD_RESET_FILE", "M23"))
+# KAN-13311: commands that replace or start a file, refused over a print that
+# is paused or running
+FILE_COMMANDS = frozenset(("SDCARD_PRINT_FILE", "SDCARD_RESET_FILE", "M23"))
+# Every command that starts or restarts motion, stamped with `start_by`
+START_COMMANDS = FILE_COMMANDS | {"M24", "PRINT_START", "RESUME"}
 PAUSE_QUERY_TIMEOUT = 5.
 
 
@@ -104,6 +104,12 @@ MAX_ABANDONED = 1000
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
 PY_EXEC_KEY = "klippy_connection.executable"
+
+def start_command(line: str) -> str:
+    """The command of one G-code line if it starts something, else ""."""
+    command = klipper_command(line)
+    return command if command in START_COMMANDS else ""
+
 
 class KlippyConnection:
     def __init__(self, config: ConfigHelper) -> None:
@@ -695,7 +701,7 @@ class KlippyConnection:
             # it starts anything, the paused print is gone
             if command in STOP_COMMANDS:
                 return
-            if command in START_COMMANDS:
+            if command in FILE_COMMANDS:
                 break
         else:
             return
@@ -851,7 +857,7 @@ class KlippyConnection:
         args = web_request.get_args()
         if rpc_method == "pause_resume/resume" or (
             rpc_method == "gcode/script"
-            and START_SCRIPT.search(str(args.get("script", "")))
+            and any(map(start_command, str(args.get("script", "")).split("\n")))
         ):
             args = {"start_by": time.monotonic() + START_TIME, **args}
         # Create a base klippy request

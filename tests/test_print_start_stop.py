@@ -650,7 +650,7 @@ def test_a_start_line_is_read_past_any_white_space(
     space: str, command: str
 ) -> None:
     assert klippy_connection.klipper_command(
-        space + command) in klippy_connection.START_COMMANDS
+        space + command) in klippy_connection.FILE_COMMANDS
 
 
 def test_a_cancel_calls_off_a_usb_print_waiting_its_turn(tmp_path: Any) -> None:
@@ -881,6 +881,27 @@ def test_m23_and_a_tab_before_a_number_is_no_command_to_klipper(
     # cmd_default looks for a space: with a tab the command is unknown
     script = "M23\t3dbenchy.gcode"
     assert klippy_connection.klipper_command(script) == "M23\t3"
+    printer = _Printer(tmp_path)
+    printer.stats = "paused"
+    asyncio.run(printer.request("gcode/script", script=script))
+    assert (printer.queries, printer.sent) == (0, [script])
+
+
+@pytest.mark.parametrize("script,starts", [
+    ("SDCARD_PRINT_FILE FILENAME=a", True), ("SDCARD_RESET_FILE", True),
+    ("N5 M23 3d.gcode", True), ("M24", True), ("print_start BED=60", True),
+    ("M107\nresume", True), ("G28", False), ("M117 RESUME", False),
+    ("; M24", False), ("_RESUME_NOW", False),
+])
+def test_one_reading_of_what_is_a_start(script: str, starts: bool) -> None:
+    lines = script.split("\n")
+    assert any(map(klippy_connection.start_command, lines)) is starts
+
+
+@pytest.mark.parametrize("script", ["RESUME", "M24", "PRINT_START"])
+def test_a_paused_print_may_still_be_resumed(
+    tmp_path: Any, script: str
+) -> None:
     printer = _Printer(tmp_path)
     printer.stats = "paused"
     asyncio.run(printer.request("gcode/script", script=script))
