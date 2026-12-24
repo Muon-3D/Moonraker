@@ -176,13 +176,13 @@ def test_only_a_proxy_on_the_printer_names_the_caller(
     ("http://m1.local", 200),
     ("https://control.muon3d.com", 200),
     ("http://192.168.1.10", 200),
-    ("http://printer.lan", 200),  # the page was served by this name
+    ("http://printer.local", 200),  # the page was served by this name
 ])
 def test_a_foreign_website_stays_refused(
     tmp_path: Any, origin: str, code: int
 ) -> None:
     auth = _printer(_switch(tmp_path, None))
-    headers = {"Origin": origin, "Host": "printer.lan"}
+    headers = {"Origin": origin, "Host": "printer.local"}
     assert _send(auth, STOP, "POST", LAN, headers)[0] == code
 
 
@@ -378,3 +378,37 @@ def test_a_shared_address_is_slowed_and_never_shut_out(
     assert len(auth._login_failures) == 0
     assert _send(auth, STOP, "POST", LAN)[0] == 200
     assert _read_identity(auth, LAN)[0] == 200
+
+
+@pytest.mark.parametrize("host", [
+    "10.42.0.1", "10.42.0.1:80", "127.0.0.1", "127.0.0.1:7125", "localhost",
+    "localhost:7125", "muon-m1-1234.local", "Muon-M1-1234.local:80",
+    "muon-m1-1234.local.", "printer.tail1234.ts.net", "192.168.1.20",
+    "192.168.1.20:80", "[fe80::1]", "[fe80::1]:80", "[fd00::2]:7125",
+    "[2001:db8::5]", "muon-m1-1234", "muon-m1-1234:80", "muon-m1-1234.lan",
+    "muon-m1-1234.home.arpa",
+])
+def test_the_printer_is_asked_by_one_of_its_names(
+    tmp_path: Any, monkeypatch: Any, host: str
+) -> None:
+    monkeypatch.setattr(
+        auth_mod.socket, "gethostname", lambda: "Muon-M1-1234")
+    auth = _printer(_switch(tmp_path, None))
+    assert _send(auth, STOP, "POST", LAN, {"Host": host})[0] == 200
+    assert _read_identity(auth, LAN, {"Host": host})[0] == 200
+
+
+@pytest.mark.parametrize("host", [
+    "example.com", "example.com:80", "printer.local.example.com",
+    "ts.net.example.com", "muon-m1-1234.example.com", "localhost.example.com",
+    "192.168.1.20.example.com", "other", "[::1",
+])
+def test_a_foreign_host_is_refused(
+    tmp_path: Any, monkeypatch: Any, host: str
+) -> None:
+    monkeypatch.setattr(
+        auth_mod.socket, "gethostname", lambda: "Muon-M1-1234")
+    auth = _printer(_switch(tmp_path, None))
+    for headers in ({"Host": host}, {"Host": host, "Origin": f"http://{host}"}):
+        assert _send(auth, STOP, "POST", LAN, headers)[0] == 401
+        assert _read_identity(auth, LAN, headers)[0] == 401

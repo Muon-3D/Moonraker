@@ -1209,11 +1209,38 @@ class Authorization:
         except (AttributeError, TypeError, ValueError):
             return None
 
+    @staticmethod
+    def _own_host(host: str) -> bool:
+        """A Host header that names this printer: an address, or a name that
+        is only ever resolved on a network of the owner's."""
+        try:
+            name = (urlsplit("//" + host).hostname or "").rstrip(".")
+        except ValueError:
+            return False
+        try:
+            ipaddress.ip_address(name.split("%", 1)[0])
+        except ValueError:
+            pass
+        else:
+            return True
+        if name == "localhost" or name.endswith(
+            (".local", ".localhost", ".ts.net", ".home.arpa")
+        ):
+            return True
+        own = socket.gethostname().lower().rstrip(".")
+        short = own.split(".", 1)[0]
+        return name in (own, short, f"{short}.lan", f"{short}.home",
+                        f"{short}.localdomain")
+
     async def _from_own_network(self, request: HTTPServerRequest) -> bool:
         """A caller on the printer's own networks, not sent by a foreign
         website."""
         ip = self._client_address(request)
         if ip is None or not await self._check_authorized_ip(ip):
+            return False
+        # Asked for by one of the printer's own names (a browser always says)
+        host_header: Optional[str] = request.headers.get("Host")
+        if host_header is not None and not self._own_host(host_header):
             return False
         origin: Optional[str] = request.headers.get("Origin")
         if origin is None:

@@ -528,7 +528,9 @@ default_source: moonraker
 nearby_estop_path: /run/muon-link/nearby_estop
 #   The file that holds the owner's "Anyone nearby can emergency-stop" switch.
 #   Unless it says "off", POST /printer/emergency_stop needs no sign-in from
-#   the printer's own networks.  The default is shown.
+#   the printer's own networks.  The request must name the printer in its
+#   Host header: an IP address, "localhost", the host name, or a name ending
+#   in ".local" or ".ts.net".  The default is shown.
 ```
 
 /// Tip
