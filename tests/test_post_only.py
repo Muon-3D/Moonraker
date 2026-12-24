@@ -16,6 +16,7 @@ import logging
 import pathlib
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
+from unittest import mock
 from urllib.parse import quote
 
 import pytest
@@ -24,6 +25,7 @@ from tornado.httpclient import AsyncHTTPClient
 from tornado.httpserver import HTTPServer
 from tornado.testing import bind_unused_port
 
+from moonraker import muon_access_policy
 from moonraker import muon_klipper_endpoints as endpoints
 from moonraker.common import (
     APIDefinition,
@@ -33,7 +35,8 @@ from moonraker.common import (
     RequestType,
     TransportType,
 )
-from moonraker.components import application
+from moonraker.utils.exceptions import ServerError
+from moonraker.components import application, klippy_connection
 from moonraker.components import authorization as auth_mod
 
 from test_muon_panel_login import _authorization
@@ -90,7 +93,7 @@ def _serve(
             + [("/server/jsonrpc", application.RPCHandler)],
             server=server)
         sock, port = bind_unused_port()
-        http = HTTPServer(app)
+        http = HTTPServer(app, xheaders=True)
         http.add_sockets([sock])
         client = AsyncHTTPClient(force_instance=True)
         responses = []
@@ -346,10 +349,14 @@ def _from_page(
     server = SimpleNamespace(
         lookup_component=lambda n, d=None: components.get(n, d),
         is_verbose_enabled=lambda: False)
+    klippy = components.get("klippy_connection")
+    stop = callback if klippy is None else klippy.request
     definitions: List[Any] = [
+        (("emergency_stop", ["GET", "POST"], stop), {"is_remote": True})
+    ]
+    definitions += [
         ((name, ["GET", "POST"], callback), {"is_remote": True})
-        for name in ("emergency_stop", "gcode/script", "objects/query",
-                     "pause_resume/cancel")
+        for name in ("gcode/script", "objects/query", "pause_resume/cancel")
     ]
     both = RequestType.POST | RequestType.DELETE
     definitions += [
@@ -463,9 +470,9 @@ def _rpc_body(call: Any) -> bytes:
         [_rpc("printer.restart"), _rpc("printer.emergency_stop")])),
 ])
 @pytest.mark.parametrize("failures,message,tried", [
-    (0, application.FOREIGN_PAGE_STOPPED, 1),
-    (1, application.FOREIGN_PAGE_STOPPED, 2),
-    (2, application.FOREIGN_PAGE_UNSTOPPED, 2),
+    (0, klippy_connection.STOP_ONLY, 1),
+    (1, klippy_connection.STOP_ONLY, 2),
+    (2, klippy_connection.STOP_UNCONFIRMED, 2),
 ])
 def test_a_refused_pages_script_still_sends_its_stop(
     tmp_path: Any, path: str, body: Optional[bytes], failures: int,
@@ -493,3 +500,107 @@ def test_a_caller_who_may_not_stop_does_not_stop_over_json_rpc(
     assert json.loads(response.body)["error"]["message"] == (
         application.FOREIGN_PAGE)
     assert printer.sent == []
+
+
+def _refused_script(
+    tmp_path: Any, verb: str, script: str, refuse: bool = False,
+    signed: bool = True, password: bool = False, ip: str = IP_HOST
+) -> Any:
+    """The real handler, sign-in and stop; `refuse` is a console that this
+    caller may not use (the stop they may).  Returns (response, sent)."""
+    printer = _printer(tmp_path)
+    auth = _authorization()
+    auth.cors_domains = []
+    auth.nearby_estop_path = str(tmp_path / "nearby_estop")
+    handle = SimpleNamespace(cancel=lambda: None)
+    auth.server.loop.delay_callback = lambda *_a: handle  # type: ignore
+    if password:
+        asyncio.run(auth.set_panel_login("correct horse"))
+
+    if signed:
+        async def signed_in(*_: Any) -> Any:
+            return auth.users[auth_mod.API_USER]
+        auth.authenticate_request = signed_in  # type: ignore
+    printer.server.components.update(
+        authorization=auth, klippy_connection=printer.klippy)
+
+    async def console(web_request: Any) -> str:
+        return await printer.klippy.request(web_request)
+
+    definitions = [
+        (("emergency_stop", ["GET", "POST"], printer.klippy.request),
+         {"is_remote": True}),
+        (("gcode/script", ["GET", "POST"], console), {"is_remote": True}),
+    ]
+    check = muon_access_policy.check_access
+
+    def check_access(endpoint: str, *args: Any) -> None:
+        if refuse and endpoint == "gcode/script":
+            raise ServerError("Your role may not use the console", 403)
+        check(endpoint, *args)
+
+    body = None
+    path = _script_path(script)
+    if verb == "RPC":
+        verb, path = "POST", "/server/jsonrpc"
+        body = _rpc_body(_rpc("printer.gcode.script", script=script))
+        rpc = JsonRPC(printer.server)  # type: ignore[arg-type]
+        printer.server.components["jsonrpc"] = rpc
+    with mock.patch.object(muon_access_policy, "check_access", check_access):
+        if body is not None:
+            APIDefinition._cache.clear()
+            for args, kwargs in definitions:
+                definition = APIDefinition.create(*args, **kwargs)
+                for request_type, name in definition.rpc_items():
+                    rpc.register_method(name, request_type, definition)
+        response, = _serve(
+            printer.server, definitions, [(verb, path, body)],
+            {"X-Real-IP": ip})
+    return response, printer.sent
+
+
+def _message(response: Any) -> str:
+    return json.loads(response.body)["error"]["message"]
+
+
+def test_a_refused_get_still_stops(tmp_path: Any) -> None:
+    response, sent = _refused_script(tmp_path, "GET", "G28\nM112")
+    assert (response.code, sent) == (405, ["emergency_stop"])
+    assert _message(response) == klippy_connection.STOP_ONLY
+
+
+@pytest.mark.parametrize("verb,code", [("POST", 403), ("RPC", 200)])
+def test_a_caller_refused_the_console_still_stops(
+    tmp_path: Any, verb: str, code: int
+) -> None:
+    response, sent = _refused_script(
+        tmp_path, verb, "G28\nM112", refuse=True)
+    assert (response.code, sent) == (code, ["emergency_stop"])
+    error = json.loads(response.body)["error"]
+    assert error["message"] == klippy_connection.STOP_ONLY
+    if verb == "RPC":
+        assert error["code"] == 403
+
+
+@pytest.mark.parametrize("verb", ["GET", "POST"])
+def test_a_caller_who_may_not_stop_does_not(tmp_path: Any, verb: str) -> None:
+    # not signed in, a password set, not from the printer's own networks
+    response, sent = _refused_script(
+        tmp_path, verb, "G28\nM112", signed=False, password=True,
+        ip="8.8.8.8")
+    assert (response.code, sent) == (401, [])
+
+
+def test_a_nearby_caller_who_is_not_signed_in_still_stops(
+    tmp_path: Any
+) -> None:
+    # the nearby emergency stop, by its own rule
+    response, sent = _refused_script(
+        tmp_path, "POST", "G28\nM112", signed=False, password=True)
+    assert (response.code, sent) == (401, ["emergency_stop"])
+    assert _message(response) == klippy_connection.STOP_ONLY
+
+
+def test_the_stop_alone_is_sent_as_ever(tmp_path: Any) -> None:
+    response, sent = _refused_script(tmp_path, "POST", "M112")
+    assert (response.code, sent) == (200, ["emergency_stop"])

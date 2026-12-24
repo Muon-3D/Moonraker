@@ -16,7 +16,7 @@ import itertools
 import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
-from ..common import KlippyState, RequestType, WebRequest
+from ..common import APIDefinition, KlippyState, RequestType, WebRequest
 from ..muon_estop_script import is_emergency_stop_script, klipper_command
 from ..muon_klipper_endpoints import note_endpoint
 
@@ -36,7 +36,8 @@ from typing import (
     Union
 )
 if TYPE_CHECKING:
-    from ..common import APITransport, BaseRemoteConnection
+    from ..common import APITransport, BaseRemoteConnection, UserInfo
+    from ..utils import IPAddress
     from ..confighelper import ConfigHelper
     from .klippy_apis import KlippyAPI
     from .file_manager.file_manager import FileManager
@@ -83,6 +84,8 @@ STOP_UNCONFIRMED = (
     "The emergency stop was not confirmed. The script was not sent. "
     "Stop it on the printer's screen, or unplug it.")
 STOP_SENT_NOT_RUN = "The emergency stop was sent. The script was not run."
+# The answer to a refused request whose stop went out all the same
+STOP_ONLY = "Only the emergency stop was sent."
 # KAN-13311: commands that replace or start a file, refused over a print that
 # is paused or running
 FILE_COMMANDS = frozenset(("SDCARD_PRINT_FILE", "SDCARD_RESET_FILE", "M23"))
@@ -769,6 +772,41 @@ class KlippyConnection:
             logging.exception("Emergency stop, second try")
             raise ServerError(STOP_UNCONFIRMED, 503) from None
         raise ServerError(STOP_SENT_NOT_RUN, 409)
+
+    async def stop_for_refused(
+        self, transport: Optional[APITransport], ip_addr: Optional[IPAddress],
+        user: Optional[UserInfo]
+    ) -> Optional[str]:
+        """A request with the stop in it was refused.  The stop alone is asked
+        for as this caller, under its own rules: None if those refuse it too,
+        else what the refusal's answer is to say."""
+        api_def = APIDefinition.get_cache().get("emergency_stop")
+        if api_def is None:
+            return None
+
+        def ask() -> Awaitable[Any]:
+            if transport is not None:
+                transport.screen_rpc_request(api_def, RequestType.POST, {})
+            return api_def.request(
+                {}, RequestType.POST, transport, ip_addr, user)
+
+        try:
+            # What may not be asked for raises here, before anything is sent
+            pending = [ask()]
+        except ServerError:
+            return None
+        sent: List[bool] = []
+
+        async def send() -> None:
+            await (pending.pop() if pending else ask())
+            sent.append(True)
+
+        try:
+            await self.stop_first(send)
+        except ServerError:
+            # What stop_first says of a second try; `sent` has the outcome
+            pass
+        return STOP_ONLY if sent else STOP_UNCONFIRMED
 
     def _stop_request(self, web_request: WebRequest) -> WebRequest:
         return WebRequest(

@@ -7,6 +7,7 @@
 from __future__ import annotations
 import asyncio
 import os
+import copy
 import mimetypes
 import logging
 import traceback
@@ -20,7 +21,6 @@ import tornado.web
 import tornado.websocket
 from asyncio import Lock
 from inspect import isclass
-from types import SimpleNamespace
 from tornado.escape import url_unescape, url_escape
 from tornado.routing import Rule, PathMatches, RuleRouter
 from tornado.http1connection import HTTP1Connection
@@ -563,20 +563,12 @@ def _set_cors_headers(req_hdlr: tornado.web.RequestHandler) -> None:
 
 CHANGING_METHODS = ("POST", "PUT", "DELETE")
 FOREIGN_PAGE = "This page may not control this printer."
-FOREIGN_PAGE_STOPPED = f"{FOREIGN_PAGE} The emergency stop was sent."
-FOREIGN_PAGE_UNSTOPPED = (
-    f"{FOREIGN_PAGE} The emergency stop was not confirmed. "
-    "Stop it on the printer's screen, or unplug it.")
 
-async def _refuse_foreign_page(req_hdlr: Any) -> None:
+def _refuse_foreign_page(req_hdlr: Any) -> None:
     """A web page of another origin may not change anything.  The test is the
     websocket's: no Origin, the Origin's host and port are the Host header, or
     cors_domains and the trusted addresses (cors_enabled) accept it.  The
-    emergency stop, and reading, are open_to_any_page.
-
-    A stop among other commands is not dropped with them: it is sent, and the
-    rest is not.  Call this after sign-in, so that only a caller who may stop
-    the printer does."""
+    emergency stop, and reading, are open_to_any_page."""
     request = req_hdlr.request
     origin: Optional[str] = request.headers.get("Origin")
     if origin is None or request.method not in CHANGING_METHODS:
@@ -585,24 +577,8 @@ async def _refuse_foreign_page(req_hdlr: Any) -> None:
         req_hdlr, origin
     ):
         return
-    if req_hdlr.open_to_any_page():
-        return
-    if not req_hdlr.holds_a_stop():
+    if not req_hdlr.open_to_any_page():
         raise tornado.web.HTTPError(403, reason=FOREIGN_PAGE)
-    klippy: Klippy = req_hdlr.server.lookup_component("klippy_connection")
-    sent: List[bool] = []
-
-    async def send() -> None:
-        await klippy.request(WebRequest("emergency_stop", {}))
-        sent.append(True)
-
-    try:
-        await klippy.stop_first(send)
-    except ServerError:
-        # What stop_first says of a second try; `sent` has the outcome
-        pass
-    raise tornado.web.HTTPError(
-        403, reason=FOREIGN_PAGE_STOPPED if sent else FOREIGN_PAGE_UNSTOPPED)
 
 
 class AuthorizedRequestHandler(
@@ -612,6 +588,7 @@ class AuthorizedRequestHandler(
         self.server: Server = self.settings['server']
         self.auth_required: bool = True
         self.cors_enabled = False
+        self.signed_in = False
 
     def set_default_headers(self) -> None:
         if getattr(self, "cors_enabled", False):
@@ -628,12 +605,10 @@ class AuthorizedRequestHandler(
             self.current_user = await auth.authenticate_request(
                 self.request, self.auth_required
             )
-        await _refuse_foreign_page(self)
+        self.signed_in = True
+        _refuse_foreign_page(self)
 
     def open_to_any_page(self) -> bool:
-        return False
-
-    def holds_a_stop(self) -> bool:
         return False
 
     def options(self, *args, **kwargs) -> None:
@@ -690,12 +665,9 @@ class AuthorizedFileHandler(
             self.current_user = await auth.authenticate_request(
                 self.request, self._check_need_auth()
             )
-        await _refuse_foreign_page(self)
+        _refuse_foreign_page(self)
 
     def open_to_any_page(self) -> bool:
-        return False
-
-    def holds_a_stop(self) -> bool:
         return False
 
     def options(self, *args, **kwargs) -> None:
@@ -830,11 +802,48 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         except ServerError:
             return False
 
-    def holds_a_stop(self) -> bool:
+    async def prepare(self) -> None:
         try:
-            return holds_stop(self.api_defintion.endpoint, self.parse_args())
-        except ServerError:
-            return False
+            await super().prepare()
+        except tornado.web.HTTPError as e:
+            raise await self._with_stop(e)
+
+    async def _with_stop(
+        self, refusal: tornado.web.HTTPError
+    ) -> tornado.web.HTTPError:
+        """A refused script with the stop in it still stops the printer, if
+        this caller may stop it.  The status stays, the text says what went."""
+        endpoint = self.api_defintion.endpoint
+        klippy = self.server.lookup_component("klippy_connection", None)
+        if klippy is None or endpoint == "emergency_stop":
+            return refusal
+        try:
+            if not holds_stop(endpoint, self.parse_args()):
+                return refusal
+            user = (
+                self.current_user if self.signed_in
+                else await self._sign_in_for_stop()
+            )
+        except Exception:
+            logging.debug("No stop from a refused request", exc_info=True)
+            return refusal
+        text = await klippy.stop_for_refused(
+            None, parse_ip_address(self.request.remote_ip or ""), user)
+        if text is None:
+            return refusal
+        return tornado.web.HTTPError(refusal.status_code, reason=text)
+
+    async def _sign_in_for_stop(self) -> Optional[UserInfo]:
+        """Sign-in refused this request; would it take this caller's stop?"""
+        validate_real_ip_header(self.request.headers)
+        auth: AuthComp = self.server.lookup_component('authorization', None)
+        if auth is None:
+            return None
+        request = copy.copy(self.request)
+        request.method = "POST"
+        prefix = request.path[:-len(self.api_defintion.http_path)]
+        request.path = f"{prefix}/printer/emergency_stop"
+        return await auth.authenticate_request(request, True)
 
     async def get(self, *args, **kwargs) -> None:
         await self._process_http_request(RequestType.GET)
@@ -859,7 +868,7 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
 
     async def _process_http_request(self, req_type: RequestType) -> None:
         if req_type not in self.api_defintion.request_types:
-            raise tornado.web.HTTPError(405)
+            raise await self._with_stop(tornado.web.HTTPError(405))
         args = self.parse_args()
         endpoint = self.api_defintion.endpoint
         # Klipper's own endpoints are the ones without a leading slash
@@ -868,7 +877,8 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
             and not endpoint.startswith("/")
             and not get_allowed(endpoint, args)
         ):
-            raise tornado.web.HTTPError(405, reason=SEND_AS_POST)
+            raise await self._with_stop(
+                tornado.web.HTTPError(405, reason=SEND_AS_POST))
         transport = self.get_associated_websocket()
         req = f"{self.request.method} {self.request.path}"
         self._log_debug(f"HTTP Request::{req}", args)
@@ -877,10 +887,16 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
             self._response_sent = asyncio.get_running_loop().create_future()
             # MUON, KAN-203: pass the headers on, so a component can apply
             # its own CSRF and DNS-rebinding checks (WebRequest.get_http_headers)
-            result = await self.api_defintion.request(
-                args, req_type, transport, ip, self.current_user,
-                self.request.headers, self._response_sent
-            )
+            try:
+                pending = self.api_defintion.request(
+                    args, req_type, transport, ip, self.current_user,
+                    self.request.headers, self._response_sent
+                )
+            except ServerError as e:
+                # Refused, not tried
+                raise await self._with_stop(tornado.web.HTTPError(
+                    e.status_code, reason=str(e))) from e
+            result = await pending
         except ServerError as e:
             if self.server.is_verbose_enabled():
                 logging.exception("API Request Failure")
@@ -906,16 +922,22 @@ class RPCHandler(AuthorizedRequestHandler, APITransport):
     def open_to_any_page(self) -> bool:
         return is_stop_rpc(self.request.body)
 
-    def holds_a_stop(self) -> bool:
-        if not holds_stop_rpc(self.request.body):
-            return False
-        # This route is signed in call by call: may this caller stop?
-        stop: Any = SimpleNamespace(endpoint="emergency_stop", auth_required=True)
+    async def prepare(self) -> None:
         try:
-            self.screen_rpc_request(stop, RequestType.POST, {})
-        except ServerError:
-            return False
-        return True
+            await super().prepare()
+        except tornado.web.HTTPError as e:
+            # The whole request refused (each call's own refusal is JsonRPC's)
+            klippy = self.server.lookup_component("klippy_connection", None)
+            if (
+                klippy is None or not self.signed_in
+                or not holds_stop_rpc(self.request.body)
+            ):
+                raise
+            text = await klippy.stop_for_refused(
+                self, self.ip_addr, self.current_user)
+            if text is None:
+                raise
+            raise tornado.web.HTTPError(e.status_code, reason=text) from e
 
     @property
     def transport_type(self) -> TransportType:

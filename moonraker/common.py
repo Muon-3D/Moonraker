@@ -20,6 +20,7 @@ from .utils import json_wrapper as jsonw
 from .utils.exceptions import ServerError, AgentError, BodyError
 from . import muon_access_policy
 from . import muon_floor
+from .muon_klipper_endpoints import holds_stop
 
 # Annotation imports
 from typing import (
@@ -756,6 +757,7 @@ class WebRequest:
 class JsonRPC:
     def __init__(self, server: Server) -> None:
         self.methods: Dict[str, Tuple[RequestType, APIDefinition]] = {}
+        self.server = server
         self.sanitize_response = False
         self.verbose = server.is_verbose_enabled()
 
@@ -886,6 +888,18 @@ class JsonRPC:
             method_name, request_type, api_definition, req_id, transport, params
         )
 
+    async def _stop_for_refused(
+        self, endpoint: str, params: Dict[str, Any], transport: APITransport
+    ) -> Optional[str]:
+        klippy = self.server.lookup_component("klippy_connection", None)
+        if (
+            klippy is None or endpoint == "emergency_stop"
+            or not holds_stop(endpoint, params)
+        ):
+            return None
+        return await klippy.stop_for_refused(
+            transport, transport.ip_addr, transport.user_info)
+
     def process_response(
         self, obj: Dict[str, Any], conn: APITransport
     ) -> None:
@@ -915,10 +929,21 @@ class JsonRPC:
         params: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
         try:
-            transport.screen_rpc_request(api_definition, request_type, params)
-            result = await api_definition.request(
-                params, request_type, transport, transport.ip_addr, transport.user_info
-            )
+            try:
+                transport.screen_rpc_request(api_definition, request_type, params)
+                pending = api_definition.request(
+                    params, request_type, transport, transport.ip_addr,
+                    transport.user_info
+                )
+            except ServerError as e:
+                # Refused, not tried: a stop in the script still goes, if this
+                # caller may stop
+                text = await self._stop_for_refused(
+                    api_definition.endpoint, params, transport)
+                if text is None:
+                    raise
+                raise ServerError(text, e.status_code) from e
+            result = await pending
         except TypeError as e:
             return self.build_error(
                 -32602, f"Invalid params:\n{e}", req_id, e, method_name
