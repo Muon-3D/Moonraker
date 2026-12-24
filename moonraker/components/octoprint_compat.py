@@ -7,7 +7,7 @@
 from __future__ import annotations
 import logging
 from ..common import RequestType, TransportType, KlippyState
-from ..muon_estop_script import is_emergency_stop_script
+from ..muon_estop_script import is_emergency_stop_script, klipper_command
 
 # Annotation imports
 from typing import (
@@ -322,6 +322,12 @@ class OctoPrintCompat:
             # One stop, sent first; its failure is not to pass for success
             await self.klippy_apis.run_gcode("M112")
             return {}
+        if "M112" in map(klipper_command, script.split("\n")):
+            # KAN-13490: the stop does not wait for the commands before it
+            try:
+                await self.klippy_apis.run_gcode("M112")
+            except self.server.error:
+                logging.exception("Emergency stop ahead of the commands")
         for command in commands:
             logging.info(f'Executing GCode: {command}')
             try:

@@ -693,18 +693,31 @@ class KlippyConnection:
         else:
             if rpc_method == "gcode/script":
                 script = web_request.get_str('script', "")
+                stop_only = is_emergency_stop_script(script)
+                if not stop_only and "M112" in map(
+                    klipper_command, script.split("\n")
+                ):
+                    # KAN-13490: as part of a script it would wait for whatever
+                    # Klipper is doing, so the stop goes first and the script
+                    # follows whole
+                    try:
+                        await self._request_standard(
+                            self._stop_request(web_request))
+                    except ServerError:
+                        logging.exception("Emergency stop ahead of a script")
                 await self._check_file_script(script)
                 if script:
                     self.server.send_event(
                         "klippy_connection:gcode_received", script)
-                if is_emergency_stop_script(script):
+                if stop_only:
                     # As a script it would wait for whatever Klipper is doing
-                    web_request = WebRequest(
-                        "emergency_stop", {},
-                        transport=web_request.transport,
-                        ip_addr=web_request.ip_addr,
-                        user=web_request.current_user)
+                    web_request = self._stop_request(web_request)
             return await self._request_standard(web_request)
+
+    def _stop_request(self, web_request: WebRequest) -> WebRequest:
+        return WebRequest(
+            "emergency_stop", {}, transport=web_request.transport,
+            ip_addr=web_request.ip_addr, user=web_request.current_user)
 
     async def _request_subscripton(self, web_request: WebRequest) -> Dict[str, Any]:
         async with self.subscription_lock:
