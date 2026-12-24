@@ -17,6 +17,7 @@ import tornado
 import tornado.iostream
 import tornado.httputil
 import tornado.web
+import tornado.websocket
 from asyncio import Lock
 from inspect import isclass
 from tornado.escape import url_unescape, url_escape
@@ -29,7 +30,14 @@ from ..utils.exceptions import BodyError
 from ..utils.real_ip import validate_real_ip_header
 from .. import muon_access_policy
 from .. import muon_floor
-from ..muon_klipper_endpoints import SEND_AS_POST, get_allowed
+from ..muon_klipper_endpoints import (
+    KLIPPER_ENDPOINTS,
+    READ,
+    SEND_AS_POST,
+    get_allowed,
+    is_stop,
+    is_stop_rpc,
+)
 from ..common import (
     JsonRPC,
     WebRequest,
@@ -550,6 +558,26 @@ def _set_cors_headers(req_hdlr: tornado.web.RequestHandler) -> None:
             req_hdlr.set_header("Access-Control-Allow-Private-Network", "true")
 
 
+CHANGING_METHODS = ("POST", "PUT", "DELETE")
+FOREIGN_PAGE = "This page may not control this printer."
+
+def _refuse_foreign_page(req_hdlr: Any) -> None:
+    """A web page of another origin may not change anything.  The test is the
+    websocket's: no Origin, the Origin's host and port are the Host header, or
+    cors_domains and the trusted addresses (cors_enabled) accept it.  The
+    emergency stop, and reading, are open_to_any_page."""
+    request = req_hdlr.request
+    origin: Optional[str] = request.headers.get("Origin")
+    if origin is None or request.method not in CHANGING_METHODS:
+        return
+    if req_hdlr.cors_enabled or tornado.websocket.WebSocketHandler.check_origin(
+        req_hdlr, origin
+    ):
+        return
+    if not req_hdlr.open_to_any_page():
+        raise tornado.web.HTTPError(403, reason=FOREIGN_PAGE)
+
+
 class AuthorizedRequestHandler(
     redact.RedactedRequestLog, tornado.web.RequestHandler
 ):
@@ -570,9 +598,14 @@ class AuthorizedRequestHandler(
             self.cors_enabled = await auth.check_cors(origin)
             if self.cors_enabled:
                 _set_cors_headers(self)
+        _refuse_foreign_page(self)
+        if auth is not None:
             self.current_user = await auth.authenticate_request(
                 self.request, self.auth_required
             )
+
+    def open_to_any_page(self) -> bool:
+        return False
 
     def options(self, *args, **kwargs) -> None:
         # Enable CORS if configured
@@ -625,9 +658,14 @@ class AuthorizedFileHandler(
             self.cors_enabled = await auth.check_cors(origin)
             if self.cors_enabled:
                 _set_cors_headers(self)
+        _refuse_foreign_page(self)
+        if auth is not None:
             self.current_user = await auth.authenticate_request(
                 self.request, self._check_need_auth()
             )
+
+    def open_to_any_page(self) -> bool:
+        return False
 
     def options(self, *args, **kwargs) -> None:
         # Enable CORS if configured
@@ -752,6 +790,15 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
                     resp = "<html>"
             logging.debug(f"{header}::{resp}")
 
+    def open_to_any_page(self) -> bool:
+        endpoint = self.api_defintion.endpoint
+        if not endpoint.startswith("/") and KLIPPER_ENDPOINTS.get(endpoint) == READ:
+            return True
+        try:
+            return is_stop(endpoint, self.parse_args())
+        except ServerError:
+            return False
+
     async def get(self, *args, **kwargs) -> None:
         await self._process_http_request(RequestType.GET)
 
@@ -818,6 +865,9 @@ class RPCHandler(AuthorizedRequestHandler, APITransport):
     def initialize(self) -> None:
         super(RPCHandler, self).initialize()
         self.auth_required = False
+
+    def open_to_any_page(self) -> bool:
+        return is_stop_rpc(self.request.body)
 
     @property
     def transport_type(self) -> TransportType:

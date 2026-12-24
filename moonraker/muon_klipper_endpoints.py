@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 
 from .muon_estop_script import is_emergency_stop_script
+from .utils import json_wrapper as jsonw
 
 # Annotation imports
 from typing import Any, Dict, Set
@@ -77,12 +78,44 @@ def note_endpoint(endpoint: str) -> None:
 
 def get_allowed(endpoint: str, args: Dict[str, Any]) -> bool:
     """May this Klipper endpoint be asked with a GET (or HEAD)?"""
-    if KLIPPER_ENDPOINTS.get(endpoint) == READ:
-        return True
     # The stop goes through however it is sent
+    return KLIPPER_ENDPOINTS.get(endpoint) == READ or is_stop(endpoint, args)
+
+
+def is_stop(endpoint: str, args: Dict[str, Any]) -> bool:
+    """Is this request the emergency stop and nothing else?"""
     if endpoint == "emergency_stop":
         return True
     if endpoint == "gcode/script":
         script = args.get("script")
-        return isinstance(script, str) and is_emergency_stop_script(script)
-    return False
+    elif endpoint == "/api/printer/command":
+        commands = args.get("commands") or [args.get("command") or ""]
+        if not isinstance(commands, list):
+            return False
+        if not all(isinstance(c, str) for c in commands):
+            return False
+        script = "\n".join(commands)
+    else:
+        return False
+    return isinstance(script, str) and is_emergency_stop_script(script)
+
+
+def is_stop_rpc(body: bytes) -> bool:
+    """Is every call in this JSON-RPC request the emergency stop?"""
+    try:
+        data = jsonw.loads(body)
+    except Exception:
+        return False
+    calls = data if isinstance(data, list) else [data]
+    for call in calls:
+        if not isinstance(call, dict):
+            return False
+        method = call.get("method")
+        params = call.get("params", {})
+        if not isinstance(method, str) or not isinstance(params, dict):
+            return False
+        if not method.startswith("printer."):
+            return False
+        if not is_stop(method[len("printer."):].replace(".", "/"), params):
+            return False
+    return bool(calls)

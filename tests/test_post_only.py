@@ -1,6 +1,7 @@
 """KAN-13500: over HTTP, Klipper's endpoints that change something take POST
 only and those that only read take GET and POST.  The stop goes through by any
-verb, and the other transports have no verb.
+verb, and the other transports have no verb.  A web page of another origin may
+not change anything over HTTP, the stop apart.
 
 A real HTTP server and request handler; for the scripts, the real
 KlippyConnection over a stub Klippy.
@@ -9,11 +10,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import ipaddress
 import json
 import logging
 import pathlib
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 import pytest
@@ -33,6 +35,7 @@ from moonraker.common import (
 )
 from moonraker.components import application
 
+from test_muon_panel_login import _authorization
 from test_print_start_stop import NOT_ONLY_M112, ONLY_M112, _Printer
 
 # What Klipper registers: register_endpoint, register_mux_endpoint and
@@ -68,7 +71,8 @@ def _script_path(script: str) -> str:
 
 
 def _serve(
-    server: Any, definitions: List[Any], requests: List[Any]
+    server: Any, definitions: List[Any], requests: List[Any],
+    extra_headers: Optional[Dict[str, str]] = None
 ) -> List[Any]:
     """Sends (verb, path, body) requests to the handler Moonraker uses."""
     async def run() -> List[Any]:
@@ -86,6 +90,7 @@ def _serve(
         try:
             for verb, path, body in requests:
                 headers = {"Content-Type": "application/json"} if body else {}
+                headers.update(extra_headers or {})
                 if verb == "POST":
                     body = body or b""
                 responses.append(await client.fetch(
@@ -297,3 +302,141 @@ def test_an_unlisted_endpoint_is_logged_once(caplog: Any) -> None:
         endpoints.note_endpoint("objects/query")
     assert len([r for r in caplog.records if UNLISTED in r.message]) == 1
     assert not [r for r in caplog.records if "objects/query" in r.message]
+
+
+# cors_domains as the M1's Moonraker config has them
+M1_CORS = [
+    "*://*.local", "*://control.muon3d.com", "https://slicer.muon3d.com",
+    "*://localhost:100", "*://127.0.0.1:100", "*://localhost:5173",
+]
+EVIL = "https://evil.example"
+IP_HOST = "192.168.1.50"
+
+
+def _from_page(
+    origin: Optional[str], host: str, path: str, verb: str = "POST",
+    body: Optional[bytes] = None, trusted: str = "127.0.0.0/8"
+) -> Any:
+    """One request with that Origin and Host; returns (response, reached).
+    The real check_cors judges; sign-in is left out."""
+    auth = _authorization()
+    auth.cors_domains = [
+        d.replace(".", "\\.").replace("*", ".*") for d in M1_CORS]
+    auth.trusted_ranges = [ipaddress.ip_network(trusted)]
+
+    async def signed_in(*_: Any) -> None:
+        return None
+
+    auth.authenticate_request = signed_in  # type: ignore
+    reached: List[str] = []
+
+    async def callback(web_request: Any) -> str:
+        reached.append(web_request.get_endpoint())
+        return "ok"
+
+    server = SimpleNamespace(
+        lookup_component=lambda n, d=None: (
+            auth if n == "authorization" else d),
+        is_verbose_enabled=lambda: False)
+    definitions: List[Any] = [
+        ((name, ["GET", "POST"], callback), {"is_remote": True})
+        for name in ("emergency_stop", "gcode/script", "objects/query",
+                     "pause_resume/cancel")
+    ]
+    both = RequestType.POST | RequestType.DELETE
+    definitions += [
+        ((OCTOPRINT, RequestType.POST, callback, TransportType.HTTP), {}),
+        (("/server/thing", both, callback), {}),
+    ]
+    headers = {"Host": host}
+    if origin is not None:
+        headers["Origin"] = origin
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    response, = _serve(
+        server, definitions, [(verb, path, body)], headers)
+    return response, reached
+
+
+@pytest.mark.parametrize("origin,host", [
+    ("https://slicer.muon3d.com", IP_HOST),
+    ("http://control.muon3d.com", IP_HOST),
+    ("https://control.muon3d.com", IP_HOST),
+    ("http://localhost:100", "127.0.0.1:7125"),
+    ("http://127.0.0.1:100", "127.0.0.1:7125"),
+    ("http://localhost:5173", IP_HOST),
+    ("http://muon3d.local", IP_HOST),
+    ("http://brave-otter.local", "brave-otter.local"),
+    (f"http://{IP_HOST}", IP_HOST),
+    ("http://10.42.0.1", "10.42.0.1"),
+    ("https://abc.muonlan.net", "abc.muonlan.net"),
+    (None, IP_HOST),
+])
+def test_our_own_pages_may_change_things(
+    origin: Optional[str], host: str
+) -> None:
+    response, reached = _from_page(origin, host, _script_path("G28"))
+    assert (response.code, reached) == (200, ["gcode/script"])
+
+
+@pytest.mark.parametrize("path,verb", [
+    (_script_path("G28"), "POST"),
+    (_script_path("M112\nG28"), "POST"),
+    ("/printer/pause_resume/cancel", "POST"),
+    (f"{OCTOPRINT}?command=G28", "POST"),
+    ("/server/thing", "POST"),
+    ("/server/thing", "DELETE"),
+])
+@pytest.mark.parametrize("origin", [
+    "null", EVIL, "https://app.muon3d.com", f"http://{IP_HOST}:8080"])
+def test_another_page_may_not_change_things(
+    origin: str, path: str, verb: str
+) -> None:
+    response, reached = _from_page(origin, IP_HOST, path, verb)
+    assert (response.code, reached) == (403, [])
+    error = json.loads(response.body)["error"]
+    assert error["message"] == application.FOREIGN_PAGE
+
+
+def test_a_trusted_address_passes_as_on_the_websocket() -> None:
+    # The printer's own address on another port: check_cors decides
+    response, _ = _from_page(
+        f"http://{IP_HOST}:8080", IP_HOST, _script_path("G28"),
+        trusted="192.168.0.0/16")
+    assert response.code == 200
+
+
+def _rpc(method: str, **params: Any) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+
+
+@pytest.mark.parametrize("path,body", [
+    (STOP, None),
+    (_script_path("M112"), None),
+    ("/printer/gcode/script", b'{"script": "M112"}'),
+    (f"{OCTOPRINT}?command=M112", None),
+    (OCTOPRINT, b'{"commands": ["M112"]}'),
+])
+@pytest.mark.parametrize("origin", ["null", EVIL])
+def test_the_stop_is_taken_from_any_page(
+    origin: str, path: str, body: Optional[bytes]
+) -> None:
+    response, reached = _from_page(origin, IP_HOST, path, body=body)
+    assert response.code == 200 and len(reached) == 1
+
+
+@pytest.mark.parametrize("call,stop", [
+    (_rpc("printer.emergency_stop"), True),
+    (_rpc("printer.gcode.script", script="M112"), True),
+    ([_rpc("printer.emergency_stop")], True),
+    (_rpc("printer.gcode.script", script="G28"), False),
+    ([_rpc("printer.emergency_stop"), _rpc("printer.restart")], False),
+    ([], False),
+])
+def test_which_json_rpc_requests_are_the_stop(call: Any, stop: bool) -> None:
+    assert endpoints.is_stop_rpc(json.dumps(call).encode()) is stop
+
+
+def test_reading_is_open_to_any_page_as_before() -> None:
+    response, reached = _from_page(EVIL, IP_HOST, "/printer/objects/query")
+    assert (response.code, reached) == (200, ["objects/query"])
