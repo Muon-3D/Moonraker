@@ -719,28 +719,29 @@ def test_a_cancel_between_queued_jobs_calls_off_the_next(
     assert queue.queue_state == "paused" and queue.queued_jobs
 
 
+@pytest.mark.parametrize("cancelled", [True, False])
 def test_a_cancel_while_an_upload_arrives_calls_off_its_print(
-    tmp_path: Any
+    tmp_path: Any, cancelled: bool
 ) -> None:
     printer = _Printer(tmp_path)
     manager = _file_manager(printer)
     printer.make_marked("a.gcode")
+    staged = tmp_path / "staged"
+    (printer.root / "a.gcode").rename(staged)
     printer.server.components["klippy_connection"] = printer.klippy
 
     async def run() -> Dict[str, Any]:
-        klippy = printer.klippy
-        info = {
-            "dest_path": str(printer.root / "a.gcode"), "filename": "a.gcode",
-            "start_print": True, "unzip_ufp": False, "is_link": False,
-            "root": "gcodes", "ext": ".gcode",
-            "stops_before": klippy.stop_count,  # taken as the upload began
-        }
-        await printer.request("pause_resume/cancel")
-        return await manager._finish_gcode_upload(info)
+        stops_before = printer.klippy.stop_count  # taken as the upload began
+        if cancelled:
+            await printer.request("pause_resume/cancel")
+        return await manager.finalize_upload({
+            "filename": "a.gcode", "tmp_file_path": str(staged),
+            "print": "true", "stops_before": stops_before})
 
     result = asyncio.run(run())
-    assert result["print_started"] is False
-    assert printer.sent == ["pause_resume/cancel"]
+    assert result["print_started"] is not cancelled
+    assert [s for s in printer.sent if "SDCARD_PRINT_FILE" in s] == (
+        [] if cancelled else ['SDCARD_PRINT_FILE FILENAME="a.gcode"'])
 
 
 @pytest.mark.parametrize("stats", ["paused", "printing", None])
