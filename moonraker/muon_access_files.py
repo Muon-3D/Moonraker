@@ -44,6 +44,7 @@ import re
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from . import muon_access_policy as policy
+from .muon_estop_script import klipper_command
 
 DRIVES = "a"
 SHARED = "shared"
@@ -225,20 +226,41 @@ READ_BY_FILENAME = (
     "/server/analysis/process", "/printer/print/start",
 )
 
-_PRINT_FILE = re.compile(r"^\s*SDCARD_PRINT_FILE\b(.*)$", re.IGNORECASE)
-_FILENAME_ARG = re.compile(r"FILENAME\s*=\s*(\"[^\"]*\"|\S+)", re.IGNORECASE)
+_PRINT_FILE = re.compile(r"SDCARD_PRINT_FILE", re.IGNORECASE)
+_FILENAME_ARG = re.compile(
+    r"FILENAME\s*=\s*(\"[^\"]*\"|\S+)", re.IGNORECASE)
+
+
+def _m23_file(line: str) -> str:
+    """M23's file name, taken from the line as Klipper takes it
+    (get_raw_command_parameters, then cmd_M23)."""
+    line = line.strip()
+    start, end = len("M23"), len(line)
+    if line[:start].upper() != "M23":
+        # after a line number, and before any checksum
+        start += line.upper().find("M23")
+        star = line.rfind("*")
+        if star >= 0 and line[star + 1:].isdigit():
+            end = star
+    name = line[start:end].strip()
+    return name[1:] if name.startswith("/") else name
 
 
 def printed_files(script: Any) -> list:
-    """The files a G-code script prints with SDCARD_PRINT_FILE."""
+    """The files a G-code script names to print: SDCARD_PRINT_FILE and M23."""
     found = []
-    for line in str(script or "").splitlines():
-        match = _PRINT_FILE.match(line.split(";", 1)[0])
-        if match is None:
-            continue
-        arg = _FILENAME_ARG.search(match.group(1))
-        if arg is not None:
-            found.append(arg.group(1).strip('"'))
+    for line in str(script or "").split("\n"):
+        command = klipper_command(line)
+        if command == "SDCARD_PRINT_FILE":
+            body = line.strip().split(";", 1)[0]
+            match = _PRINT_FILE.search(body)
+            arg = _FILENAME_ARG.search(body[match.end():] if match else body)
+            if arg is not None:
+                found.append(arg.group(1).strip('"'))
+        elif command == "M23":
+            name = _m23_file(line)
+            if name:
+                found.append(name)
     return found
 
 

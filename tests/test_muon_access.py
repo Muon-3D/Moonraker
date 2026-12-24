@@ -258,6 +258,15 @@ class TestStandardForEveryLevelAndRole:
         asyncio.run(api.request({"script": "M112"}, RequestType.POST, HTTP,
                                 SENTINEL, gateway("signed_out_guest", "viewer")))
 
+    def test_a_numbered_line_is_refused_to_a_viewer(self):
+        policy.set_state(state(preset="standard"))
+        api = _api("gcode/script")
+        with pytest.raises(ServerError) as err:
+            asyncio.run(api.request(
+                {"script": "N10#G28"}, RequestType.POST, HTTP, SENTINEL,
+                gateway("admin", "viewer")))
+        assert err.value.status_code == 403
+
     def test_a_script_is_judged_line_by_line(self):
         policy.set_state(state(preset="standard"))
         api = _api("gcode/script")

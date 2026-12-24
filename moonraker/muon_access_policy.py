@@ -64,12 +64,12 @@ from __future__ import annotations
 import dataclasses
 import ipaddress
 import posixpath
-import re
 from typing import (
     Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 )
 
 from . import muon_floor
+from .muon_estop_script import klipper_command
 from .utils.exceptions import ServerError
 
 # ---------------------------------------------------------------------------
@@ -733,26 +733,22 @@ CONFIRM_START_ENDPOINTS = frozenset((
     "/printer/print/confirm", "m1_machine/confirm_start",
 ))
 
-_TRADITIONAL = re.compile(r"[GMT]\d+(\.\d+)?", re.IGNORECASE)
-_EXTENDED = re.compile(r"[A-Z_][A-Z0-9_]*", re.IGNORECASE)
-_LINE_NUMBER = re.compile(r"^N\d+\s*", re.IGNORECASE)
-
 
 def _matches(endpoint: str, prefix: str) -> bool:
     return endpoint == prefix or endpoint.startswith(prefix + "/")
 
 
 def gcode_commands(script: Any) -> List[str]:
-    """The command word of each line of a G-code script, upper case."""
+    """The command word of each line of a G-code script, upper case, read as
+    Klipper reads it. A line that is more than blank or a comment but has no
+    command word is given whole, so that it never counts as a read."""
     commands: List[str] = []
-    for line in str(script or "").splitlines():
-        line = _LINE_NUMBER.sub("", line.split(";", 1)[0].strip())
-        if not line or line.startswith("#"):
-            continue
-        match = _TRADITIONAL.match(line)
-        if match is None:
-            match = _EXTENDED.match(line)
-        commands.append((match.group(0) if match else line.split()[0]).upper())
+    for line in str(script or "").split("\n"):
+        command = klipper_command(line)
+        if not command:
+            command = line.split(";", 1)[0].strip().upper()
+        if command:
+            commands.append(command)
     return commands
 
 
@@ -891,6 +887,9 @@ def classify(
         return (READ,)
     if endpoint == "/api/printer/command":
         commands = args.get("commands")
+        if not commands and args.get("command"):
+            # the endpoint runs `command` when `commands` is empty
+            commands = [args.get("command")]
         if isinstance(commands, (list, tuple)):
             return gcode_actions("\n".join(str(c) for c in commands))
         return (ACTIONS["console"],)
