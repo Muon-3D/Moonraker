@@ -651,6 +651,7 @@ def test_a_start_line_is_read_past_any_white_space(
 def test_a_cancel_calls_off_a_usb_print_waiting_its_turn(tmp_path: Any) -> None:
     printer = _Printer(tmp_path)
     printer.make_marked("a.gcode")
+    printer.server.components["klippy_connection"] = printer.klippy
     usb = MuonUSB.__new__(MuonUSB)
     usb.server = printer.server  # type: ignore
 
@@ -682,6 +683,8 @@ def test_a_cancel_between_queued_jobs_calls_off_the_next(
 ) -> None:
     printer = _Printer(tmp_path)
     printer.make_marked("a.gcode")
+    printer.server.components.update(
+        klippy_connection=printer.klippy, klippy_apis=printer.kapis)
     scheduled: List[Any] = []
     queue = JobQueue.__new__(JobQueue)
     queue.server = printer.server  # type: ignore
@@ -721,12 +724,14 @@ def test_a_cancel_while_an_upload_arrives_calls_off_its_print(
     printer = _Printer(tmp_path)
     manager = _file_manager(printer)
     printer.make_marked("a.gcode")
+    printer.server.components["klippy_connection"] = printer.klippy
 
     async def run() -> Dict[str, Any]:
         klippy = printer.klippy
         info = {
             "dest_path": str(printer.root / "a.gcode"), "filename": "a.gcode",
             "start_print": True, "unzip_ufp": False, "is_link": False,
+            "root": "gcodes",
             "stops_before": klippy.stop_count,  # taken as the upload began
         }
         await printer.request("pause_resume/cancel")
