@@ -502,12 +502,13 @@ START_SCRIPTS = [
     "M23 a.gcode", "N3 M23 a.gcode*12", "SDCARD_RESET_FILE",
     'G28\nSDCARD_PRINT_FILE FILENAME="a.gcode"',
     'SDCARD_PRINT_FILE FILENAME="a.gcode"\nCANCEL_PRINT',
-    'SDCARD_PRINT_FILE FILENAME="a.gcode"\nM112',
 ]
 PASSING_SCRIPTS = [
     "M112", "CANCEL_PRINT", "RESUME", "TURN_OFF_HEATERS", "M104 S0", "PAUSE",
     "M24", 'M117 SDCARD_PRINT_FILE',
     'CANCEL_PRINT\nSDCARD_PRINT_FILE FILENAME="a.gcode"',
+    # M112 anywhere: never held up
+    'SDCARD_PRINT_FILE FILENAME="a.gcode"\nM112',
 ]
 
 
@@ -731,7 +732,7 @@ def test_a_cancel_while_an_upload_arrives_calls_off_its_print(
         info = {
             "dest_path": str(printer.root / "a.gcode"), "filename": "a.gcode",
             "start_print": True, "unzip_ufp": False, "is_link": False,
-            "root": "gcodes",
+            "root": "gcodes", "ext": ".gcode",
             "stops_before": klippy.stop_count,  # taken as the upload began
         }
         await printer.request("pause_resume/cancel")

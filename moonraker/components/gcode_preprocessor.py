@@ -88,8 +88,9 @@ import hashlib
 import logging
 import tempfile
 import contextlib
+import io
 
-from typing import BinaryIO, Iterator
+from typing import BinaryIO, Iterator, cast
 
 from moonraker.confighelper import ConfigHelper
 
@@ -156,8 +157,10 @@ def _read_blocks(f: BinaryIO, length: int) -> Iterator[memoryview]:
     """The first ``length`` bytes of ``f``, in one reused buffer."""
     view = memoryview(bytearray(BLOCK_SIZE))
     f.seek(0)
+    # readinto is missing from BinaryIO's type
+    reader = cast(io.BufferedIOBase, f)
     while length > 0:
-        count = f.readinto(view[:min(length, BLOCK_SIZE)])
+        count = reader.readinto(view[:min(length, BLOCK_SIZE)])
         if not count:
             return
         length -= count
